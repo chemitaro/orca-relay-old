@@ -59,3 +59,11 @@ ID: "iss-00005"
 - S-11 / T-11 839b701　roundtrip 停止後 sending・queued→両方 held、認証中撤回200→503。模擬往復・撤収5件、関連12件成功。node src/main.ts 引数なし終了。lint・typecheck・対象 focus 成功。
 
 - S-12 / T-12 01cff95　checks workflow 欠落→検査順・読み取り権限一致、周辺ファイル可読→拒否。全12ファイル30件成功。lint・typecheck・対象 focus 成功。
+
+### S-12 後の再照合と引継ぎ
+
+- 追加修正 `fc322f8`。T-05 で世代交替後も旧回答を取得できたため、案件の後続発言に処理世代を固定し、旧世代の取得と配送を拒否。T-10 で保留理由が undefined だったため理由と照合先を控えに追加。T-06 の検証応答再利用、T-07 の53件の欠番・逆順照合、T-09 の枠確保後の停止も追加。対象 focus（task・receipt・event・roundtrip の14件、reply・event・subscribe の9件）、lint、typecheck 成功。
+- `fc322f8e23398e94a95e1223291e36f9734e977c` で npm ci --ignore-scripts、npm run lint（情報5件）、npm run typecheck、npm test、git diff --check、spec-dock scope check iss-00005 は全て exit 0。基点からの git diff --check も成功。仕様検査は誤り・警告0。要件と設計は合格時の SHA-256 に一致、計画は手順状態だけ変更。
+- 実行した合成試験は T-01 3件、T-02 2件、T-03 2件、T-04 3件、T-05 3件、T-06 4件、T-07 3件、T-08 2件、T-09 2件、T-10 4件、T-11 5件、T-12 2件の計35件合格。省略・失敗0。署名は設計 D-07 が参照する公式 JS 固定値を2026-12-16に再照合。競合は独立したファイル DB 接続から単一プロセスの同期取引を呼び出した。別プロセス間の負荷試験は行っていない。一部の関連条件は一つの試験にまとめ、追加の回帰例は実装後に確認した。各例を個別に Red にした記録ではない。
+- S-13 担当向け。テストは test/focus.sh で権限を限定し、test/guard.ts で環境を空にする。試験領域の DB は終了時に削除済み。実用入口は src/main.ts、所有者専用ディレクトリの trial.json と credentials、型と固定条件は src/runtime.ts。引数なしでは起動しない。管理は標準入力の JSON 行（command と data）。jobs、notices、bind、display、admission、reconcile、stop、withdraw。停止後、照合済みの場合だけ withdraw の data に true を指定する。撤収は専用資格ファイルと台帳一式が対象で、外部発行元側の無効化は別途確認が必要。停止済み台帳は再起動しない。
+- 実物の接続・資格・CLI・表示・撤収は未判定。listen、DNS、TLS、子起動、管理の撤収先は模擬。実サービスの応答形式や運用適合を保証しない。S-13、最終品質ゲート、PR、CI は後続。実証の許可・候補判定を含まない。
