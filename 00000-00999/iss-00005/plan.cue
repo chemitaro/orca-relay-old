@@ -4,9 +4,9 @@ goal: "iss-00003 の調査を前提に sdd で進める。合成入力で実証�
 // ## 実装step
 steps: {
 	"S-01": {title: "明示許可がなければ起動しない", realizes: ["R-01", "F-01"], status: "done", session: "impl", text: "D-01。最小の実行・試験環境を用意。T-01 の既定起動を Red にし、設定検査と境界分離を実装。npm run focus -- test/start.test.ts で外部呼出しゼロ。"}
-	"S-02": {title: "両側から認証して許可範囲を発見する", realizes: ["R-01", "R-06", "F-02"], status: "doing", after: ["S-01"], session: "impl", text: "D-01〜03。T-02 の別側資格を先に失敗させ、実用の認証・HTTP と一覧を実装。npm run focus -- test/mcp.test.ts で両側の公開範囲が一致。未実装の作用は拒否。"}
-	"S-03": {title: "保存と予約を一度だけ確定する", realizes: ["R-02", "R-05", "F-03"], status: "todo", after: ["S-02"], session: "impl", text: "D-02〜04。T-03 の同一キー競合を先に再現し、投稿・保存控え照会と送信側のキー保存見本を通す。npm run focus -- test/post.test.ts で再開後も控えと予約各一つ。"}
-	"S-04": {title: "受信した発言にだけ正しく返信できる", realizes: ["R-01", "R-02", "R-03", "F-02"], status: "todo", after: ["S-03"], session: "impl", text: "D-02〜04。T-04 の別案件差替えを先に検査し、一覧・取得・親解決と配送前検査を実装。npm run focus -- test/context.test.ts で認可分だけを取得し不正な配送ゼロ。"}
+	"S-02": {title: "両側から認証して許可範囲を発見する", realizes: ["R-01", "R-06", "F-02"], status: "done", after: ["S-01"], session: "impl", text: "D-01〜03。T-02 の別側資格を先に失敗させ、実用の認証・HTTP と一覧を実装。npm run focus -- test/mcp.test.ts で両側の公開範囲が一致。未実装の作用は拒否。"}
+	"S-03": {title: "保存と予約を一度だけ確定する", realizes: ["R-02", "R-05", "F-03"], status: "done", after: ["S-02"], session: "impl", text: "D-02〜04。T-03 の同一キー競合を先に再現し、投稿・保存控え照会と送信側のキー保存見本を通す。npm run focus -- test/post.test.ts で再開後も控えと予約各一つ。"}
+	"S-04": {title: "受信した発言にだけ正しく返信できる", realizes: ["R-01", "R-02", "R-03", "F-02"], status: "doing", after: ["S-03"], session: "impl", text: "D-02〜04。T-04 の別案件差替えを先に検査し、一覧・取得・親解決と配送前検査を実装。npm run focus -- test/context.test.ts で認可分だけを取得し不正な配送ゼロ。"}
 	"S-05": {title: "同じ担当が質問後に作業を再開する", realizes: ["R-03", "R-04", "F-02", "F-03"], status: "todo", after: ["S-04"], session: "impl", text: "D-03〜05。T-05 の同時 claim から始め権利と作業状態を実装。npm run focus -- test/task.test.ts で重複着手なし、正しい親・版の成果だけ確定。"}
 	"S-06": {title: "署名付き検証に成功した購読だけを残す", realizes: ["R-01", "R-06", "R-07", "F-01", "F-02"], status: "todo", after: ["S-05"], session: "impl", text: "D-06・07。T-06 の公開ベクトルから始め、署名、実用 HTTPS 境界と購読管理を実装。npm run focus -- test/subscribe.test.ts で有効な購読だけが復元される。"}
 	"S-07": {title: "新着参照を上限内で再送する", realizes: ["R-03", "R-05", "R-06", "R-07", "F-02", "F-03"], status: "todo", after: ["S-06"], session: "impl", text: "D-06・07。T-07 で一時障害後の送信履歴を先に検査し、予約処理と受け手の照合見本を実装。npm run focus -- test/event.test.ts で ID・署名・回数・時刻が一致。"}

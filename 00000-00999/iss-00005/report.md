@@ -37,3 +37,7 @@ ID: "iss-00005"
 開始時点では package 未作成のため npm ci --ignore-scripts は1、npm run lint・npm run typecheck・npm test は254。git diff --check と spec-dock scope check iss-00005 は0。Node 26.15.0、npm 11.21.3。npm の公開版と lock のライセンスは MIT、Apache-2.0 または選択制。以下の focus は plan.cue の各手順の npm run focus -- test/対象.test.ts、lint と typecheck は npm run で実行。
 
 - S-01 / T-01 ca0b009　start 既定で設定読込1→0、危険な権限を許可→拒否、作用9→1。リンク作成は試験権限で禁止のため O_NOFOLLOW はコード照合。lint・typecheck・対象 focus 成功。
+
+- S-02 / T-02 2dfa39d　mcp 別側資格200→401、認可情報なし→メタデータ付き。jose 6.3.1 MIT。lint・typecheck・対象 focus 成功。
+
+- S-03 / T-03 738d3bc　post 独立接続で別 ID→同一控え・予約1件、既定値の明示で競合→再現成功。同期取引は同一イベントループで直列化。lint・typecheck・対象 focus 成功。
