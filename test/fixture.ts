@@ -1,9 +1,8 @@
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import type { TestContext } from "node:test";
 import { Ledger } from "../src/ledger.ts";
 export function fixture(t: TestContext) {
-  mkdirSync(".workbench", { recursive: true });
-  const dir = mkdtempSync(".workbench/db-");
+  const dir = mkdtempSync("../.workbench/tests/db-");
   const clock = { ms: 1000 };
   const config = {
     id: "trial",

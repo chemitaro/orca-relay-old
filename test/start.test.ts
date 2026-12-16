@@ -8,12 +8,11 @@ test("T-01 default never opens configuration", () => {
   assert.equal(opened, 0);
 });
 
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { permit, privateRead } from "../src/start.ts";
 
 test("T-01 owner only, no links", (t) => {
-  mkdirSync(".workbench", { recursive: true });
-  const dir = mkdtempSync(".workbench/config-");
+  const dir = mkdtempSync("../.workbench/tests/config-");
   t.after(() => rmSync(dir, { recursive: true }));
   const file = `${dir}/config`;
   writeFileSync(file, "{}", { mode: 0o600 });

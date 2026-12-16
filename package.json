@@ -8,7 +8,7 @@
   "scripts": {
     "lint": "biome check src test package.json tsconfig.json biome.json",
     "typecheck": "tsc --noEmit",
-    "focus": "node --permission --allow-fs-read=. --allow-fs-write=.workbench --import ./test/guard.ts --test --test-isolation=none",
+    "focus": "sh test/focus.sh",
     "test": "npm run focus -- test/*.test.ts"
   },
   "devDependencies": {
