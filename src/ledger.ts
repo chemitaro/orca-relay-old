@@ -49,6 +49,10 @@ export class Ledger {
     this.now = now;
     this.sql.exec(`PRAGMA journal_mode=WAL;PRAGMA synchronous=FULL;PRAGMA foreign_keys=ON;PRAGMA busy_timeout=3000;
  CREATE TABLE IF NOT EXISTS messages(id TEXT PRIMARY KEY,room TEXT,seq INTEGER,tenant TEXT,producer TEXT,key TEXT,intent TEXT,data TEXT,UNIQUE(room,seq),UNIQUE(tenant,producer,key));
+ CREATE TABLE IF NOT EXISTS positions(token TEXT PRIMARY KEY,binding TEXT,seq INTEGER);
+ CREATE TABLE IF NOT EXISTS tasks(id TEXT PRIMARY KEY,context TEXT UNIQUE,request TEXT,state TEXT DEFAULT 'queued',generation INTEGER DEFAULT 1);
+ CREATE TABLE IF NOT EXISTS answers(parent TEXT PRIMARY KEY,answer TEXT UNIQUE);
+ CREATE TABLE IF NOT EXISTS evidence(id TEXT,kind TEXT,at INTEGER,actor TEXT,generation INTEGER);
  CREATE TABLE IF NOT EXISTS sender(key TEXT PRIMARY KEY,data TEXT); CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY REFERENCES messages(id),state TEXT DEFAULT 'queued');`);
   }
   close() {
@@ -91,10 +95,82 @@ export class Ledger {
         r.active &&
         r[side].read &&
         this.now() < r.until &&
+        this.valid(m) &&
         m.registration.id === r.id &&
         m.registration[side].connection === r[side].connection,
     );
     return { message_id: m.message_id, queued: m.created };
+  }
+  valid(m: Message) {
+    const r = this.current();
+    return (
+      r.active &&
+      r[m.from].write &&
+      r[opposite(m.from)].read &&
+      this.now() < r.until &&
+      JSON.stringify(m.registration) === JSON.stringify(r)
+    );
+  }
+  delivery(id: string) {
+    const m = this.find("id=?", id);
+    if (m && this.valid(m)) return m;
+    this.sql.prepare("UPDATE jobs SET state='held' WHERE id=?").run(id);
+  }
+  record(m: Message, kind: string, actor: string, at = this.now()) {
+    this.sql
+      .prepare("INSERT INTO evidence VALUES(?,?,?,?,?)")
+      .run(m.message_id, kind, at, actor, m.registration.generation);
+  }
+  list(side: Side, input: unknown) {
+    const { context_ref, cursor, limit } = tools.list_messages.parse(input);
+    const r = this.current(),
+      binding = JSON.stringify([side, r]);
+    check(context_ref === r.id && r.active && r[side].read && this.now() < r.until);
+    const start = cursor
+      ? this.sql
+          .prepare("SELECT seq FROM positions WHERE token=? AND binding=?")
+          .get(cursor, binding)?.seq
+      : 0;
+    check(typeof start === "number");
+    let seq = start;
+    const messages = [];
+    for (const row of this.sql
+      .prepare("SELECT data FROM messages WHERE room=? AND seq>? ORDER BY seq")
+      .iterate(r.conversation, start)) {
+      const m: Message = JSON.parse(String(row.data));
+      seq = m.seq;
+      if (m.from !== side && this.valid(m))
+        messages.push({ seq, message_id: m.message_id, kind: m.input.kind });
+      if (messages.length === limit) break;
+    }
+    const next_cursor = opaque();
+    this.sql.prepare("INSERT INTO positions VALUES(?,?,?)").run(next_cursor, binding, seq);
+    return { messages, next_cursor };
+  }
+  get(side: Side, id: string) {
+    return this.tx(() => {
+      const m = this.find("id=?", id);
+      check(m && m.from !== side && this.valid(m));
+      const r = m.registration;
+      this.record(m, "fetch", r[side].subject);
+      const answered = this.sql.prepare("SELECT 1 FROM answers WHERE parent=?").get(id);
+      return {
+        message_id: id,
+        seq: m.seq,
+        kind: m.input.kind,
+        text: m.input.text,
+        context_ref: r.id,
+        task_ref: m.task_ref,
+        in_reply_to: m.in_reply_to,
+        scope_ref: r.scope,
+        range: r.range,
+        response_due_at: new Date(r.due).toISOString(),
+        reply_via:
+          answered || !r[side].write
+            ? null
+            : { tool: "post_message", context_ref: r.id, reply_ref: m.reply },
+      };
+    });
   }
   jobs() {
     return this.sql.prepare("SELECT * FROM jobs").all();
@@ -128,13 +204,35 @@ export class Ledger {
         .get(...key);
       if (old) {
         if (old.intent !== intent) throw Error("id_conflict");
-        return queued(JSON.parse(String(old.data)), true);
+        const previous: Message = JSON.parse(String(old.data));
+        check(this.valid(previous));
+        return queued(previous, true);
       }
       check(
         (!p.scope_ref || p.scope_ref === r.scope) &&
           (!p.response_due_at || Date.parse(p.response_due_at) === r.due),
       );
-      check(p.context_ref === r.id && p.kind === "message" && !p.task_ref && !p.reply_ref);
+      check(p.context_ref === r.id && r[opposite(side)].read);
+      const slot = this.sql.prepare("SELECT * FROM tasks WHERE context=?").get(r.id);
+      const parent = p.reply_ref
+        ? this.find("json_extract(data,'$.reply')=?", p.reply_ref)
+        : undefined;
+      if (p.reply_ref)
+        check(
+          parent &&
+            this.sql
+              .prepare("SELECT 1 FROM evidence WHERE id=? AND kind='fetch'")
+              .get(parent.message_id) &&
+            parent.from !== side &&
+            this.valid(parent) &&
+            parent.task_ref === p.task_ref,
+        );
+      if (p.kind === "request") check(side === "orca" && !slot && !parent && !p.task_ref);
+      else {
+        check(p.task_ref === slot?.id);
+        if (p.kind === "answer") check(parent?.input.kind === "question");
+        else check(p.kind === "message" || (p.kind === "question" && !slot && !parent));
+      }
       const seq =
         Number(
           this.sql.prepare("SELECT max(seq) n FROM messages WHERE room=?").get(r.conversation)?.n,
@@ -147,7 +245,17 @@ export class Ledger {
         created: this.now(),
         registration: r,
         reply: opaque(),
+        task_ref: p.kind === "request" ? opaque() : p.task_ref,
+        in_reply_to: parent?.message_id,
       };
+      if (p.kind === "request")
+        this.sql
+          .prepare("INSERT INTO tasks(id,context,request) VALUES(?,?,?)")
+          .run(m.task_ref as string, r.id, m.message_id);
+      if (p.kind === "answer")
+        this.sql
+          .prepare("INSERT INTO answers VALUES(?,?)")
+          .run(m.in_reply_to as string, m.message_id);
       this.sql
         .prepare("INSERT INTO messages VALUES(?,?,?,?,?,?,?,?)")
         .run(m.message_id, r.conversation, seq, ...key, intent, JSON.stringify(m));
