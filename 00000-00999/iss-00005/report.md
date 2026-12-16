@@ -41,3 +41,7 @@ ID: "iss-00005"
 - S-02 / T-02 2dfa39d　mcp 別側資格200→401、認可情報なし→メタデータ付き。jose 6.3.1 MIT。lint・typecheck・対象 focus 成功。
 
 - S-03 / T-03 738d3bc　post 独立接続で別 ID→同一控え・予約1件、既定値の明示で競合→再現成功。同期取引は同一イベントループで直列化。lint・typecheck・対象 focus 成功。
+
+- S-04 / T-04 47db8cd　context request 未対応→別枠差替え拒否、未取得親の返信を許可→拒否。post 同時実行4件成功。lint・typecheck・対象 focus 成功。
+
+- S-05 / T-05 c6942a3　task 処理権2件→1件。再取得と2質問の全回答取得後の claim_task 再照合を確認。post・context 含め7件成功。lint・typecheck・対象 focus 成功。
