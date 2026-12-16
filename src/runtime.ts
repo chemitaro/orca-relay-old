@@ -7,7 +7,7 @@ import { monitor } from "./monitor.ts";
 import { bind, contractSchema, observe, type Runner } from "./orca.ts";
 import { assemble } from "./service.ts";
 import { approval, ref } from "./start.ts";
-import { type Network, Subscriptions } from "./webhook.ts";
+import { ensureSubscriptions, type Network, Subscriptions } from "./webhook.ts";
 
 const party = z.strictObject({
   connection: ref,
@@ -70,6 +70,7 @@ export function inspect(b: Boundary, alive: (pid: number) => boolean) {
           prior.pid > 0 &&
           !alive(prior.pid),
       );
+      ensureSubscriptions(db);
       db.sql.exec(
         "UPDATE trial SET stopped=1;UPDATE jobs SET state='held' WHERE state IN ('queued','sending');UPDATE subscriptions SET state='off',box='',revision=revision+1 WHERE state!='off'",
       );
@@ -146,12 +147,17 @@ export async function launch(b: Boundary) {
     "CREATE TABLE IF NOT EXISTS budget(side TEXT PRIMARY KEY,n INTEGER); CREATE TABLE IF NOT EXISTS trial(config TEXT PRIMARY KEY,stopped INTEGER,pid INTEGER)",
   );
   const fingerprint = createHash("sha256").update(raw).digest("hex");
-  const prior = db.sql.prepare("SELECT * FROM trial").get();
-  if (prior) {
+  try {
+    db.tx(() => {
+      check(!db.sql.prepare("SELECT 1 FROM trial").get());
+      ensureSubscriptions(db);
+      db.sql.prepare("INSERT INTO trial VALUES(?,0,?)").run(fingerprint, process.pid);
+    });
+  } catch (e) {
     key.fill(0);
     db.close();
-    throw Error("denied");
-  } else db.sql.prepare("INSERT INTO trial VALUES(?,0,?)").run(fingerprint, process.pid);
+    throw e;
+  }
   const available = (s: Side) =>
     current() &&
     Number(db.sql.prepare("SELECT n FROM budget WHERE side=?").get(s)?.n ?? 0) < cfg[s].max;

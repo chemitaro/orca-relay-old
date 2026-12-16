@@ -151,19 +151,61 @@ test("T-07 signed event must match the listed ID before advancing", async (t) =>
   );
 });
 test("T-06 verification and rotated notification signatures on wire", async (t) => {
-  const { db } = fixture(t);
+  const { db, clock } = fixture(t);
   const { h, calls } = hooks(db);
-  await h.subscribe(sub());
+  const { id } = await h.subscribe(sub());
   await h.subscribe(sub(32));
   await deliver(h, db.post("orca", msg).message_id);
-  assert.equal(calls.length, 3);
+  clock.ms += 60000;
+  await deliver(h, db.post("orca", { ...msg, client_msg_id: "after" }).message_id);
+  assert.equal(calls.length, 4);
+  assert.equal(new Set(calls.map((p) => p.headers["webhook-id"])).size, 4);
   for (const [i, { body, headers }] of calls.entries()) {
     const prefix = headers["webhook-id"] + "." + headers["webhook-timestamp"] + ".";
-    const expected = [[24], [32], [32, 24]][i].map(
+    assert.equal(headers["Content-Type"], "application/json");
+    assert.equal(headers["X-MCP-Subscription-Id"], id);
+    assert.equal(headers["webhook-timestamp"], i === 3 ? "61" : "1");
+    assert.ok(headers["webhook-id"]);
+    const value = JSON.parse(body.toString());
+    if (i < 2) {
+      assert.equal(value.type, "verification");
+      assert.ok(value.challenge);
+    } else assert.equal(headers["webhook-id"], value.eventId);
+    const expected = [[24], [32], [32, 24], [32]][i].map(
       (n) =>
         "v1," +
         createHmac("sha256", Buffer.alloc(n, 7)).update(prefix).update(body).digest("base64"),
     );
     assert.equal(headers["webhook-signature"], expected.join(" "));
   }
+});
+test("T-07 notification status survives oversized or lost bodies, verification stays bounded", async (t) => {
+  for (const statusCode of [200, 503, 429, 410, 413, 400]) {
+    const res = Object.assign(new PassThrough(), { statusCode });
+    const response = readResponse(res, false);
+    res.write(Buffer.alloc(4097));
+    res.destroy(Error("cut"));
+    assert.equal((await response).status, statusCode);
+    const { db } = fixture(t);
+    const { net, h } = hooks(db);
+    await h.subscribe(sub());
+    const { message_id } = db.post("orca", msg);
+    net.send = async (_, ip, _p, b) => {
+      b(ip);
+      return { status: statusCode, body: Buffer.alloc(4097) };
+    };
+    await deliver(h, message_id);
+    assert.equal(
+      db.jobs()[0].state,
+      statusCode === 200 ? "accepted" : [429, 503].includes(statusCode) ? "queued" : "held",
+    );
+    assert.equal(
+      db.receipt("orca", { message_id }).callback_accepted,
+      statusCode === 200 ? 1000 : null,
+    );
+  }
+  const res = Object.assign(new PassThrough(), { statusCode: 200 });
+  const result = readResponse(res, true);
+  res.end(Buffer.alloc(4097));
+  await assert.rejects(result);
 });

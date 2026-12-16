@@ -6,7 +6,7 @@ import { observe } from "../src/orca.ts";
 import { assemble } from "../src/service.ts";
 import { contract } from "./contract.ts";
 import { fixture, msg } from "./fixture.ts";
-import { hooks, sub } from "./hooks.ts";
+import { hooks, sub, transport } from "./hooks.ts";
 
 test("T-11 shutdown isolates pending work", (t) => {
   const { db, open } = fixture(t);
@@ -302,7 +302,7 @@ test("T-11 revocation while authenticating prevents even discovery", async (t) =
 async function trial(t: import("node:test").TestContext) {
   const f = fixture(t);
   const { db, config } = f;
-  const { net, calls } = hooks(db);
+  const { net, calls } = transport();
   const { publicKey, privateKey } = await generateKeyPair("ES256");
   const keys = {
     publicKey: await exportSPKI(publicKey),
@@ -492,4 +492,26 @@ test("T-01 stop during DNS prevents even starting the connection", async (t) => 
   };
   assert.equal((await subscribe()).status, 503);
   assert.equal(attempts, 0);
+});
+
+import { createHash } from "node:crypto";
+
+test("T-11 inspect interrupted initialization before subscription schema", async (t) => {
+  const { db, boundary, open, removed, listeners } = await trial(t);
+  assert.equal(
+    db.sql.prepare("SELECT 1 FROM sqlite_schema WHERE name='subscriptions'").get(),
+    undefined,
+  );
+  db.sql.exec("CREATE TABLE trial(config TEXT PRIMARY KEY,stopped INTEGER,pid INTEGER)");
+  db.sql
+    .prepare("INSERT INTO trial VALUES(?,0,?)")
+    .run(createHash("sha256").update(boundary.read()).digest("hex"), process.pid);
+  db.close();
+  await assert.rejects(launch({ ...boundary, database: open }));
+  const view = runtime.inspect({ ...boundary, database: open }, () => false);
+  assert.equal(listeners.size, 0);
+  assert.deepEqual(view.admin("jobs"), []);
+  assert.deepEqual(view.admin("notices"), []);
+  view.withdraw(true);
+  assert.ok(removed());
 });

@@ -32,7 +32,7 @@ export const events = [
     payloadSchema: z.toJSONSchema(z.strictObject({ message_id: ref })),
   },
 ];
-type Packet = { body: Buffer; headers: Record<string, string> };
+type Packet = { verification: boolean; body: Buffer; headers: Record<string, string> };
 export type Network = {
   resolve: (host: string) => Promise<string[]>;
   send: (
@@ -59,7 +59,7 @@ export const network: Network = {
           rejectUnauthorized: true,
           lookup: (_h, _o, cb) => cb(null, ip, 4),
         },
-        (res) => readResponse(res).then(resolve, reject),
+        (res) => readResponse(res, p.verification).then(resolve, reject),
       );
       req.on("error", reject).once("socket", (socket) =>
         socket.once("secureConnect", () => {
@@ -138,9 +138,7 @@ export class Subscriptions {
         .prepare("INSERT INTO events(id,life,body,due) VALUES(?,?,?,?)")
         .run(m.message_id, current.life, body, m.created);
     };
-    db.sql.exec(
-      "CREATE TABLE IF NOT EXISTS subscriptions(id TEXT PRIMARY KEY,revision INTEGER,life TEXT,until INTEGER,binding TEXT,box TEXT,state TEXT)",
-    );
+    ensureSubscriptions(db);
   }
   row() {
     return this.db.sql.prepare("SELECT * FROM subscriptions").get() as Row | undefined;
@@ -224,6 +222,7 @@ export class Subscriptions {
     event: string,
     body: Buffer,
     guard: () => void,
+    verification = false,
   ) {
     check(body.length <= 262144 && url === this.destination);
     const target = new URL(url),
@@ -248,14 +247,14 @@ export class Subscriptions {
     const response = await this.net.send(
       target,
       addresses[0],
-      { body, headers },
+      { body, headers, verification },
       (peer) => {
         check(!signal.aborted && peer === addresses[0] && this.db.now() - start < 10000);
         guard();
       },
       signal,
     );
-    check(this.db.now() - start < 10000 && response.body.length <= 4096);
+    check(this.db.now() - start < 10000 && (!verification || response.body.length <= 4096));
     return response;
   }
   async subscribe(input: unknown) {
@@ -308,6 +307,7 @@ export class Subscriptions {
         opaque(),
         Buffer.from(JSON.stringify({ type: "verification", challenge })),
         guard,
+        true,
       );
       check(
         res.status >= 200 &&
@@ -330,12 +330,15 @@ export class Subscriptions {
   }
 }
 
-export function readResponse(res: import("node:stream").Readable & { statusCode?: number }) {
+export function readResponse(
+  res: import("node:stream").Readable & { statusCode?: number },
+  verification = false,
+) {
   return new Promise<{ status: number; body: Buffer }>((resolve, reject) => {
-    if (res.statusCode === 410 || res.statusCode === 413) {
+    if (!verification || res.statusCode === 410 || res.statusCode === 413) {
       res.on("error", () => {});
       res.destroy();
-      resolve({ status: res.statusCode, body: Buffer.alloc(0) });
+      resolve({ status: res.statusCode ?? 0, body: Buffer.alloc(0) });
       return;
     }
     const chunks: Buffer[] = [];
@@ -349,4 +352,10 @@ export function readResponse(res: import("node:stream").Readable & { statusCode?
       })
       .on("end", () => resolve({ status: res.statusCode ?? 0, body: Buffer.concat(chunks) }));
   });
+}
+
+export function ensureSubscriptions(db: Ledger) {
+  db.sql.exec(
+    "CREATE TABLE IF NOT EXISTS subscriptions(id TEXT PRIMARY KEY,revision INTEGER,life TEXT,until INTEGER,binding TEXT,box TEXT,state TEXT)",
+  );
 }

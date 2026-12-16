@@ -9,7 +9,7 @@ export const unsub = {
 };
 export const sub = (n = 24) => ({ ...unsub, delivery: { ...unsub.delivery, secret: secret(n) } });
 export const address = [93, 180, 12, 4].join(".");
-export function hooks(db: Ledger) {
+export function transport() {
   const calls: { body: Buffer; headers: Record<string, string> }[] = [];
   const net: Network = {
     resolve: async () => [address],
@@ -19,6 +19,10 @@ export function hooks(db: Ledger) {
       return { status: 200, body: packet.body };
     },
   };
+  return { net, calls };
+}
+export function hooks(db: Ledger) {
+  const { net, calls } = transport();
   const create = (other = db) => new Subscriptions(other, Buffer.alloc(32, 2), url, net);
   return { calls, net, create, h: create() };
 }
