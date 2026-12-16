@@ -50,7 +50,7 @@ export class Ledger {
     this.sql.exec(`PRAGMA journal_mode=WAL;PRAGMA synchronous=FULL;PRAGMA foreign_keys=ON;PRAGMA busy_timeout=3000;
  CREATE TABLE IF NOT EXISTS messages(id TEXT PRIMARY KEY,room TEXT,seq INTEGER,tenant TEXT,producer TEXT,key TEXT,intent TEXT,data TEXT,UNIQUE(room,seq),UNIQUE(tenant,producer,key));
  CREATE TABLE IF NOT EXISTS positions(token TEXT PRIMARY KEY,binding TEXT,seq INTEGER);
- CREATE TABLE IF NOT EXISTS tasks(id TEXT PRIMARY KEY,context TEXT UNIQUE,request TEXT,state TEXT DEFAULT 'queued',generation INTEGER DEFAULT 1);
+ CREATE TABLE IF NOT EXISTS tasks(id TEXT PRIMARY KEY,context TEXT UNIQUE,request TEXT,state TEXT DEFAULT 'queued',generation INTEGER DEFAULT 1,claim TEXT,expires INTEGER,result TEXT);
  CREATE TABLE IF NOT EXISTS answers(parent TEXT PRIMARY KEY,answer TEXT UNIQUE);
  CREATE TABLE IF NOT EXISTS evidence(id TEXT,kind TEXT,at INTEGER,actor TEXT,generation INTEGER);
  CREATE TABLE IF NOT EXISTS sender(key TEXT PRIMARY KEY,data TEXT); CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY REFERENCES messages(id),state TEXT DEFAULT 'queued');`);
@@ -102,6 +102,16 @@ export class Ledger {
     return { message_id: m.message_id, queued: m.created };
   }
   valid(m: Message) {
+    if (m.task_ref && m.from === "dot") {
+      const slot = this.sql.prepare("SELECT * FROM tasks WHERE id=?").get(m.task_ref);
+      if (
+        !slot ||
+        slot.generation !== m.input.processing_generation ||
+        slot.claim !== m.input.claim_ref ||
+        (slot.result !== m.message_id && this.now() >= Number(slot.expires))
+      )
+        return false;
+    }
     const r = this.current();
     return (
       r.active &&
@@ -153,9 +163,14 @@ export class Ledger {
       check(m && m.from !== side && this.valid(m));
       const r = m.registration;
       this.record(m, "fetch", r[side].subject);
+      const slot = m.task_ref
+        ? this.sql.prepare("SELECT * FROM tasks WHERE id=?").get(m.task_ref)
+        : undefined;
       const answered = this.sql.prepare("SELECT 1 FROM answers WHERE parent=?").get(id);
       return {
         message_id: id,
+        processing_generation: slot?.generation,
+        unanswered: m.task_ref ? this.questions(m.task_ref).unanswered : [],
         seq: m.seq,
         kind: m.input.kind,
         text: m.input.text,
@@ -166,11 +181,63 @@ export class Ledger {
         range: r.range,
         response_due_at: new Date(r.due).toISOString(),
         reply_via:
-          answered || !r[side].write
+          answered || slot?.state === "completed" || !r[side].write
             ? null
             : { tool: "post_message", context_ref: r.id, reply_ref: m.reply },
       };
     });
+  }
+  questions(task: string) {
+    const rows = this.sql
+      .prepare(
+        `SELECT m.id,a.answer,EXISTS(SELECT 1 FROM evidence WHERE id=a.answer AND kind='fetch') seen FROM messages m LEFT JOIN answers a ON a.parent=m.id WHERE json_extract(m.data,'$.task_ref')=? AND json_extract(m.data,'$.input.kind')='question'`,
+      )
+      .all(task);
+    return {
+      unanswered: rows.filter((q) => !q.answer).map((q) => q.id),
+      ready: rows.every((q) => q.seen),
+    };
+  }
+  claim(side: Side, input: unknown) {
+    const { task_ref, message_id, processing_generation } = tools.claim_task.parse(input);
+    return this.tx(() => {
+      const m = this.find("id=?", message_id);
+      const slot = this.sql
+        .prepare("SELECT * FROM tasks WHERE id=? AND request=?")
+        .get(task_ref, message_id);
+      check(
+        side === "dot" &&
+          m &&
+          this.valid(m) &&
+          m.registration.dot.write &&
+          slot &&
+          slot.generation === processing_generation &&
+          slot.state !== "completed",
+      );
+      check(this.sql.prepare("SELECT 1 FROM evidence WHERE id=? AND kind='fetch'").get(message_id));
+      const { unanswered, ready } = this.questions(task_ref);
+      const granted = !slot.claim;
+      const expires = granted
+        ? Math.min(this.now() + 1800000, m.registration.until)
+        : Number(slot.expires);
+      check(this.now() < expires);
+      const claim_ref = granted ? opaque() : undefined;
+      const state = slot.state === "waiting_input" && ready ? "started" : String(slot.state);
+      this.sql
+        .prepare("UPDATE tasks SET state=?,claim=?,expires=? WHERE id=?")
+        .run(state, claim_ref ?? slot.claim, expires, task_ref);
+      return { granted, claim_ref, expires, state, processing_generation, unanswered };
+    });
+  }
+  reconcile(task: string, stopped: boolean, checked: boolean) {
+    check(stopped && checked);
+    check(
+      this.sql
+        .prepare(
+          "UPDATE tasks SET claim=NULL,expires=NULL,generation=generation+1,state='queued' WHERE id=? AND claim IS NOT NULL AND state!='completed'",
+        )
+        .run(task).changes,
+    );
   }
   jobs() {
     return this.sql.prepare("SELECT * FROM jobs").all();
@@ -230,7 +297,34 @@ export class Ledger {
       if (p.kind === "request") check(side === "orca" && !slot && !parent && !p.task_ref);
       else {
         check(p.task_ref === slot?.id);
-        if (p.kind === "answer") check(parent?.input.kind === "question");
+        if (slot) {
+          check(slot.state !== "completed");
+          if (side === "dot")
+            check(
+              slot.claim &&
+                p.claim_ref === slot.claim &&
+                p.processing_generation === slot.generation &&
+                this.now() < Number(slot.expires),
+            );
+          if (p.kind === "progress" || p.kind === "result" || p.kind === "question") {
+            check(
+              side === "dot"
+                ? parent?.message_id === slot.request
+                : p.kind === "question" && parent?.input.kind === "progress",
+            );
+            if (p.kind === "question")
+              check(slot.state === "started" || slot.state === "waiting_input");
+            if (p.kind === "result")
+              check(
+                slot.state === "started" &&
+                  p.scope_ref === r.scope &&
+                  this.questions(String(slot.id)).ready,
+              );
+          } else
+            check(
+              p.kind === "message" || (p.kind === "answer" && parent?.input.kind === "question"),
+            );
+        } else if (p.kind === "answer") check(parent?.input.kind === "question");
         else check(p.kind === "message" || (p.kind === "question" && !slot && !parent));
       }
       const seq =
@@ -248,6 +342,16 @@ export class Ledger {
         task_ref: p.kind === "request" ? opaque() : p.task_ref,
         in_reply_to: parent?.message_id,
       };
+      if (slot) {
+        if (p.kind === "progress" && slot.state === "queued")
+          this.sql.prepare("UPDATE tasks SET state='started' WHERE id=?").run(slot.id);
+        if (p.kind === "question")
+          this.sql.prepare("UPDATE tasks SET state='waiting_input' WHERE id=?").run(slot.id);
+        if (p.kind === "result")
+          this.sql
+            .prepare("UPDATE tasks SET state='completed',result=? WHERE id=?")
+            .run(m.message_id, slot.id);
+      }
       if (p.kind === "request")
         this.sql
           .prepare("INSERT INTO tasks(id,context,request) VALUES(?,?,?)")
