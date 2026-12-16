@@ -99,7 +99,21 @@ export class Ledger {
         m.registration.id === r.id &&
         m.registration[side].connection === r[side].connection,
     );
-    return { message_id: m.message_id, queued: m.created };
+    const first = (...kinds: string[]) =>
+      this.sql
+        .prepare(
+          "SELECT min(at) at FROM evidence WHERE id=? AND kind IN (SELECT value FROM json_each(?))",
+        )
+        .get(m.message_id, JSON.stringify(kinds))?.at ?? null;
+    return {
+      message_id: m.message_id,
+      queued: m.created,
+      callback_accepted: first("callback_accepted"),
+      target_admitted: first("target_admitted"),
+      fetch: first("fetch"),
+      display: first("display"),
+      target_observed: first("fetch", "display"),
+    };
   }
   valid(m: Message) {
     if (m.task_ref && m.from === "dot") {
