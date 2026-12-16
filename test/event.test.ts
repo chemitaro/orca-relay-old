@@ -75,3 +75,95 @@ test("T-07 reverse order and missing events recover from saved cursor", async (t
   assert.deepEqual(accept(1), []);
   assert.deepEqual(accept(2), []);
 });
+test("T-07 410 stops renewed life only", async (t) => {
+  for (const replace of [false, true]) {
+    const { db } = fixture(t);
+    const { net, h } = hooks(db);
+    await h.subscribe(sub());
+    const { message_id } = db.post("orca", msg);
+    const send = net.send;
+    net.send = async (_, ip, _p, b) => {
+      b(ip);
+      net.send = send;
+      if (replace) h.unsubscribe(unsub);
+      await h.subscribe(sub());
+      return { status: 410, body: Buffer.alloc(0) };
+    };
+    await deliver(h, message_id);
+    assert.equal(!!h.active(), replace);
+  }
+});
+test("T-07 no expired signature at TLS write", async (t) => {
+  const { db, clock } = fixture(t);
+  const { net, h, calls } = hooks(db);
+  await h.subscribe(sub());
+  await h.subscribe(sub(32));
+  clock.ms += 59999;
+  const { message_id } = db.post("orca", msg);
+  const send = net.send;
+  net.send = async (...args) => {
+    clock.ms++;
+    return send(...args);
+  };
+  await deliver(h, message_id);
+  assert.equal(calls.length, 2);
+});
+
+import { PassThrough } from "node:stream";
+import { readResponse } from "../src/webhook.ts";
+
+test("T-07 permanent status survives truncated response", async () => {
+  for (const statusCode of [410, 413]) {
+    const res = Object.assign(new PassThrough(), { statusCode });
+    const result = readResponse(res);
+    res.destroy(Object.assign(Error(), { code: "ECONNRESET" }));
+    assert.equal((await result).status, statusCode);
+  }
+});
+test("T-07 signed event must match the listed ID before advancing", async (t) => {
+  const { db, open } = fixture(t);
+  const { h, calls } = hooks(db);
+  const { id } = await h.subscribe(sub());
+  const a = db.post("orca", msg);
+  const b = db.post("orca", { ...msg, client_msg_id: "other" });
+  await deliver(h, a.message_id);
+  const { headers, body } = calls[1];
+  const key = Buffer.alloc(24, 7);
+  for (const message_id of [undefined, b.message_id]) {
+    const wrong = Buffer.from(
+      JSON.stringify({ ...JSON.parse(body.toString()), data: { message_id } }),
+    );
+    const sig = createHmac("sha256", key)
+      .update(headers["webhook-id"] + "." + headers["webhook-timestamp"] + ".")
+      .update(wrong)
+      .digest("base64");
+    assert.throws(() =>
+      receive(db, id, key, { ...headers, "webhook-signature": "v1," + sig }, wrong),
+    );
+  }
+  assert.deepEqual(receive(db, id, key, headers, body), [a.message_id, b.message_id]);
+  assert.deepEqual(
+    open()
+      .sql.prepare("SELECT id FROM pending ORDER BY rowid")
+      .all()
+      .map((x) => x.id),
+    [a.message_id, b.message_id],
+  );
+});
+test("T-06 verification and rotated notification signatures on wire", async (t) => {
+  const { db } = fixture(t);
+  const { h, calls } = hooks(db);
+  await h.subscribe(sub());
+  await h.subscribe(sub(32));
+  await deliver(h, db.post("orca", msg).message_id);
+  assert.equal(calls.length, 3);
+  for (const [i, { body, headers }] of calls.entries()) {
+    const prefix = headers["webhook-id"] + "." + headers["webhook-timestamp"] + ".";
+    const expected = [[24], [32], [32, 24]][i].map(
+      (n) =>
+        "v1," +
+        createHmac("sha256", Buffer.alloc(n, 7)).update(prefix).update(body).digest("base64"),
+    );
+    assert.equal(headers["webhook-signature"], expected.join(" "));
+  }
+});

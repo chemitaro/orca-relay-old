@@ -35,6 +35,7 @@ export async function deliver(h: Subscriptions, id: string, allow = () => true) 
           allow() &&
             db.valid(m) &&
             h.active()?.revision === s.revision &&
+            (s.secrets.length === 1 || db.now() < s.rotation) &&
             db.sql.prepare("SELECT 1 FROM jobs WHERE id=? AND state='sending'").get(id),
         );
       })
@@ -50,7 +51,10 @@ export async function deliver(h: Subscriptions, id: string, allow = () => true) 
   }
   db.tx(() => {
     db.sql.prepare("UPDATE attempts SET status=? WHERE id=? AND n=?").run(status, id, n);
-    if (status === 410) h.disable(s);
+    if (status === 410) {
+      const current = h.row();
+      if (current?.life === s.life) h.disable(current);
+    }
     if (status >= 200 && status < 300) {
       db.record(m, "callback_accepted", s.id);
       state("accepted");
@@ -87,6 +91,13 @@ export function receive(
   const event = JSON.parse(body.toString());
   check(event.name === name && id === event.eventId);
   return db.tx(() => {
+    const message = event.data?.message_id;
+    check(typeof message === "string");
+    const saved = db.sql.prepare("SELECT body FROM events WHERE id=?").get(message);
+    check(saved && body.equals(Buffer.from(saved.body as Uint8Array)));
+    db.sql.exec(
+      "CREATE TABLE IF NOT EXISTS pending(subscription TEXT,id TEXT,PRIMARY KEY(subscription,id))",
+    );
     if (!db.sql.prepare("INSERT OR IGNORE INTO inbox VALUES(?,?)").run(subscription, id).changes)
       return [];
     let cursor = db.sql
@@ -99,6 +110,13 @@ export function receive(
       cursor = page.next_cursor;
       if (page.messages.length < 50) break;
     }
+    const save = db.sql.prepare("INSERT OR IGNORE INTO pending VALUES(?,?)");
+    for (const item of ids) save.run(subscription, item);
+    check(
+      db.sql
+        .prepare("SELECT 1 FROM pending WHERE subscription=? AND id=?")
+        .get(subscription, message),
+    );
     db.sql.prepare("INSERT OR REPLACE INTO scans VALUES(?,?)").run(subscription, cursor);
     return ids;
   });

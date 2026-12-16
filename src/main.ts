@@ -4,7 +4,7 @@ import { dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { check, Ledger } from "./ledger.ts";
 import { runner } from "./orca.ts";
-import { launch } from "./runtime.ts";
+import { inspect, launch } from "./runtime.ts";
 import { boot, privateRead } from "./start.ts";
 import { network } from "./webhook.ts";
 
@@ -49,7 +49,7 @@ async function listen(port: number, handle: (request: Request) => Promise<Respon
   };
 }
 
-async function main(path: string) {
+async function main(path: string, offline = false) {
   // Tests only use launch with injected boundaries.
   check(!process.permission || (process.permission.has("net") && process.permission.has("child")));
   const root = dirname(resolve(path));
@@ -57,9 +57,11 @@ async function main(path: string) {
   const file = join(root, "ledger.sqlite3"),
     credentials = join(root, "credentials");
   const files = [file, `${file}-wal`, `${file}-shm`];
-  const app = await launch({
+  if (offline) check(existsSync(file));
+  const boundary: Parameters<typeof launch>[0] = {
     read: () => privateRead(path),
     credentials: () => privateRead(credentials),
+    formal: () => JSON.parse(privateRead(join(root, "formal.json"))),
     database: (current) => {
       for (const f of files) {
         try {
@@ -79,12 +81,22 @@ async function main(path: string) {
     execute: runner,
     now: Date.now,
     withdraw: () => {
-      for (const f of [credentials, ...files]) {
+      for (const f of [credentials, join(root, "formal.json"), ...files]) {
         if (existsSync(f)) unlinkSync(f);
         check(!existsSync(f));
       }
     },
-  });
+  };
+  const app = offline
+    ? inspect(boundary, (pid) => {
+        try {
+          process.kill(pid, 0);
+          return true;
+        } catch (e) {
+          return (e as NodeJS.ErrnoException).code !== "ESRCH";
+        }
+      })
+    : await launch(boundary);
   const timer = setInterval(() => void app.tick(), 1000);
   const lines = createInterface({ input: process.stdin, terminal: false });
   function stop() {
@@ -113,7 +125,12 @@ async function main(path: string) {
     stop();
   }
 }
-if (import.meta.main)
+if (import.meta.main && process.argv.length === 4 && process.argv[2] === "--inspect") {
+  main(process.argv[3], true).catch(() => {
+    process.stderr.write("closed\n");
+    process.exitCode = 1;
+  });
+} else if (import.meta.main)
   boot(process.argv.slice(2), (path) => {
     main(path).catch(() => {
       process.stderr.write("closed\n");

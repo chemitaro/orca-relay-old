@@ -18,8 +18,16 @@ test("T-04 valid references cannot switch execution slots", (t) => {
   const via = db.get("dot", b.message_id).reply_via;
   assert.ok(via);
   Object.assign(config, original);
+  const own = db.get("dot", a.message_id).reply_via;
+  const { claim_ref } = db.claim("dot", {
+    task_ref: a.task_ref,
+    message_id: a.message_id,
+    processing_generation: 1,
+  });
+  const work = { ...msg, claim_ref, processing_generation: 1 };
   for (const task_ref of [a.task_ref, b.task_ref])
-    assert.throws(() => db.post("dot", { ...msg, task_ref, reply_ref: via.reply_ref }));
+    assert.throws(() => db.post("dot", { ...work, task_ref, reply_ref: via.reply_ref }));
+  db.post("dot", { ...work, task_ref: a.task_ref, reply_ref: own?.reply_ref });
   assert.throws(() => db.get("dot", b.message_id));
   assert.throws(() => db.get("orca", a.message_id));
 });

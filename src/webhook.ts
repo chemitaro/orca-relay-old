@@ -59,18 +59,7 @@ export const network: Network = {
           rejectUnauthorized: true,
           lookup: (_h, _o, cb) => cb(null, ip, 4),
         },
-        (res) => {
-          const chunks: Buffer[] = [];
-          let size = 0;
-          res
-            .on("error", reject)
-            .on("data", (b: Buffer) => {
-              size += b.length;
-              if (size > 4096) res.destroy(Error("oversize"));
-              else chunks.push(b);
-            })
-            .on("end", () => resolve({ status: res.statusCode ?? 0, body: Buffer.concat(chunks) }));
-        },
+        (res) => readResponse(res).then(resolve, reject),
       );
       req.on("error", reject).once("socket", (socket) =>
         socket.once("secureConnect", () => {
@@ -255,6 +244,7 @@ export class Subscriptions {
       "X-MCP-Subscription-Id": id,
       "webhook-signature": secrets.map((s) => sign(s, event, time, body)).join(" "),
     };
+    guard();
     const response = await this.net.send(
       target,
       addresses[0],
@@ -322,7 +312,7 @@ export class Subscriptions {
       check(
         res.status >= 200 &&
           res.status < 300 &&
-          equal(challenge, JSON.parse(res.body.toString()).challenge),
+          equal(challenge, z.string().parse(JSON.parse(res.body.toString()).challenge)),
       );
       verified = this.db.now();
     }
@@ -338,4 +328,25 @@ export class Subscriptions {
     });
     return { id, refreshBefore: new Date(row.until).toISOString(), cursor: null, truncated: false };
   }
+}
+
+export function readResponse(res: import("node:stream").Readable & { statusCode?: number }) {
+  return new Promise<{ status: number; body: Buffer }>((resolve, reject) => {
+    if (res.statusCode === 410 || res.statusCode === 413) {
+      res.on("error", () => {});
+      res.destroy();
+      resolve({ status: res.statusCode, body: Buffer.alloc(0) });
+      return;
+    }
+    const chunks: Buffer[] = [];
+    let size = 0;
+    res
+      .on("error", reject)
+      .on("data", (b: Buffer) => {
+        size += b.length;
+        if (size > 4096) res.destroy(Error("oversize"));
+        else chunks.push(b);
+      })
+      .on("end", () => resolve({ status: res.statusCode ?? 0, body: Buffer.concat(chunks) }));
+  });
 }

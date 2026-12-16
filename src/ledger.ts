@@ -280,14 +280,14 @@ export class Ledger {
       return { granted, claim_ref, expires, state, processing_generation, unanswered };
     });
   }
-  reconcile(task: string, stopped: boolean, checked: boolean) {
+  reconcile(task: string, stopped: boolean, checked: boolean, generation: number) {
     check(stopped && checked);
     check(
       this.sql
         .prepare(
-          "UPDATE tasks SET claim=NULL,expires=NULL,generation=generation+1,state='queued' WHERE id=? AND claim IS NOT NULL AND state!='completed'",
+          "UPDATE tasks SET claim=NULL,expires=NULL,generation=generation+1,state='queued' WHERE id=? AND generation=? AND claim IS NOT NULL AND state!='completed'",
         )
-        .run(task).changes,
+        .run(task, generation).changes,
     );
   }
   reserve?: (m: Message) => void;
@@ -346,11 +346,22 @@ export class Ledger {
             this.valid(parent) &&
             parent.task_ref === p.task_ref,
         );
-      if (p.kind === "request") check(side === "orca" && !slot && !parent && !p.task_ref);
-      else {
+      if (p.kind === "request") {
+        check(side === "orca" && !slot && !parent && !p.task_ref);
+        check(
+          !this.sql
+            .prepare(`SELECT 1 FROM messages m LEFT JOIN answers a ON a.parent=m.id
+          WHERE json_extract(m.data,'$.registration.id')=? AND json_extract(m.data,'$.input.kind')='question'
+          AND json_extract(m.data,'$.task_ref') IS NULL AND a.answer IS NULL`)
+            .get(r.id),
+        );
+      } else {
         check(p.task_ref === slot?.id);
         if (slot) {
           check(slot.state !== "completed");
+          check(
+            p.processing_generation === undefined || p.processing_generation === slot.generation,
+          );
           if (side === "dot")
             check(
               slot.claim &&

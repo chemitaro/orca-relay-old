@@ -44,6 +44,29 @@ export function monitor(db: Ledger) {
           missing("progress", end, "check latest progress");
       }
     }
-    return db.sql.prepare("SELECT * FROM notices ORDER BY due,id,kind").all();
+    return db.sql
+      .prepare("SELECT * FROM notices ORDER BY due,id,kind")
+      .all()
+      .map((n) => {
+        const evidence = db.sql
+          .prepare("SELECT kind,at FROM evidence WHERE id=? ORDER BY at DESC,rowid DESC")
+          .all(n.id);
+        const m = messages.find((m) => m.message_id === n.id);
+        const expected =
+          m?.from === "orca"
+            ? ["callback_accepted", "fetch"]
+            : ["target_admitted", "fetch", "display"];
+        const missing = expected.filter((k) => !evidence.some((e) => e.kind === k));
+        if (n.kind !== "arrival") missing.push(String(n.kind) + "_by_deadline");
+        return {
+          ...n,
+          id: n.id,
+          kind: n.kind,
+          due: n.due,
+          last_kind: evidence[0]?.kind ?? "queued",
+          last_at: evidence[0]?.at ?? m?.created,
+          missing,
+        };
+      });
   });
 }

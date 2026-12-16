@@ -11,14 +11,17 @@ export function assemble(
   contract: () => unknown,
   execute: Runner,
   allowed: (side: Side) => boolean,
+  formal: () => unknown = () => null,
+  authorized: (s: Side) => boolean = allowed,
 ) {
   const { db } = h;
   let running = true;
-  const enabled = (s: Side) =>
-    running && allowed(s) && db.current().active && db.now() < db.current().until;
+  const current = (s: Side) =>
+    running && authorized(s) && db.current().active && db.now() < db.current().until;
+  const enabled = (s: Side) => current(s) && allowed(s);
   db.sql.exec("UPDATE jobs SET state='held' WHERE state='sending'");
   function invoke(side: Side, method: string, args: unknown) {
-    check(enabled(side));
+    check(method === "events/unsubscribe" ? current(side) : enabled(side));
     switch (method) {
       case "post_message":
         return db.post(side, args);
@@ -43,11 +46,15 @@ export function assemble(
   }
   return {
     async http(side: Side, a: Auth, r: Request) {
-      if (!enabled(side)) return new Response(null, { status: 503 });
-      const response = await handle(side, a, r, db.now, (method, args) =>
-        invoke(side, method, args),
-      );
-      return enabled(side) ? response : new Response(null, { status: 503 });
+      if (!current(side)) return new Response(null, { status: 503 });
+      let admitted = false;
+      const response = await handle(side, a, r, db.now, (method, args) => {
+        admitted = method === "events/unsubscribe" || enabled(side);
+        return invoke(side, method, args);
+      });
+      return current(side) && (admitted || enabled(side))
+        ? response
+        : new Response(null, { status: 503 });
     },
     async tick() {
       if (!running) return;
@@ -59,7 +66,7 @@ export function assemble(
           m = db.delivery(id);
         if (!m) continue;
         if (m.from === "orca") await deliver(h, id, () => enabled("dot"));
-        else await run(db, id, () => (enabled("orca") ? contract() : null), execute);
+        else await run(db, id, () => (enabled("orca") ? contract() : null), execute, formal);
       }
     },
     stop() {

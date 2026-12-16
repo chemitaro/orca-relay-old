@@ -48,6 +48,7 @@ const schema = z.strictObject({
 type Boundary = {
   read: () => string;
   credentials: () => string;
+  formal?: () => unknown;
   database: (current: () => Registration) => Ledger;
   network: Network;
   execute: (path: string) => Runner;
@@ -55,6 +56,43 @@ type Boundary = {
   now: () => number;
   withdraw: () => void;
 };
+export function inspect(b: Boundary, alive: (pid: number) => boolean) {
+  const raw = b.read();
+  const cfg = schema.parse(JSON.parse(raw));
+  const db = b.database(() => cfg.registration);
+  try {
+    db.tx(() => {
+      const prior = db.sql.prepare("SELECT config,pid FROM trial").get();
+      check(
+        prior &&
+          prior.config === createHash("sha256").update(raw).digest("hex") &&
+          typeof prior.pid === "number" &&
+          prior.pid > 0 &&
+          !alive(prior.pid),
+      );
+      db.sql.exec(
+        "UPDATE trial SET stopped=1;UPDATE jobs SET state='held' WHERE state IN ('queued','sending');UPDATE subscriptions SET state='off',box='',revision=revision+1 WHERE state!='off'",
+      );
+    });
+  } catch (e) {
+    db.close();
+    throw e;
+  }
+  return {
+    admin(command: string, _data?: unknown) {
+      if (command === "jobs") return db.jobs();
+      if (command === "notices") return monitor(db);
+      throw Error("denied");
+    },
+    tick: async () => {},
+    stop: () => db.close(),
+    withdraw(confirmed: boolean) {
+      check(confirmed === true);
+      db.close();
+      b.withdraw();
+    },
+  };
+}
 export async function launch(b: Boundary) {
   const raw = b.read(),
     cfg = schema.parse(JSON.parse(raw)),
@@ -105,14 +143,15 @@ export async function launch(b: Boundary) {
     }
   };
   db.sql.exec(
-    "CREATE TABLE IF NOT EXISTS budget(side TEXT PRIMARY KEY,n INTEGER); CREATE TABLE IF NOT EXISTS trial(config TEXT PRIMARY KEY,stopped INTEGER)",
+    "CREATE TABLE IF NOT EXISTS budget(side TEXT PRIMARY KEY,n INTEGER); CREATE TABLE IF NOT EXISTS trial(config TEXT PRIMARY KEY,stopped INTEGER,pid INTEGER)",
   );
   const fingerprint = createHash("sha256").update(raw).digest("hex");
   const prior = db.sql.prepare("SELECT * FROM trial").get();
   if (prior) {
-    check(prior.config === fingerprint && !prior.stopped);
-    db.sql.exec("UPDATE jobs SET state='held' WHERE state IN ('queued','sending')");
-  } else db.sql.prepare("INSERT INTO trial VALUES(?,0)").run(fingerprint);
+    key.fill(0);
+    db.close();
+    throw Error("denied");
+  } else db.sql.prepare("INSERT INTO trial VALUES(?,0,?)").run(fingerprint, process.pid);
   const available = (s: Side) =>
     current() &&
     Number(db.sql.prepare("SELECT n FROM budget WHERE side=?").get(s)?.n ?? 0) < cfg[s].max;
@@ -127,8 +166,9 @@ export async function launch(b: Boundary) {
       check(available("dot"));
       return b.network.resolve(host);
     },
-    send: (url, ip, packet, before, signal) =>
-      b.network.send(
+    send: (url, ip, packet, before, signal) => {
+      check(available("dot"));
+      return b.network.send(
         url,
         ip,
         packet,
@@ -137,7 +177,8 @@ export async function launch(b: Boundary) {
           spend("dot");
         },
         signal,
-      ),
+      );
+    },
   });
   const relay = assemble(
     h,
@@ -147,6 +188,8 @@ export async function launch(b: Boundary) {
       return b.execute(cfg.executable)(args, body);
     },
     available,
+    b.formal,
+    current,
   );
   function stop() {
     if (stopped) return;
@@ -265,9 +308,14 @@ export async function launch(b: Boundary) {
         );
       if (command === "reconcile") {
         const p = z
-          .strictObject({ task_ref: ref, stopped: z.literal(true), checked: z.literal(true) })
+          .strictObject({
+            task_ref: ref,
+            processing_generation: positive,
+            stopped: z.literal(true),
+            checked: z.literal(true),
+          })
           .parse(data);
-        return db.reconcile(p.task_ref, p.stopped, p.checked);
+        return db.reconcile(p.task_ref, p.stopped, p.checked, p.processing_generation);
       }
       throw Error("denied");
     },

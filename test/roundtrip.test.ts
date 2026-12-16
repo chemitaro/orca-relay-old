@@ -299,3 +299,197 @@ test("T-11 revocation while authenticating prevents even discovery", async (t) =
   config.active = false;
   assert.equal((await response).status, 503);
 });
+async function trial(t: import("node:test").TestContext) {
+  const f = fixture(t);
+  const { db, config } = f;
+  const { net, calls } = hooks(db);
+  const { publicKey, privateKey } = await generateKeyPair("ES256");
+  const keys = {
+    publicKey: await exportSPKI(publicKey),
+    bearer: "synthetic".repeat(5),
+    protection: Buffer.alloc(32, 1).toString("base64"),
+  };
+  const route = {
+    host: "relay.invalid",
+    origin: "https://relay.invalid",
+    registration: config.id,
+    approved: true,
+    until: 50000,
+    max: 1,
+    secretRef: "credentials",
+    version: config.scope,
+  };
+  const cfg = {
+    registration: config,
+    owner: "owner",
+    workspace: "work",
+    contract,
+    executable: "/synthetic",
+    issuer: "https://issuer.invalid",
+    resource: "https://relay.invalid/mcp",
+    client: "fixture",
+    orca: { ...route, port: 8100, destination: contract.execution },
+    dot: { ...route, port: 8101, destination: url },
+  };
+  const jwt = await new SignJWT({
+    iss: cfg.issuer,
+    sub: config.dot.subject,
+    aud: cfg.resource,
+    client_id: cfg.client,
+    scope: "relay",
+    exp: 500,
+  })
+    .setProtectedHeader({ alg: "ES256" })
+    .sign(privateKey);
+  const listeners = new Map<number, (req: Request) => Promise<Response>>();
+  const effects: string[][] = [];
+  let removed = false;
+  const boundary = {
+    read: () => JSON.stringify(cfg),
+    credentials: () => JSON.stringify(keys),
+    database: () => db,
+    network: net,
+    execute: () => async (args: string[]) => {
+      effects.push(args);
+      return "ok";
+    },
+    listen: async (port: number, handler: (req: Request) => Promise<Response>) => {
+      listeners.set(port, handler);
+      return () => {
+        listeners.delete(port);
+      };
+    },
+    withdraw: () => {
+      removed = true;
+    },
+    now: db.now,
+  };
+  const subscribe = (method = "events/subscribe", params: unknown = sub()) => {
+    const handler = listeners.get(cfg.dot.port);
+    assert.ok(handler);
+    return handler(
+      new Request(cfg.resource, {
+        method: "POST",
+        headers: {
+          host: route.host,
+          "content-type": "application/json",
+          "mcp-protocol-version": "2025-11-25",
+          authorization: "Bearer " + jwt,
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+      }),
+    );
+  };
+  return {
+    ...f,
+    net,
+    calls,
+    keys,
+    cfg,
+    boundary,
+    effects,
+    listeners,
+    subscribe,
+    removed: () => removed,
+  };
+}
+
+import { unsub } from "./hooks.ts";
+
+test("T-01 last verification returns its result and allows removal", async (t) => {
+  const { boundary, subscribe, calls, db } = await trial(t);
+  const app = await launch(boundary);
+  const response = await subscribe();
+  assert.equal(response.status, 200);
+  assert.ok((await response.json()).result.id);
+  db.post("orca", msg);
+  await app.tick();
+  assert.equal(calls.length, 1);
+  assert.equal((await subscribe()).status, 503);
+  assert.deepEqual((await (await subscribe("events/unsubscribe", unsub)).json()).result, {});
+  assert.equal(db.sql.prepare("SELECT state FROM subscriptions").get()?.state, "off");
+  app.stop();
+});
+test("T-01 launch enforces both budgets and exact deadline", async (t) => {
+  for (const expired of [false, true]) {
+    const { boundary, db, effects, clock, cfg, calls, subscribe } = await trial(t);
+    cfg.dot.max = 2;
+    const app = await launch(boundary);
+    assert.equal((await subscribe()).status, 200);
+    for (const client_msg_id of ["first", "second"]) {
+      db.post("dot", { ...msg, client_msg_id });
+      db.post("orca", { ...msg, client_msg_id });
+    }
+    clock.ms = cfg.orca.until - (expired ? 0 : 1);
+    await app.tick();
+    await app.tick();
+    assert.equal(effects.length, expired ? 0 : 1);
+    assert.equal(calls.length, expired ? 1 : 2);
+    assert.equal(db.jobs().filter((j) => j.state === "held").length, expired ? 4 : 2);
+    app.stop();
+  }
+});
+test("T-11 crash never reopens listeners even with replaced credentials", async (t) => {
+  const { boundary, open, keys, db, subscribe } = await trial(t);
+  await launch(boundary);
+  await subscribe();
+  db.post("orca", msg);
+  const listen = async () => {
+    assert.fail("opened");
+  };
+  const retry = { ...boundary, database: open, listen };
+  for (const bearer of [keys.bearer, "replacement".repeat(4)]) {
+    keys.bearer = bearer;
+    await assert.rejects(launch(retry), /denied/);
+  }
+});
+
+import * as runtime from "../src/runtime.ts";
+
+test("T-11 offline inspection and withdrawal after exit or crash", async (t) => {
+  for (const crash of [false, true]) {
+    const { db, open, boundary, removed, clock, config, subscribe } = await trial(t);
+    const app = await launch(boundary);
+    await subscribe();
+    db.post("orca", msg);
+    if (!crash) app.stop();
+    db.close();
+    clock.ms = config.until + 1;
+    const offline = {
+      ...boundary,
+      database: open,
+      credentials: () => {
+        throw Error("no secrets");
+      },
+      listen: async () => assert.fail(),
+      execute: () => assert.fail(),
+    };
+    assert.throws(() => runtime.inspect(offline, () => true));
+    const inspected = runtime.inspect(offline, () => false);
+    assert.deepEqual(
+      inspected.admin("jobs").map((j) => ("state" in j ? j.state : null)),
+      ["held"],
+    );
+    assert.equal(inspected.admin("notices").length, 1);
+    assert.throws(() => inspected.admin("bind"));
+    assert.throws(() => inspected.withdraw(false));
+    inspected.withdraw(true);
+    assert.equal(removed(), true);
+  }
+});
+test("T-01 stop during DNS prevents even starting the connection", async (t) => {
+  const { boundary, net, subscribe } = await trial(t);
+  const app = await launch(boundary);
+  const resolve = net.resolve;
+  let attempts = 0;
+  net.resolve = async (host) => {
+    app.stop();
+    return resolve(host);
+  };
+  net.send = async () => {
+    attempts++;
+    throw Error();
+  };
+  assert.equal((await subscribe()).status, 503);
+  assert.equal(attempts, 0);
+});

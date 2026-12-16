@@ -74,13 +74,22 @@ export function bind(db: Ledger, input: unknown) {
   );
   db.sql.prepare("INSERT INTO formal VALUES(?,?,?)").run(p.parent, p.execution, p.original);
 }
-function action(db: Ledger, m: Message, c: Contract) {
+function action(db: Ledger, m: Message, c: Contract, verify: () => unknown) {
   if (m.input.kind === "answer") {
     check(m.in_reply_to);
     const row = db.sql
       .prepare("SELECT original FROM formal WHERE parent=? AND execution=?")
       .get(m.in_reply_to, c.execution);
     check(row && typeof row.original === "string");
+    const proof = mapping.parse(verify());
+    check(
+      proof.parent === m.in_reply_to &&
+        proof.execution === c.execution &&
+        proof.original === row.original &&
+        proof.actor === m.registration.dot.subject &&
+        proof.chat === c.chat &&
+        proof.generation === c.generation,
+    );
     return {
       key: JSON.stringify([c.execution, row.original]),
       args: ["orchestration", "reply", "--id", row.original, "--body-file", "-", "--json"],
@@ -93,7 +102,13 @@ function action(db: Ledger, m: Message, c: Contract) {
     body: undefined,
   };
 }
-export async function run(db: Ledger, id: string, read: () => unknown, execute: Runner) {
+export async function run(
+  db: Ledger,
+  id: string,
+  read: () => unknown,
+  execute: Runner,
+  verify: () => unknown = () => null,
+) {
   db.sql.exec(
     "CREATE TABLE IF NOT EXISTS effects(key TEXT PRIMARY KEY,id TEXT UNIQUE,at INTEGER,admission TEXT)",
   );
@@ -105,7 +120,7 @@ export async function run(db: Ledger, id: string, read: () => unknown, execute: 
     if (!m) return;
     try {
       const c = authorized(m, read()),
-        command = action(db, m, c);
+        command = action(db, m, c, verify);
       check(
         db.sql
           .prepare("INSERT OR IGNORE INTO effects(key,id,at) VALUES(?,?,?)")
@@ -121,6 +136,7 @@ export async function run(db: Ledger, id: string, read: () => unknown, execute: 
   const { m, c, command } = reserved;
   try {
     check(db.valid(m) && JSON.stringify(authorized(m, read())) === JSON.stringify(c));
+    check(action(db, m, c, verify).key === command.key);
     const admission = ref.parse(await execute(command.args, command.body));
     db.tx(() => {
       db.sql.prepare("UPDATE effects SET admission=? WHERE id=?").run(admission, id);

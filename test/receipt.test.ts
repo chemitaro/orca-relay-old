@@ -84,3 +84,19 @@ test("T-10 unknown effects identify the reconciliation path", async (t) => {
   assert.equal(receipt.held_reason, "effect_unknown");
   assert.match(receipt.next, /history/);
 });
+test("T-10 notices show last evidence and missing steps after expiry", (t) => {
+  const { db, clock, config, open } = fixture(t);
+  const a = db.post("orca", msg);
+  db.post("orca", { ...msg, client_msg_id: "other" });
+  const saved = db.find("id=?", a.message_id);
+  assert.ok(saved);
+  db.record(saved, "callback_accepted", "synthetic");
+  clock.ms = config.until;
+  const notices = monitor(open());
+  const sent = notices.find((n) => n.id === a.message_id);
+  assert.equal(sent?.last_kind, "callback_accepted");
+  assert.equal(sent?.last_at, 1000);
+  assert.ok(sent?.missing.includes("fetch"));
+  assert.ok(!sent?.missing.includes("callback_accepted"));
+  assert.equal(notices.find((n) => n.id !== a.message_id)?.last_kind, "queued");
+});

@@ -16,9 +16,11 @@ test("T-05 competing claims and reconciled replacement", async (t) => {
   clock.ms += 1800000;
   assert.throws(() => db.claim("dot", args));
   assert.ok(request.task_ref);
-  db.reconcile(request.task_ref, true, true);
+  db.reconcile(request.task_ref, true, true, 1);
   assert.throws(() => db.claim("dot", args));
   assert.ok(db.claim("dot", { ...args, processing_generation: 2 }).granted);
+  assert.throws(() => db.reconcile(request.task_ref as string, true, true, 1));
+  assert.equal(db.claim("dot", { ...args, processing_generation: 2 }).granted, false);
 });
 test("T-05 all answers must be fetched then reconciled", (t) => {
   const { db, config } = fixture(t);
@@ -74,8 +76,20 @@ test("T-05 replacement cannot fetch or dispatch previous generation answers", (t
     client_msg_id: "a",
     reply_ref: db.get("orca", q.message_id).reply_via?.reply_ref,
   });
-  db.reconcile(task_ref, true, true);
+  db.reconcile(task_ref, true, true, 1);
   assert.throws(() => db.get("dot", a.message_id));
   assert.equal(db.delivery(a.message_id), undefined);
   assert.equal(db.get("dot", message_id).processing_generation, 2);
+  const note = { ...msg, task_ref, client_msg_id: "late" };
+  assert.throws(() => db.post("orca", { ...note, processing_generation: 1 }));
+  db.post("orca", { ...note, processing_generation: 2 });
+});
+test("T-05 request waits for outstanding standalone questions", (t) => {
+  const { db } = fixture(t);
+  const q = db.post("orca", { ...msg, kind: "question" });
+  const reply_ref = db.get("dot", q.message_id).reply_via?.reply_ref;
+  const request = { ...msg, kind: "request", client_msg_id: "next" };
+  assert.throws(() => db.post("orca", request));
+  db.post("dot", { ...msg, kind: "answer", reply_ref });
+  assert.ok(db.post("orca", request).task_ref);
 });

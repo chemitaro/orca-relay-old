@@ -88,3 +88,32 @@ test("T-06 expired challenge cannot validate another revision", async (t) => {
   await assert.rejects(h.subscribe(sub()));
   assert.equal(h.active(), undefined);
 });
+test("T-06 byte arrays cannot echo a challenge", async (t) => {
+  const { db } = fixture(t);
+  const { net, h } = hooks(db);
+  net.send = async (_, ip, p, b) => {
+    b(ip);
+    return {
+      status: 200,
+      body: Buffer.from(
+        JSON.stringify({ challenge: [...Buffer.from(JSON.parse(p.body.toString()).challenge)] }),
+      ),
+    };
+  };
+  await assert.rejects(h.subscribe(sub()));
+});
+test("T-06 revocation during DNS prevents connection", async (t) => {
+  const { db, config } = fixture(t);
+  const { net, h } = hooks(db);
+  let connections = 0;
+  net.resolve = async () => {
+    config.active = false;
+    return [address];
+  };
+  net.send = async () => {
+    connections++;
+    throw Error();
+  };
+  await assert.rejects(h.subscribe(sub()));
+  assert.equal(connections, 0);
+});
