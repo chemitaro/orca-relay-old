@@ -97,7 +97,8 @@ export async function run(db: Ledger, id: string, read: () => unknown, execute: 
   db.sql.exec(
     "CREATE TABLE IF NOT EXISTS effects(key TEXT PRIMARY KEY,id TEXT UNIQUE,at INTEGER,admission TEXT)",
   );
-  const state = (s: string) => db.sql.prepare("UPDATE jobs SET state=? WHERE id=?").run(s, id);
+  const state = (s: string, reason: string | null = null) =>
+    db.sql.prepare("UPDATE jobs SET state=?,reason=? WHERE id=?").run(s, reason, id);
   const reserved = db.tx(() => {
     if (!db.sql.prepare("SELECT 1 FROM jobs WHERE id=? AND state='queued'").get(id)) return;
     const m = db.delivery(id);
@@ -113,7 +114,7 @@ export async function run(db: Ledger, id: string, read: () => unknown, execute: 
       state("sending");
       return { m, c, command };
     } catch {
-      state("held");
+      state("held", "contract_or_reserved");
     }
   });
   if (!reserved) return;
@@ -127,7 +128,7 @@ export async function run(db: Ledger, id: string, read: () => unknown, execute: 
       state("accepted");
     });
   } catch {
-    state("held");
+    state("held", "effect_unknown");
   }
 }
 export function observe(

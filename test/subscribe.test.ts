@@ -76,3 +76,15 @@ test("T-06 reject unsafe targets, stale validation, bad responses", async (t) =>
     else assert.equal(h.active()?.secrets[0], secret(64));
   }
 });
+test("T-06 expired challenge cannot validate another revision", async (t) => {
+  const { db, clock } = fixture(t);
+  const { h, calls, net } = hooks(db);
+  await h.subscribe(sub());
+  clock.ms += 60000;
+  net.send = async (_url, ip, _packet, before) => {
+    before(ip);
+    return { status: 200, body: calls[0].body };
+  };
+  await assert.rejects(h.subscribe(sub()));
+  assert.equal(h.active(), undefined);
+});

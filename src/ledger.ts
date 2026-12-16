@@ -35,6 +35,7 @@ export type Message = {
   reply: string;
   task_ref?: string;
   in_reply_to?: string;
+  generation?: number;
 };
 export const opaque = () => randomBytes(24).toString("base64url");
 export function check(value: unknown): asserts value {
@@ -55,7 +56,7 @@ export class Ledger {
  CREATE TABLE IF NOT EXISTS tasks(id TEXT PRIMARY KEY,context TEXT UNIQUE,request TEXT,state TEXT DEFAULT 'queued',generation INTEGER DEFAULT 1,claim TEXT,expires INTEGER,result TEXT);
  CREATE TABLE IF NOT EXISTS answers(parent TEXT PRIMARY KEY,answer TEXT UNIQUE);
  CREATE TABLE IF NOT EXISTS evidence(id TEXT,kind TEXT,at INTEGER,actor TEXT,generation INTEGER);
- CREATE TABLE IF NOT EXISTS sender(key TEXT PRIMARY KEY,data TEXT); CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY REFERENCES messages(id),state TEXT DEFAULT 'queued');`);
+ CREATE TABLE IF NOT EXISTS sender(key TEXT PRIMARY KEY,data TEXT); CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY REFERENCES messages(id),state TEXT DEFAULT 'queued',reason TEXT);`);
   }
   close() {
     if (this.sql.isOpen) this.sql.close();
@@ -107,7 +108,10 @@ export class Ledger {
           "SELECT min(at) at FROM evidence WHERE id=? AND kind IN (SELECT value FROM json_each(?))",
         )
         .get(m.message_id, JSON.stringify(kinds))?.at ?? null;
+    const job = this.sql.prepare("SELECT state,reason FROM jobs WHERE id=?").get(m.message_id);
+    const held_reason = job?.state === "held" ? (job.reason ?? "authorization_or_stop") : null;
     return {
+      held_reason,
       message_id: m.message_id,
       queued: m.created,
       arrival_due: m.created + (r.arrivalMs ?? 120000),
@@ -121,12 +125,17 @@ export class Ledger {
             ? "answered"
             : "unanswered"
           : null,
-      delivery: this.sql.prepare("SELECT state FROM jobs WHERE id=?").get(m.message_id)?.state,
+      delivery: job?.state,
       missing: ["callback_accepted", "target_admitted", "fetch", "display"].filter(
         (k) => first(k) === null,
       ),
-      next:
-        first("fetch", "display") === null
+      next: held_reason
+        ? m.from === "orca"
+          ? "check subscription and attempts"
+          : m.input.kind === "answer"
+            ? "check original question and request history"
+            : "check automation history and conversation"
+        : first("fetch", "display") === null
           ? "check recipient and conversation"
           : "check task and outstanding replies",
       callback_accepted: first("callback_accepted"),
@@ -137,6 +146,13 @@ export class Ledger {
     };
   }
   valid(m: Message) {
+    if (
+      m.task_ref &&
+      m.generation !== undefined &&
+      this.sql.prepare("SELECT generation FROM tasks WHERE id=?").get(m.task_ref)?.generation !==
+        m.generation
+    )
+      return false;
     if (m.task_ref && m.from === "dot") {
       const slot = this.sql.prepare("SELECT * FROM tasks WHERE id=?").get(m.task_ref);
       if (
@@ -225,7 +241,7 @@ export class Ledger {
   questions(task: string) {
     const rows = this.sql
       .prepare(
-        `SELECT m.id,a.answer,EXISTS(SELECT 1 FROM evidence WHERE id=a.answer AND kind='fetch') seen FROM messages m LEFT JOIN answers a ON a.parent=m.id WHERE json_extract(m.data,'$.task_ref')=? AND json_extract(m.data,'$.input.kind')='question'`,
+        `SELECT m.id,a.answer,EXISTS(SELECT 1 FROM evidence WHERE id=a.answer AND kind='fetch') seen FROM messages m LEFT JOIN answers a ON a.parent=m.id WHERE json_extract(m.data,'$.task_ref')=? AND json_extract(m.data,'$.generation')=(SELECT generation FROM tasks WHERE id=json_extract(m.data,'$.task_ref')) AND json_extract(m.data,'$.input.kind')='question'`,
       )
       .all(task);
     return {
@@ -377,6 +393,7 @@ export class Ledger {
         reply: opaque(),
         task_ref: p.kind === "request" ? opaque() : p.task_ref,
         in_reply_to: parent?.message_id,
+        generation: slot ? Number(slot.generation) : undefined,
       };
       if (slot) {
         if (p.kind === "progress" && slot.state === "queued")

@@ -67,3 +67,20 @@ test("T-10 progress intervals fixed at start", (t) => {
     [301000, 601000, 901000],
   );
 });
+test("T-10 unknown effects identify the reconciliation path", async (t) => {
+  const { db } = fixture(t);
+  const { message_id } = db.post("dot", msg);
+  const { run } = await import("../src/orca.ts");
+  const { contract } = await import("./contract.ts");
+  await run(
+    db,
+    message_id,
+    () => contract,
+    async () => {
+      throw Error("unknown");
+    },
+  );
+  const receipt = db.receipt("dot", { message_id });
+  assert.equal(receipt.held_reason, "effect_unknown");
+  assert.match(receipt.next, /history/);
+});

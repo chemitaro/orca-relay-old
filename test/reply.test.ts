@@ -26,27 +26,59 @@ test("T-09 disconnect after effect never causes another reply", async (t) => {
       reply_ref: db.get("dot", q.message_id).reply_via?.reply_ref,
     }).message_id;
   }
+  const history: { args: string[]; body?: string }[] = [];
   let calls = 0;
   const reply = async (args: string[], body?: string) => {
     calls++;
-    assert.deepEqual(args, [
-      "orchestration",
-      "reply",
-      "--id",
-      "original",
-      "--body-file",
-      "-",
-      "--json",
-    ]);
-    assert.equal(body, msg.text);
+    history.push({ args, body });
     throw Error("disconnected");
   };
   const a = answer("one"),
     b = answer("two");
   await Promise.all([run(db, a, () => contract, reply), run(open(), b, () => contract, reply)]);
+  assert.deepEqual(history, [
+    {
+      args: ["orchestration", "reply", "--id", "original", "--body-file", "-", "--json"],
+      body: msg.text,
+    },
+  ]);
   assert.equal(calls, 1);
   await run(open(), a, () => contract, reply);
   await run(db, answer("missing", false), () => contract, reply);
   assert.equal(calls, 1);
   assert.equal(db.jobs().find((x) => x.id === a)?.state, "held");
+});
+test("T-09 lost after reservation, absent record does not free the slot", async (t) => {
+  const { db, open } = fixture(t);
+  const q = db.post("orca", { ...msg, kind: "question" });
+  bind(db, {
+    parent: q.message_id,
+    original: "fixed",
+    execution: contract.execution,
+    actor: "parent",
+    chat: "room",
+    pending: true,
+    forward: false,
+    generation: 1,
+  });
+  const a = db.post("dot", {
+    ...msg,
+    kind: "answer",
+    reply_ref: db.get("dot", q.message_id).reply_via?.reply_ref,
+  });
+  let checks = 0,
+    calls = 0;
+  const runner = async () => {
+    calls++;
+    return "absent";
+  };
+  await run(db, a.message_id, () => (++checks === 1 ? contract : null), runner);
+  assert.equal(calls, 0);
+  const other = open();
+  assert.equal(
+    other.sql.prepare("SELECT admission FROM effects WHERE id=?").get(a.message_id)?.admission,
+    null,
+  );
+  await run(other, a.message_id, () => contract, runner);
+  assert.equal(calls, 0);
 });

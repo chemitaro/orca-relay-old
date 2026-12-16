@@ -58,3 +58,24 @@ test("T-05 all answers must be fetched then reconciled", (t) => {
   assert.equal(db.get("orca", done.message_id).reply_via, null);
   assert.throws(() => db.post("dot", { ...progress, client_msg_id: "late" }));
 });
+test("T-05 replacement cannot fetch or dispatch previous generation answers", (t) => {
+  const { db } = fixture(t);
+  const { message_id, task_ref } = db.post("orca", { ...msg, kind: "request" });
+  assert.ok(task_ref);
+  const reply_ref = db.get("dot", message_id).reply_via?.reply_ref;
+  const { claim_ref } = db.claim("dot", { message_id, task_ref, processing_generation: 1 });
+  const work = { ...msg, reply_ref, task_ref, claim_ref, processing_generation: 1 };
+  db.post("dot", { ...work, kind: "progress" });
+  const q = db.post("dot", { ...work, kind: "question", client_msg_id: "q" });
+  const a = db.post("orca", {
+    ...msg,
+    task_ref,
+    kind: "answer",
+    client_msg_id: "a",
+    reply_ref: db.get("orca", q.message_id).reply_via?.reply_ref,
+  });
+  db.reconcile(task_ref, true, true);
+  assert.throws(() => db.get("dot", a.message_id));
+  assert.equal(db.delivery(a.message_id), undefined);
+  assert.equal(db.get("dot", message_id).processing_generation, 2);
+});

@@ -4,8 +4,8 @@ import { equal } from "./mcp.ts";
 import { name, type Subscriptions } from "./webhook.ts";
 export async function deliver(h: Subscriptions, id: string, allow = () => true) {
   const { db } = h;
-  const state = (value: string) =>
-    db.sql.prepare("UPDATE jobs SET state=? WHERE id=?").run(value, id);
+  const state = (value: string, reason: string | null = null) =>
+    db.sql.prepare("UPDATE jobs SET state=?,reason=? WHERE id=?").run(value, reason, id);
   const start = db.tx(() => {
     const row = db.sql
       .prepare(
@@ -63,7 +63,7 @@ export async function deliver(h: Subscriptions, id: string, allow = () => true) 
     ) {
       db.sql.prepare("UPDATE events SET due=? WHERE id=?").run(db.now() + 1000 * 2 ** n, id);
       state("queued");
-    } else state("held");
+    } else state("held", status ? `callback_${status}` : "validation_failed");
   });
 }
 export function receive(

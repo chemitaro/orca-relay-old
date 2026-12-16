@@ -60,3 +60,18 @@ test("T-07 no transfer to replacement and permanent responses", async (t) => {
     if (status === 410) assert.equal(h.active(), undefined);
   }
 });
+test("T-07 reverse order and missing events recover from saved cursor", async (t) => {
+  const { db } = fixture(t);
+  const { h, calls } = hooks(db);
+  const { id } = await h.subscribe(sub());
+  const ids = [];
+  for (let i = 0; i < 53; i++)
+    ids.push(db.post("orca", { ...msg, client_msg_id: String(i) }).message_id);
+  await deliver(h, ids[0]);
+  await deliver(h, ids[52]);
+  const accept = (index: number) =>
+    receive(db, id, Buffer.alloc(24, 7), calls[index].headers, calls[index].body);
+  assert.deepEqual(accept(2), ids);
+  assert.deepEqual(accept(1), []);
+  assert.deepEqual(accept(2), []);
+});
