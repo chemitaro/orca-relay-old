@@ -1,0 +1,37 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import type { TestContext } from "node:test";
+import { Ledger } from "../src/ledger.ts";
+export function fixture(t: TestContext) {
+  const dir = mkdtempSync("../.workbench/tests/db-");
+  const clock = { ms: 1000 };
+  const config = {
+    id: "trial",
+    tenant: "group",
+    conversation: "room",
+    generation: 1,
+    scope: "edition",
+    range: "sample",
+    until: 9000000,
+    due: 6000000,
+    active: true,
+    orca: { connection: "local", producer: "sender", subject: "bot", read: true, write: true },
+    dot: { connection: "remote", producer: "worker", subject: "parent", read: true, write: true },
+  };
+  const open = () => {
+    const db = new Ledger(
+      `${dir}/data`,
+      () => config,
+      () => clock.ms,
+    );
+    t.after(() => db.close());
+    return db;
+  };
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  return { open, clock, config, db: open() };
+}
+export const msg = {
+  kind: "message",
+  text: "example",
+  context_ref: "trial",
+  client_msg_id: "one",
+} as const;
