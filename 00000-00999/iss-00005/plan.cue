@@ -15,7 +15,7 @@ steps: {
 	"S-10": {title: "未確認箇所を復旧後も一度だけ通知する", realizes: ["R-04", "R-05", "R-09", "F-03"], status: "done", after: ["S-09"], session: "impl", text: "D-09。T-10 の停止中の期限超過を先に検査し、控え集計・監視と管理照合を実装。npm run focus -- test/receipt.test.ts で対象と期限ごとに一行。"}
 	"S-11": {title: "組み立てたサービスで往復し安全に停止する", realizes: ["R-01", "R-02", "R-03", "R-04", "R-05", "R-06", "R-07", "R-08", "R-09", "F-01", "F-02", "F-03"], status: "done", after: ["S-10"], session: "impl", text: "D-01〜09。impl が T-11 の停止時の隔離を先に失敗させ、実用起動・管理・撤収と両経路を統合。npm run focus -- test/roundtrip.test.ts で正常・異常の全履歴と撤収が一致。"}
 	"S-12": {title: "同じ検査を手元と PR で再現できる", realizes: ["R-01", "R-09", "F-01"], status: "done", after: ["S-11"], session: "impl", text: "T-12 で検査の欠落を先に確認してから CI を追加。npm run focus -- test/checks.test.ts で実行コマンド・権限・実物遮断を検査し、全件結果と設定条件を引き継ぐ。"}
-	"S-13": {title: "検証と停止の手順を引き渡す", realizes: ["R-09", "F-01", "F-03"], status: "todo", after: ["S-12"], session: "guide", text: "T-13 で現在の AGENTS.md の不足を先に対照し、「Git と検証」に検査順、対象、実物禁止を追記。再現・停止・撤収と判定表を公開可能な手順書に整理。git diff --check と T-13 再照合で欠落ゼロ。"}
+	"S-13": {title: "検証と停止の手順を引き渡す", realizes: ["R-09", "F-01", "F-03"], status: "done", after: ["S-12"], session: "guide", text: "T-13 で現在の AGENTS.md の不足を先に対照し、「Git と検証」に検査順、対象、実物禁止を追記。再現・停止・撤収と判定表を公開可能な手順書に整理。git diff --check と T-13 再照合で欠落ゼロ。"}
 }
 tests: {
 	"T-01": {title: "既定・不足・撤回・回数上限・停止・危険な設定ファイル・環境混入で listen、秘密読出し（許可前）、外部送信、子起動ゼロ。完全な合成設定で注入先だけが有効", verifies: ["R-01", "F-01"]}
