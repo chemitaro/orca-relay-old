@@ -45,3 +45,5 @@ ID: "iss-00005"
 - S-04 / T-04 47db8cd　context request 未対応→別枠差替え拒否、未取得親の返信を許可→拒否。post 同時実行4件成功。lint・typecheck・対象 focus 成功。
 
 - S-05 / T-05 c6942a3　task 処理権2件→1件。再取得と2質問の全回答取得後の claim_task 再照合を確認。post・context 含め7件成功。lint・typecheck・対象 focus 成功。
+
+- S-06 / T-06 de6664c　subscribe 署名空→公式値一致、不正候補を受理→拒否。MCP 回帰2件成功。実 DNS・TLS は未接続。lint・typecheck・対象 focus 成功。
