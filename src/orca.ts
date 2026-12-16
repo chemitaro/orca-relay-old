@@ -47,8 +47,46 @@ function authorized(m: Message, input: unknown) {
   );
   return c;
 }
-function action(m: Message, c: Contract) {
-  check(m.input.kind !== "answer");
+const mapping = z.strictObject({
+  parent: ref,
+  original: ref.regex(/^[a-zA-Z0-9][a-zA-Z0-9_-]*$/),
+  execution: ref,
+  actor: ref,
+  chat: ref,
+  pending: z.literal(true),
+  forward: z.literal(false),
+  generation: z.int().positive(),
+});
+export function bind(db: Ledger, input: unknown) {
+  const p = mapping.parse(input);
+  const q = db.find("id=?", p.parent);
+  check(
+    q &&
+      db.valid(q) &&
+      q.from === "orca" &&
+      q.input.kind === "question" &&
+      p.chat === q.registration.conversation &&
+      p.actor === q.registration.dot.subject &&
+      p.generation === q.registration.generation,
+  );
+  db.sql.exec(
+    "CREATE TABLE IF NOT EXISTS formal(parent TEXT PRIMARY KEY,execution TEXT,original TEXT)",
+  );
+  db.sql.prepare("INSERT INTO formal VALUES(?,?,?)").run(p.parent, p.execution, p.original);
+}
+function action(db: Ledger, m: Message, c: Contract) {
+  if (m.input.kind === "answer") {
+    check(m.in_reply_to);
+    const row = db.sql
+      .prepare("SELECT original FROM formal WHERE parent=? AND execution=?")
+      .get(m.in_reply_to, c.execution);
+    check(row && typeof row.original === "string");
+    return {
+      key: JSON.stringify([c.execution, row.original]),
+      args: ["orchestration", "reply", "--id", row.original, "--body-file", "-", "--json"],
+      body: m.input.text,
+    };
+  }
   return {
     key: m.message_id,
     args: ["automations", "run", c.automation, "--json"],
@@ -66,7 +104,7 @@ export async function run(db: Ledger, id: string, read: () => unknown, execute: 
     if (!m) return;
     try {
       const c = authorized(m, read()),
-        command = action(m, c);
+        command = action(db, m, c);
       check(
         db.sql
           .prepare("INSERT OR IGNORE INTO effects(key,id,at) VALUES(?,?,?)")
