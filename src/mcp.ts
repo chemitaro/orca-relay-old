@@ -109,6 +109,16 @@ export async function handle(
     try {
       return ok(await invoke(method, params));
     } catch {
+      if (method === "events/subscribe")
+        return Response.json({
+          jsonrpc: "2.0",
+          id,
+          error: {
+            code: -32015,
+            message: "verification failed",
+            data: { reason: "verification_failed" },
+          },
+        });
       return error();
     }
   }

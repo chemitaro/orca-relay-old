@@ -1,0 +1,318 @@
+import { createHmac } from "node:crypto";
+export function sign(secret: string, id: string, time: number, body: Buffer) {
+  return `v1,${createHmac("sha256", Buffer.from(secret.slice(6), "base64"))
+    .update(`${id}.${time}.`)
+    .update(body)
+    .digest("base64")}`;
+}
+
+import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:crypto";
+import { lookup } from "node:dns/promises";
+import { request } from "node:https";
+import { isIP } from "node:net";
+import { z } from "zod";
+import { check, type Ledger, opaque } from "./ledger.ts";
+import { equal } from "./mcp.ts";
+import { ref } from "./start.ts";
+export const name = "orca.message.created";
+const condition = z.strictObject({ context_ref: ref });
+const endpoint = z.strictObject({ mode: z.literal("webhook"), url: z.string() });
+const remove = z.strictObject({ name: z.literal(name), arguments: condition, delivery: endpoint });
+const subscribe = remove.extend({
+  delivery: endpoint.extend({ secret: z.string() }),
+  ttlMs: z.int().positive().nullish(),
+  cursor: z.null().optional(),
+});
+export const events = [
+  {
+    name,
+    description: "New message reference",
+    delivery: ["webhook"],
+    inputSchema: z.toJSONSchema(condition),
+    payloadSchema: z.toJSONSchema(z.strictObject({ message_id: ref })),
+  },
+];
+type Packet = { body: Buffer; headers: Record<string, string> };
+export type Network = {
+  resolve: (host: string) => Promise<string[]>;
+  send: (
+    url: URL,
+    ip: string,
+    p: Packet,
+    before: (peer: string) => void,
+    signal: AbortSignal,
+  ) => Promise<{ status: number; body: Buffer }>;
+};
+export const network: Network = {
+  resolve: async (host) => (await lookup(host, { all: true })).map((x) => x.address),
+  send: (url, ip, p, before, signal) =>
+    new Promise((resolve, reject) => {
+      const req = request(
+        url,
+        {
+          method: "POST",
+          headers: { ...p.headers, "Content-Length": p.body.length },
+          signal,
+          agent: false,
+          family: 4,
+          servername: url.hostname,
+          rejectUnauthorized: true,
+          lookup: (_h, _o, cb) => cb(null, ip, 4),
+        },
+        (res) => {
+          const chunks: Buffer[] = [];
+          let size = 0;
+          res
+            .on("error", reject)
+            .on("data", (b: Buffer) => {
+              size += b.length;
+              if (size > 4096) res.destroy(Error("oversize"));
+              else chunks.push(b);
+            })
+            .on("end", () => resolve({ status: res.statusCode ?? 0, body: Buffer.concat(chunks) }));
+        },
+      );
+      req.on("error", reject).once("socket", (socket) =>
+        socket.once("secureConnect", () => {
+          try {
+            before(socket.remoteAddress ?? "");
+            req.end(p.body);
+          } catch {
+            req.destroy(Error("denied"));
+          }
+        }),
+      );
+    }),
+};
+function publicAddress(ip: string) {
+  const [a, b, c] = ip.split(".").map(Number);
+  return (
+    isIP(ip) === 4 &&
+    a > 0 &&
+    a < 224 &&
+    ![10, 127].includes(a) &&
+    !(a === 100 && b >= 64 && b < 128) &&
+    !(a === 169 && b === 254) &&
+    !(a === 172 && b >= 16 && b <= 31) &&
+    !(
+      a === 192 &&
+      ([0, 168].includes(b) ||
+        (b === 88 && c === 99) ||
+        (b === 31 && c === 196) ||
+        (b === 52 && c === 193) ||
+        (b === 175 && c === 48))
+    ) &&
+    !(a === 198 && ([18, 19].includes(b) || (b === 51 && c === 100))) &&
+    !(a === 203 && b === 0 && c === 113)
+  );
+}
+type Data = { url: string; secrets: string[]; rotation: number; verified: number };
+type Row = {
+  id: string;
+  revision: number;
+  life: string;
+  until: number;
+  binding: string;
+  box: string;
+  state: string;
+};
+export class Subscriptions {
+  db: Ledger;
+  key: Buffer;
+  destination: string;
+  net: Network;
+  constructor(db: Ledger, key: Buffer, destination: string, net: Network) {
+    this.db = db;
+    this.key = key;
+    this.destination = destination;
+    this.net = net;
+    db.sql.exec(
+      "CREATE TABLE IF NOT EXISTS subscriptions(id TEXT PRIMARY KEY,revision INTEGER,life TEXT,until INTEGER,binding TEXT,box TEXT,state TEXT)",
+    );
+  }
+  row() {
+    return this.db.sql.prepare("SELECT * FROM subscriptions").get() as Row | undefined;
+  }
+  seal(row: Row, data: Data) {
+    const nonce = randomBytes(12),
+      cipher = createCipheriv("aes-256-gcm", this.key, nonce);
+    cipher.setAAD(Buffer.from(JSON.stringify([row.id, row.revision])));
+    return Buffer.concat([
+      nonce,
+      cipher.update(JSON.stringify(data)),
+      cipher.final(),
+      cipher.getAuthTag(),
+    ]).toString("base64");
+  }
+  active() {
+    const row = this.row(),
+      r = this.db.current(),
+      now = this.db.now();
+    if (!row || row.state !== "active") return;
+    if (!r.active || !r.dot.read || row.binding !== JSON.stringify(r) || now >= row.until) {
+      this.disable(row);
+      return;
+    }
+    const buf = Buffer.from(row.box, "base64"),
+      cipher = createDecipheriv("aes-256-gcm", this.key, buf.subarray(0, 12));
+    cipher.setAAD(Buffer.from(JSON.stringify([row.id, row.revision])));
+    cipher.setAuthTag(buf.subarray(-16));
+    const data: Data = JSON.parse(
+      Buffer.concat([cipher.update(buf.subarray(12, -16)), cipher.final()]).toString(),
+    );
+    if (now >= data.rotation && data.secrets.length > 1) {
+      data.secrets.length = 1;
+      this.db.sql
+        .prepare("UPDATE subscriptions SET box=? WHERE id=? AND revision=?")
+        .run(this.seal(row, data), row.id, row.revision);
+    }
+    return { ...row, ...data };
+  }
+  disable(row: Row) {
+    this.db.sql
+      .prepare(
+        "UPDATE subscriptions SET revision=revision+1,state='off',box='' WHERE id=? AND revision=?",
+      )
+      .run(row.id, row.revision);
+  }
+  identify(p: z.infer<typeof remove>) {
+    const r = this.db.current(),
+      url = new URL(p.delivery.url);
+    check(r.active && r.dot.read && this.db.now() < r.until && p.arguments.context_ref === r.id);
+    check(
+      url.protocol === "https:" &&
+        url.href === p.delivery.url &&
+        url.href === this.destination &&
+        !url.username &&
+        !url.password &&
+        !url.hash &&
+        !url.href.includes("#") &&
+        !isIP(url.hostname) &&
+        /^[a-z0-9.-]+$/.test(url.hostname) &&
+        !url.hostname.endsWith(".") &&
+        !/%|\\/.test(url.pathname),
+    );
+    return createHash("sha256")
+      .update(JSON.stringify([r.tenant, r.dot.connection, r.dot.subject, url.href, name, r.id]))
+      .digest("hex");
+  }
+  unsubscribe(input: unknown) {
+    const id = this.identify(remove.parse(input)),
+      row = this.row();
+    if (row) {
+      check(row.id === id);
+      this.disable(row);
+    }
+    return {};
+  }
+  async send(
+    url: string,
+    id: string,
+    secrets: string[],
+    event: string,
+    body: Buffer,
+    guard: () => void,
+  ) {
+    check(body.length <= 262144 && url === this.destination);
+    const target = new URL(url),
+      signal = AbortSignal.timeout(10000),
+      start = this.db.now();
+    const addresses = await Promise.race([
+      this.net.resolve(target.hostname),
+      new Promise<never>((_, reject) =>
+        signal.addEventListener("abort", () => reject(Error("timeout"))),
+      ),
+    ]);
+    check(addresses.length && addresses.every(publicAddress));
+    const time = Math.floor(this.db.now() / 1000);
+    const headers = {
+      "Content-Type": "application/json",
+      "webhook-id": event,
+      "webhook-timestamp": String(time),
+      "X-MCP-Subscription-Id": id,
+      "webhook-signature": secrets.map((s) => sign(s, event, time, body)).join(" "),
+    };
+    const response = await this.net.send(
+      target,
+      addresses[0],
+      { body, headers },
+      (peer) => {
+        check(!signal.aborted && peer === addresses[0] && this.db.now() - start < 10000);
+        guard();
+      },
+      signal,
+    );
+    check(this.db.now() - start < 10000 && response.body.length <= 4096);
+    return response;
+  }
+  async subscribe(input: unknown) {
+    const p = subscribe.parse(input),
+      id = this.identify(p),
+      { secret, url } = p.delivery;
+    const bytes = Buffer.from(secret.slice(6), "base64");
+    check(
+      bytes.length >= 24 && bytes.length <= 64 && secret === `whsec_${bytes.toString("base64")}`,
+    );
+    const r = this.db.current(),
+      now = this.db.now();
+    const { old, row } = this.db.tx(() => {
+      const old = this.active(),
+        prior = this.row();
+      check(!prior || prior.id === id || prior.state === "off");
+      const row: Row = {
+        id,
+        revision: (prior?.revision ?? 0) + 1,
+        life: old?.life ?? opaque(),
+        until: Math.min(r.until, now + Math.min(p.ttlMs ?? 3600000, 3600000)),
+        binding: JSON.stringify(r),
+        state: "checking",
+        box: "",
+      };
+      this.db.sql.exec("DELETE FROM subscriptions");
+      this.db.sql
+        .prepare("INSERT INTO subscriptions VALUES(?,?,?,?,?,?,?)")
+        .run(id, row.revision, row.life, row.until, row.binding, row.box, row.state);
+      return { old, row };
+    });
+    const guard = () => {
+      const current = this.row();
+      check(
+        current?.revision === row.revision &&
+          current.id === id &&
+          current.state === "checking" &&
+          this.db.now() < row.until &&
+          row.binding === JSON.stringify(this.db.current()),
+      );
+    };
+    const same = old?.secrets[0] === secret;
+    let verified = old?.verified ?? 0;
+    if (!same || now - verified >= 60000) {
+      const challenge = opaque();
+      const res = await this.send(
+        url,
+        id,
+        [secret],
+        opaque(),
+        Buffer.from(JSON.stringify({ type: "verification", challenge })),
+        guard,
+      );
+      check(
+        res.status >= 200 &&
+          res.status < 300 &&
+          equal(challenge, JSON.parse(res.body.toString()).challenge),
+      );
+      verified = this.db.now();
+    }
+    this.db.tx(() => {
+      guard();
+      const box = this.seal(row, {
+        url,
+        secrets: same ? old.secrets : old ? [secret, old.secrets[0]] : [secret],
+        rotation: same ? old.rotation : verified + 60000,
+        verified,
+      });
+      this.db.sql.prepare("UPDATE subscriptions SET state='active',box=? WHERE id=?").run(box, id);
+    });
+    return { id, refreshBefore: new Date(row.until).toISOString(), cursor: null, truncated: false };
+  }
+}
