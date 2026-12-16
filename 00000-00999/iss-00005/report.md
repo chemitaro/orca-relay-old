@@ -55,3 +55,5 @@ ID: "iss-00005"
 - S-09 / T-09 335a6fc　reply 正式回答0→1、別親競合・切断後も1回。automation 2件成功。lint・typecheck・対象 focus 成功。
 
 - S-10 / T-10 a305229　receipt 復旧後の通知0→到達・回答各1、更新3期限各1、4通りの証拠を照合。automation・task 4件成功。lint・typecheck・対象 focus 成功。
+
+- S-11 / T-11 839b701　roundtrip 停止後 sending・queued→両方 held、認証中撤回200→503。模擬往復・撤収5件、関連12件成功。node src/main.ts 引数なし終了。lint・typecheck・対象 focus 成功。
