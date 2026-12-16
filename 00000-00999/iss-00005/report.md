@@ -31,3 +31,9 @@ ID: "iss-00005"
 - 合否担当 Opus 5.5 / high は `round-1.json` と `round-2.json` で合格。各回 P0・P1・P3 は0件。同一の P2 が1件あり、回答取得後に再照合して started に戻る操作を特定していない。claim_task の再照会などで実現可能と判定された。
 - 追加担当 GPT-6.3 Astra / high は `secondary/round-1.json` で P1 が1件。期待主体の取得または元会話の受領照合で到達とし、独立表示の確認を別に保つよう D-05・09 と T-08・10 を修正した。`secondary/round-2.json` で解消を確認し合格、指摘0件。
 - Gemini 4 Neon は両回とも未取得。review-run 0.4.0 の gemini_web.py が worktree に絶対パスを要求するため、通常の clean と一致せず preview は exit 20（binding_mismatch）。入力を変えず未送信で予約を取り消した。出力は `gemini-preview-1.json` と `gemini-preview-2.json`。
+
+## Phase B 実装記録
+
+開始時点では package 未作成のため npm ci --ignore-scripts は1、npm run lint・npm run typecheck・npm test は254。git diff --check と spec-dock scope check iss-00005 は0。Node 26.15.0、npm 11.21.3。npm の公開版と lock のライセンスは MIT、Apache-2.0 または選択制。以下の focus は plan.cue の各手順の npm run focus -- test/対象.test.ts、lint と typecheck は npm run で実行。
+
+- S-01 / T-01 ca0b009　start 既定で設定読込1→0、危険な権限を許可→拒否、作用9→1。リンク作成は試験権限で禁止のため O_NOFOLLOW はコード照合。lint・typecheck・対象 focus 成功。
