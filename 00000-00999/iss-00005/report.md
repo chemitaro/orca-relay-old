@@ -57,3 +57,5 @@ ID: "iss-00005"
 - S-10 / T-10 a305229　receipt 復旧後の通知0→到達・回答各1、更新3期限各1、4通りの証拠を照合。automation・task 4件成功。lint・typecheck・対象 focus 成功。
 
 - S-11 / T-11 839b701　roundtrip 停止後 sending・queued→両方 held、認証中撤回200→503。模擬往復・撤収5件、関連12件成功。node src/main.ts 引数なし終了。lint・typecheck・対象 focus 成功。
+
+- S-12 / T-12 01cff95　checks workflow 欠落→検査順・読み取り権限一致、周辺ファイル可読→拒否。全12ファイル30件成功。lint・typecheck・対象 focus 成功。
