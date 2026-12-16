@@ -1,0 +1,69 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { monitor } from "../src/monitor.ts";
+import { observe } from "../src/orca.ts";
+import { fixture, msg } from "./fixture.ts";
+
+test("T-10 recovery accounts for every missed deadline once", (t) => {
+  const { db, clock, config, open } = fixture(t);
+  const { message_id } = db.post("dot", { ...msg, kind: "question" });
+  clock.ms = 121000;
+  assert.equal(monitor(db).length, 0);
+  clock.ms = config.due + 1;
+  const restored = open();
+  restored.get("orca", message_id);
+  for (const x of [restored, open()])
+    assert.deepEqual(
+      monitor(x).map((n) => n.kind),
+      ["arrival", "answer"],
+    );
+  assert.equal(restored.receipt("dot", { message_id }).question, "unanswered");
+});
+test("T-10 either timely proof suffices", (t) => {
+  for (const fetch of [false, true])
+    for (const display of [false, true]) {
+      const { db, clock } = fixture(t);
+      const { message_id } = db.post("dot", msg);
+      clock.ms = 121000;
+      if (fetch) db.get("orca", message_id);
+      if (display)
+        observe(db, {
+          trial: "trial",
+          chat: "room",
+          actor: "bot",
+          generation: 1,
+          source: "dot",
+          message_id,
+          at: 120999,
+          display: "record",
+        });
+      clock.ms++;
+      assert.equal(monitor(db).length, fetch || display ? 0 : 1);
+      assert.equal(
+        db.receipt("dot", { message_id }).target_observed,
+        display ? 120999 : fetch ? 121000 : null,
+      );
+    }
+});
+test("T-10 progress intervals fixed at start", (t) => {
+  const { db, clock, open } = fixture(t);
+  const { message_id, task_ref } = db.post("orca", { ...msg, kind: "request" });
+  const reply_ref = db.get("dot", message_id).reply_via?.reply_ref;
+  const processing_generation = 1;
+  const { claim_ref } = db.claim("dot", { message_id, task_ref, processing_generation });
+  db.post("dot", {
+    ...msg,
+    task_ref,
+    reply_ref,
+    processing_generation,
+    claim_ref,
+    kind: "progress",
+  });
+  clock.ms += 900001;
+  assert.deepEqual(
+    monitor(open())
+      .filter((n) => n.kind === "progress")
+      .map((n) => n.due),
+    [301000, 601000, 901000],
+  );
+});

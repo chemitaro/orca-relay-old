@@ -19,6 +19,8 @@ export type Registration = {
   range: string;
   until: number;
   due: number;
+  arrivalMs?: number;
+  updateMs?: number;
   active: boolean;
   orca: Party;
   dot: Party;
@@ -108,6 +110,25 @@ export class Ledger {
     return {
       message_id: m.message_id,
       queued: m.created,
+      arrival_due: m.created + (r.arrivalMs ?? 120000),
+      response_due: r.due,
+      task: m.task_ref
+        ? this.sql.prepare("SELECT state,generation,expires FROM tasks WHERE id=?").get(m.task_ref)
+        : null,
+      question:
+        m.input.kind === "question"
+          ? this.sql.prepare("SELECT 1 FROM answers WHERE parent=?").get(m.message_id)
+            ? "answered"
+            : "unanswered"
+          : null,
+      delivery: this.sql.prepare("SELECT state FROM jobs WHERE id=?").get(m.message_id)?.state,
+      missing: ["callback_accepted", "target_admitted", "fetch", "display"].filter(
+        (k) => first(k) === null,
+      ),
+      next:
+        first("fetch", "display") === null
+          ? "check recipient and conversation"
+          : "check task and outstanding replies",
       callback_accepted: first("callback_accepted"),
       target_admitted: first("target_admitted"),
       fetch: first("fetch"),
