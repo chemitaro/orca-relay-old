@@ -53,6 +53,12 @@ commit の author は GitHub の noreply アドレスです（このリポジト
 - `main` の checkout でブランチを切り替えません。変更は Orca の worktree とブランチで行い、PR で `main` に入れます。
 - commit は自分が変えたパスだけを明示して stage します。force push と公開済みの履歴の書換えはしません。
 - 仕様は SpecDock が自動で保存します。仕様に `git add` などの Git の操作を使いません。
-- 検証のコマンド（今はコードがないので文書の検査だけ。実装が入ったら、ここに手元と CI で同じものを書く）：
-  1. `git diff --check`
-  2. 仕様を変えたときは `spec-dock scope check <ID>`
+- 検証のコマンド。1〜4 は CI（`.github/workflows/checks.yml`、PR で読み取り専用）と同じものを同じ順で、手元ではさらに 5・6 を足す。Node は `.node-version` の版を使う：
+  1. `npm ci --ignore-scripts`
+  2. `npm run lint`
+  3. `npm run typecheck`
+  4. `npm test`（`test/*.test.ts` の全件。1ファイルだけなら `npm run focus -- test/<名前>.test.ts`）
+  5. `git diff --check`
+  6. 仕様を変えたときは `spec-dock scope check <ID>`
+- テストと CI は実物に触れません。Orca の CLI、外部のネットワーク、実際の資格、実データを使わず、合成データと模擬の宛先だけで動かします。`test/focus.sh` が Node の権限でネットワーク・子プロセス・ワーカーを閉じ、`test/guard.ts` が環境変数を空にします。この遮断を外す変更をしません。CI に秘密、配備、公開を足しません。
+- 実用の入口（`src/main.ts --enable`）の起動、停止、未送信の確認、撤収、判定表は [`docs/runbook-ja.md`](docs/runbook-ja.md) にあります。起動は本人の個別の承認があるときだけです。
