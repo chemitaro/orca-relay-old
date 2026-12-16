@@ -47,3 +47,11 @@ ID: "iss-00005"
 - S-05 / T-05 c6942a3　task 処理権2件→1件。再取得と2質問の全回答取得後の claim_task 再照合を確認。post・context 含め7件成功。lint・typecheck・対象 focus 成功。
 
 - S-06 / T-06 de6664c　subscribe 署名空→公式値一致、不正候補を受理→拒否。MCP 回帰2件成功。実 DNS・TLS は未接続。lint・typecheck・対象 focus 成功。
+
+- S-07 / T-07 fb69253　event 送信0→署名秒1・3・7・15、410・413等は1回。subscribe・post 5件成功。lint・typecheck・対象 focus 成功。
+
+- S-08 / T-08 b6c1758　automation Home 代替の起動1→0、受付・取得・表示を個別照合。post 2件成功。lint・typecheck・対象 focus 成功。
+
+- S-09 / T-09 335a6fc　reply 正式回答0→1、別親競合・切断後も1回。automation 2件成功。lint・typecheck・対象 focus 成功。
+
+- S-10 / T-10 a305229　receipt 復旧後の通知0→到達・回答各1、更新3期限各1、4通りの証拠を照合。automation・task 4件成功。lint・typecheck・対象 focus 成功。
