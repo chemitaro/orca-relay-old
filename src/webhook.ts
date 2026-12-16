@@ -127,6 +127,29 @@ export class Subscriptions {
     this.destination = destination;
     this.net = net;
     db.sql.exec(
+      "CREATE TABLE IF NOT EXISTS events(id TEXT PRIMARY KEY,life TEXT,body BLOB,n INTEGER DEFAULT 0,due INTEGER); CREATE TABLE IF NOT EXISTS attempts(id TEXT,n INTEGER,at INTEGER,status INTEGER,PRIMARY KEY(id,n));CREATE TABLE IF NOT EXISTS inbox(subscription TEXT,event TEXT,PRIMARY KEY(subscription,event));CREATE TABLE IF NOT EXISTS scans(subscription TEXT PRIMARY KEY,cursor TEXT)",
+    );
+    db.reserve = (m) => {
+      if (m.from !== "orca") return;
+      const current = this.active();
+      if (!current) {
+        db.sql.prepare("UPDATE jobs SET state='unsubscribed' WHERE id=?").run(m.message_id);
+        return;
+      }
+      const body = Buffer.from(
+        JSON.stringify({
+          eventId: opaque(),
+          name,
+          timestamp: new Date(m.created).toISOString(),
+          data: { message_id: m.message_id },
+          cursor: null,
+        }),
+      );
+      db.sql
+        .prepare("INSERT INTO events(id,life,body,due) VALUES(?,?,?,?)")
+        .run(m.message_id, current.life, body, m.created);
+    };
+    db.sql.exec(
       "CREATE TABLE IF NOT EXISTS subscriptions(id TEXT PRIMARY KEY,revision INTEGER,life TEXT,until INTEGER,binding TEXT,box TEXT,state TEXT)",
     );
   }
@@ -148,7 +171,7 @@ export class Subscriptions {
     const row = this.row(),
       r = this.db.current(),
       now = this.db.now();
-    if (!row || row.state !== "active") return;
+    if (row?.state !== "active") return;
     if (!r.active || !r.dot.read || row.binding !== JSON.stringify(r) || now >= row.until) {
       this.disable(row);
       return;

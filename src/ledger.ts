@@ -239,6 +239,7 @@ export class Ledger {
         .run(task).changes,
     );
   }
+  reserve?: (m: Message) => void;
   jobs() {
     return this.sql.prepare("SELECT * FROM jobs").all();
   }
@@ -364,6 +365,7 @@ export class Ledger {
         .prepare("INSERT INTO messages VALUES(?,?,?,?,?,?,?,?)")
         .run(m.message_id, r.conversation, seq, ...key, intent, JSON.stringify(m));
       this.sql.prepare("INSERT INTO jobs(id) VALUES(?)").run(m.message_id);
+      this.reserve?.(m);
       return queued(m, false);
     });
   }
