@@ -14,7 +14,7 @@ steps: {
 	"S-09": {title: "読取用の二版と独立した採点材料を作る", realizes: ["R-08","F-01","F-02"], status: "done", after: ["S-08"], session: "impl", text: "D-07・AC12〜13。T-09 の独立読取と採点を先に用意し、合成 Git 生成器と依頼形式を追加。npm run focus -- test/reading.test.ts で正誤・隔離・非開示を区別できれば完了。"}
 	"S-10": {title: "一度の返信留保で最後の到達点を示す", realizes: ["R-09","F-03"], status: "done", after: ["S-09"], session: "impl", text: "D-08・AC14。T-10 で完了後の対照と期限を先に固定し、対照枠・控え・通知を追加。npm run focus -- test/control.test.ts test/receipt.test.ts で重複・期限延長ゼロなら完了。"}
 	"S-11": {title: "配達を止めて解除と撤収を完了する", realizes: ["R-06","R-03","F-04"], status: "done", after: ["S-10"], session: "impl", text: "D-09・AC10。T-11 の停止競合を先に再現し、drain、緊急停止、inspect、撤収を実装。npm run focus -- test/drain.test.ts test/roundtrip.test.ts で停止後の新規送出ゼロなら完了。"}
-	"S-12": {title: "同じ組立で主試行と対照を通す", realizes: ["R-01","R-02","R-03","R-04","R-05","R-06","R-08","R-09","F-01","F-02","F-03","F-04"], status: "doing", after: ["S-11"], session: "impl", text: "D-01〜09・AC1〜10・12〜14。T-12 の両端からの試験を先に作り、実用引数からの組立と管理を完成。npm run focus -- test/p0.test.ts で成功・拒否・未判定と後始末を再現できれば完了。"}
+	"S-12": {title: "同じ組立で主試行と対照を通す", realizes: ["R-01","R-02","R-03","R-04","R-05","R-06","R-08","R-09","F-01","F-02","F-03","F-04"], status: "done", after: ["S-11"], session: "impl", text: "D-01〜09・AC1〜10・12〜14。T-12 の両端からの試験を先に作り、実用引数からの組立と管理を完成。npm run focus -- test/p0.test.ts で成功・拒否・未判定と後始末を再現できれば完了。"}
 	"S-13": {title: "承認後の実証手順と判定表を引き渡す", realizes: ["R-07","R-06","R-08","R-09","F-01","F-04"], status: "todo", after: ["S-12"], session: "guide", text: "D-10・AC11。T-13 の対照表を先に作り欠落を記録し、別冊と導線を書く。npm run focus -- test/p0.test.ts と同じ入力・順序で机上照合し git diff --check。全欄一致で完了。"}
 }
 tests: {
