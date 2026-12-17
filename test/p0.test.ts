@@ -8,8 +8,8 @@ import { sub, transport, unsub } from "./hooks.ts";
 import { cli, mapping } from "./raw.ts";
 import { files, now, sample } from "./trial.ts";
 
-async function setup(t: TestContext, reads = 0) {
-  const f = files({ ...sample, reads });
+async function setup(t: TestContext, reads = 0, timing = { end: sample.end, due: sample.due }) {
+  const f = files({ ...sample, reads, ...timing });
   const { net, calls } = transport();
   let ms = now;
   const offset = { wall: 0, mono: 0 };
@@ -110,6 +110,91 @@ import { generate, grade } from "../src/reading.ts";
 import { reader } from "./reader.ts";
 
 const context_ref = sample.context;
+async function armed(t: TestContext, timing?: { end: number; due: number }) {
+  const env = await setup(t, 0, timing);
+  await env.dot("tools/list");
+  await env.dot("events/list");
+  await env.app.admin("arm");
+  await env.app.admin("reserve", { kind: "manual", id: "monitor" });
+  return env;
+}
+
+test("T-01 status reports the absolute subscription deadline through renewal", async (t) => {
+  const short = { end: now + 1800000, due: now + 900000 };
+  for (const [ttlMs, duration, timing] of [
+    [90001, 90001],
+    [7200000, 3600000],
+    [undefined, 3600000],
+    [3600000, 1800000, short],
+  ] as const) {
+    const { app, dot, advance } = await armed(t, timing);
+    const subscribe = async (ttlMs?: number) =>
+      (
+        await (
+          await dot("events/subscribe", { ...sub(), arguments: { context_ref }, ttlMs })
+        ).json()
+      ).result;
+    async function checkDeadline(expected: string) {
+      const status = await app.admin("status");
+      assert.ok(status && typeof status === "object" && "subscription" in status);
+      assert.equal(status.subscription, "active");
+      assert.equal(status.subscription_until, expected);
+    }
+    const first = await subscribe(ttlMs);
+    const expected = new Date(now + duration).toISOString();
+    assert.equal(first.refreshBefore, expected);
+    await checkDeadline(expected);
+    advance(1234);
+    await checkDeadline(expected);
+    const renewed = await subscribe(120003);
+    assert.equal(renewed.id, first.id);
+    const next = new Date(now + 1234 + 120003).toISOString();
+    assert.equal(renewed.refreshBefore, next);
+    await checkDeadline(next);
+  }
+});
+
+test("T-02 status exposes a deadline only while active and has no side effects", async (t) => {
+  const { app, dot, calls, commands, net, advance, ports } = await armed(t);
+  async function checkStatus(subscription: string, subscription_until: string | null) {
+    const challenges = subscription === "none" ? 0 : 1;
+    for (let i = 0; i < 2; i++) {
+      assert.deepEqual(await app.admin("status"), {
+        launches: 1,
+        reads: 0,
+        cents: 0,
+        challenges,
+        phase: subscription === "off" ? "stop" : "active",
+        pending: subscription === "checking" ? 1 : 0,
+        subscription,
+        subscription_until,
+        attached: false,
+      });
+      assert.equal(calls.length, challenges);
+      assert.deepEqual(commands, []);
+    }
+  }
+  await checkStatus("none", null);
+  const send = net.send;
+  net.send = async (...args) => {
+    const response = await send(...args);
+    advance(123);
+    await checkStatus("checking", null);
+    return response;
+  };
+  const response = await dot("events/subscribe", {
+    ...sub(),
+    arguments: { context_ref },
+    ttlMs: 90001,
+  });
+  assert.ok((await response.json()).result.id);
+  advance(90000 - 123);
+  await checkStatus("active", new Date(now + 90001).toISOString());
+  advance(1);
+  await checkStatus("off", null);
+  assert.equal(ports.size, 0);
+});
+
 async function active(t: TestContext) {
   const env = await setup(t);
   const { app, dot, ports, f } = env;

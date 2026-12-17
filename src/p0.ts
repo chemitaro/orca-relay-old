@@ -216,17 +216,23 @@ export async function startB(args: string[], b: Boundary) {
     async function admin(command: string, data?: unknown) {
       sync();
       if (command === "stop") return stop();
-      if (command === "status")
-        return {
+      if (command === "status") {
+        const status = {
           ...quota.totals(),
           challenges: Number(
             db.sql.prepare("SELECT count(*) n FROM reservations WHERE kind='challenge'").get()?.n,
           ),
           phase: life.state(),
           pending: pending - 1,
-          subscription: h.row()?.state ?? "none",
+        };
+        const row = h.row();
+        return {
+          ...status,
+          subscription: row?.state ?? "none",
+          subscription_until: row?.state === "active" ? new Date(row.until).toISOString() : null,
           attached: enabled(),
         };
+      }
       if (command === "jobs") return db.jobs();
       if (command === "notices") return monitor(db);
       if (command === "drain") return drain();
