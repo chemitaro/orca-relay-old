@@ -1,6 +1,6 @@
 package spec
 
-goal: "基点 262e9b55073a8a7590f13784d1d8c880eeb27698 から経路 b の不足分だけを追加する。合成の主試行、読取不能時の縮退、無応答対照、撤収までを同一版で示す。8dd60fa で完了した S-01〜13 を保ち、読取条件の改訂は S-14〜15 で反映する。972ea05 までの S-01〜15 を完了のまま残し、停止・所有・起動の境界を S-16〜20 で検証し直す。"
+goal: "基点 262e9b55073a8a7590f13784d1d8c880eeb27698 から経路 b の不足分を追加する。合成の主試行、読取不能時の縮退、無応答対照、撤収までを同一版で示す。8dd60fa で完了した S-01〜13 を保ち、読取条件の改訂は S-14〜15 で反映する。972ea05 までの S-01〜15 を完了のまま残し、停止・所有・起動の境界を S-16〜20 で検証し直す。S-01〜20 の完了と担当を保ち、S-21〜23 は同じ最終品質ゲートのキャンペーン内で Phase C の修正として行う。Phase B は再開しない。"
 // ## 実装step
 steps: {
 	"S-01": {title: "起動せずに承認条件を検査する", realizes: ["R-01","F-01"], status: "done", session: "impl", text: "D-01・AC1。T-01 で見本と副作用の観測を先に固定し、設定型と事前検査を追加。npm run focus -- test/preflight.test.ts で安全な合成例だけ0なら完了。"}
@@ -23,6 +23,9 @@ steps: {
 	"S-18": {title: "起動を予約した後の失効も拒否する", realizes: ["R-10","R-04","R-01","R-05","F-02"], status: "done", after: ["S-17"], session: "impl", text: "D-13・AC18。T-18 の予約内の購読失効を先に失敗させ、処理権の反例も固定してから run 直前の検査と20件目の扱いを実装。npm run focus -- test/automation-b.test.ts test/budget.test.ts test/delivery-b.test.ts test/p0.test.ts で不正な開始ゼロ、正当な最終枠の開始1回、再試行ゼロなら完了。"}
 	"S-19": {title: "全経路で停止後の作用と所有確認前の変更を防ぐ", realizes: ["R-10","R-06","R-03","F-04"], status: "done", after: ["S-18"], session: "impl", text: "D-11〜13・AC16〜19。T-19 で実装後の入口・復帰点・例外・終了処理を一覧と突合する。漏れは先に反例を試験にして同種の経路も修正する。npm run focus -- test/p0.test.ts test/bridge.test.ts test/tunnel.test.ts test/subscription-b.test.ts test/delivery-b.test.ts test/drain.test.ts test/roundtrip.test.ts test/admin.test.ts と npm test を実施。全行に試験名と結果又は作用不能の根拠を記録し、未確認・復活・誤消去ゼロで完了。"}
 	"S-20": {title: "停止競合と台帳拒否時の撤収を手順書で区別する", realizes: ["R-10","R-07","R-06","F-04"], status: "done", after: ["S-19"], session: "guide", text: "D-10〜13・AC11・19。T-20 の対照で不足を先に示し、docs/runbook-b-ja.md の段8・11と上限・残存欄を更新する。npm run focus -- test/p0.test.ts test/drain.test.ts と git diff --check、T-13・20 の机上照合で模擬結果と処置が全行一致すれば完了。"}
+	"S-21": {title: "B09　通知許可・同期の判定間で打ち切っても解除を受ける", realizes: ["R-10","R-06","R-03","F-04"], status: "todo", after: ["S-20"], session: "impl", text: "Phase C。D-11・AC16・19。T-21 で二つの経路がそれぞれ通常打切りで stop になる失敗を先に記録し、照合前の打切りと実際の照合失敗を区別する。npm run focus -- test/p0.test.ts test/budget.test.ts test/delivery-b.test.ts で通常時の解除反復、緊急時の全閉鎖、予約と送出の既存境界を確認して完了。"}
+	"S-22": {title: "B10　旧モードの全経路で削除をやめて残存を報告する", realizes: ["R-11","R-10","F-04"], status: "todo", after: ["S-21"], session: "impl", text: "Phase C。D-12・14、AC17・20・21。T-22 の異常終了後初回 inspect で削除呼出しが起きる失敗を先に記録。旧 --enable も先に失敗させ、両者の削除経路と removed 表示を撤去し一覧へ置き換える。旧削除成功を期待する試験も同じ入力で削除ゼロと報告を検証する。npm run focus -- test/roundtrip.test.ts test/drain.test.ts test/admin.test.ts で全経路の記録、報告と現物の一致、経路 b の撤収の正例・拒否例の維持を確認して完了。"}
+	"S-23": {title: "旧モードの手順書で一覧から手作業の撤収を判断する", realizes: ["R-11","F-04"], status: "todo", after: ["S-22"], session: "guide", text: "Phase C。D-14・AC21。T-23 で docs/runbook-ja.md の旧記載との不一致を先に記録し、起動前の用意（A案）と撤収の関係、管理入力と出力例、手で消す条件と保全の判定表を直す。npm run focus -- test/roundtrip.test.ts test/drain.test.ts test/admin.test.ts と git diff --check、T-23 の机上照合で模擬結果と手順が全行一致すれば完了。"}
 }
 tests: {
 	"T-01": {title: "引数なし、無効見本、承認各行欠落、旧形式混入、期限、所有者・権限・リンク・既存 DB・資格混用、正常設定。読み取り以外の呼出しゼロと診断への値の混入ゼロ。", verifies: ["R-01","F-01"]}
@@ -45,27 +48,39 @@ tests: {
 	"T-18": {title: "予約の入口では許可、コールバック直前で購読を失効させ run ゼロ。別々に処理期限ちょうど・claim 取消・世代変更・固定先変更・drain を注入。成果の期限後の取得と起動も区別。held・受付なし・再 dispatch ゼロ。実際の budget と接続し19→20の有効な run と POST は各別試行で1回、失効時と21件目は0回。再入、例外、応答保留中も枠を戻さない。", verifies: ["R-10","R-04","R-01","R-05","F-02"]}
 	"T-19": {title: "D-11・12 の全行を入口から照合。保留可能な模擬先と仮想時計で HTTP 本文・応答、購読開始・更新、DNS・TLS、challenge・通知、再送待ち、show・run、管理中の通常停止と異常停止を対比。遅い成功・失敗とも再有効化・後続送出なし。両形式の起動・inspect・初期化失敗・閉鎖・削除で原本の変更時点を記録。旧形式から b への誤操作も拒否。", verifies: ["R-10","R-06","R-03","F-04"]}
 	"T-20": {title: "通常終了中の attach 拒否から解除・stop、異常時の外部照合、失効した予約と20件目、inspect の排他・複製・所有拒否・一時物残存・自動削除禁止・正規の撤収を、模擬の入力と結果で担当、判定、処置まで照合。", verifies: ["R-10","R-07","R-06","F-04"]}
+	"T-21": {title: "permitNotification と sync で別々に先の判定を active、automation.ts current の再判定を通常打切りちょうどにする。仮想時計で壁・単調の両方、通知では予約前と予約内も検査。独立した停止理由がなければ書込・再送ゼロ、held、Bot 閉鎖、drain、認証済み同一解除2回は {}、別解除・業務は拒否。実際の添付不一致（一時的な差替えを含む）・最終期限・上限は stop を維持。正常な20件目も T-18 で対照。", verifies: ["R-10","R-06","R-03","F-04"]}
+	"T-22": {
+		title: "旧 --enable・--inspect の削除呼出しゼロと残存一覧"
+		verifies: ["R-11","R-10","F-04"]
+		text: """
+			- 合成の実ファイルと実用の組立を共用する。異常終了を模して起動時の関数・識別子を引き継がず、元 PID の終了を注入し、初回 inspect → jobs・notices → withdraw(true) を通す。formal.json の後発・置換、credentials の置換を独立に再現する。同一ファイルの更新・不在、正規一式、未知の項目、再検査、停止後の同一プロセスも対照にする。
+			- main・manage、runtime.ts launch・inspect の入口から正常停止、自動停止、確認不足、処理中、EOF・シグナル、例外、初期化中断、所有拒否まで経路と試験名を対応付ける。実用のファイル操作境界を通し、同期・非同期の unlink・rm・上書き rename 等の対象を試行時に記録し、管理者の全ファイルに対する呼出し0を各経路で明示的に assert。境界の迂回がないことも照合し、経路 b の正規の撤収で記録できることを確認。試験の準備・後片付けは計数外。残存の有無だけで代用しない。
+			- D-12 の検査成功・拒否・清掃失敗で一時物の清掃先は今回作った複製と専用一時ディレクトリに限定し、既存の同名接頭辞の領域は不変。T-17 の拒否時は原本 SQLite open 0、本体・WAL・SHM・journal の有無・識別子・権限・全バイト一致。受理後は隔離を確認し SQLite の close 前後を分けて記録する。
+			- 実際の管理入出力を模擬ストリームで照合。旧入口で removed なし、拒否は denied、一覧は閉鎖後の直下と一対一で全件に相対パスと理由あり。リンク・制御文字・不明な項目、所有拒否、列挙不能、withdraw なしの検査終了も含め D-14 の出力先・不完全の表示・内容漏えいゼロを確認。経路 b は従来の確認後のみ削除できる。
+			"""
+	}
+	"T-23": {title: "旧手順書の第3〜7節を T-22 の正常・異常終了、正式回答用ファイルの用意・更新・後発・置換、資格の差替え、拒否・未確認・残存の例で改訂前後に突合。自動削除の約束を残さず、相対パス・理由ごとの手作業、失効確認、保全、担当・期限、完了判定を照合。実操作ゼロ。", verifies: ["R-11","F-04"]}
 }
 verification: """
 	.node-version の Node で npm ci --ignore-scripts 後、各 S と同番号の T を一例ずつ先に実行し、意図した失敗→最小実装→同じ検査の成功→整理を記録。未収集や環境不備は失敗の証拠にしない。各手順の指定コマンド、影響する既存検査、npm run lint と npm run typecheck が通り、対応する条件がそろえば完了。文書は対照表の不足から始める。試験は test/focus.sh・test/guard.ts の遮断を維持し、合成ファイルは .workbench/tests 配下だけで作成し消す。リンク等を作れない場合は境界を注入し実ファイル検査もコードで照合する。外部操作は手順書にしか書かず実行しない。
-	S-16〜19 でファイル又はシンボルの移動・改名が必要な場合は、共通 skill semantic-refactoring（sem-refactor）を使う。T-17・19 は実用のファイル操作を共用し、Git 外の専用ディレクトリ確認や PID 判定等、遮断下で実行できない境界だけを注入する。実際のファイル識別子と WAL を使い、外部差替えは注入した変更以外に作用がないことを比較する。撤収の仕組みの見直しが必要なら仕様・実装を変えずに止め、判断材料を統括に返す。
+	S-16〜19 でファイル又はシンボルの移動・改名が必要な場合は、共通 skill semantic-refactoring（sem-refactor）を使う。T-17・19 は実用のファイル操作を共用し、Git 外の専用ディレクトリ確認や PID 判定等、遮断下で実行できない境界だけを注入する。実際のファイル識別子と WAL を使い、外部差替えは注入した変更以外に作用がないことを比較する。D-14 で確定した旧モード以外に撤収方式の変更が必要なら、特に経路 b の D-09〜13 は変えずに止め、根拠と選択肢を統括に ask で返す。
 	"""
 // ## モデルと推論
 execution: sessions: {
 	spec: {task: "Phase A 仕様作成・改訂のみ", provider: "codex", model: "gpt-6.3-astra", effort: "xhigh", rationale: "2026-12-17 統括による起動値と方針 §2。"}
-	impl: {task: "Phase B S-01〜12、改訂後 S-14、追補 S-16〜19", provider: "codex", model: "gpt-6.3-astra", effort: "medium", rationale: "方針 §2。テストで確認するバックエンド・合成 Git・統合試験。"}
-	guide: {task: "Phase B S-13、改訂後 S-15、追補 S-20", provider: "claude", model: "claude-opus-5-5", effort: "medium", rationale: "方針 §2。日本語の運用手順書。"}
+	impl: {task: "Phase B S-01〜12、改訂後 S-14、追補 S-16〜19、Phase C 修正 S-21〜22", provider: "codex", model: "gpt-6.3-astra", effort: "medium", rationale: "方針 §2。テストで確認するバックエンド・合成 Git・統合試験。"}
+	guide: {task: "Phase B S-13、改訂後 S-15、追補 S-20、Phase C 修正 S-23", provider: "claude", model: "claude-opus-5-5", effort: "medium", rationale: "方針 §2。日本語の運用手順書。"}
 }
 reviewers: {
-	basis: "方針 §2。改訂分は統括指定の担当名と起動値を再利用し、完了済みの割当は保つ。17手順の codex が主実装。Phase C 担当は codex gpt-6.3-astra / medium。"
+	basis: "方針 §2。改訂分は統括指定の担当名と起動値を再利用し、完了済みの割当は保つ。19手順の codex が主実装。Phase C 担当は codex gpt-6.3-astra / medium。"
 	spec_and_final: {primary: {provider: "anthropic", model: "claude-opus-5-5", effort: "high"}, secondary: {provider: "openai", model: "gpt-6.3-astra", effort: "high"}}
 	gemini: {provider: "google", backend: "gemini-web", model: "neon", note: "Gemini 4 Neon。推論指定なし。毎回通常の追加担当と別に並行。"}
 }
 // ## 関門
 gates: {
-	checkpoints: "S-01〜20 はすべてなし。既存契約の破壊や不可逆な移行を伴わない追加モード。"
-	scope: "仕様3文書の spec-review と基点 262e9b55073a8a7590f13784d1d8c880eeb27698 から S-20 完了まで全差分の最終品質ゲートを review-run で行う。旧キャンペーンは上限到達で終了のまま。未解決3件と一掃範囲を引き継ぐ新しい最終品質ゲートのキャンペーンを開始し、通常2回まで、未収束なら外部分析後の回復1回まで、残れば統括に戻す。合否担当の合格、追加担当の P0/P1 全件の修正または根拠付き反論、最終版と同一 SHA の全検査成功を要する。"
-	perspectives: ["functional-correctness","requirements-closure","test-adequacy","専用接続と宛先、秘密、試験枠の競合、主体と版の証明、停止後の配達と撤収","D-11・12 の一覧の網羅性、所有拒否時の原本不変と予約内の権限再検査"]
+	checkpoints: "S-01〜23 はすべてなし。旧 withdraw の互換性変更は同一キャンペーンの回復時に手順書と合わせて審査する。"
+	scope: "仕様3文書の spec-review と基点 262e9b55073a8a7590f13784d1d8c880eeb27698 から S-23 完了までの全差分の最終品質ゲートを review-run で行う。旧キャンペーンは終了済み。現キャンペーンは通常2回と外部分析が終了し、回復1回が未消費。改訂仕様の合格版を固定して B09・B10 と関連経路を修正し、回復1回だけで全範囲を再審査する。未解決なら統括へ戻す。合否担当の合格、追加担当の P0/P1 全件の修正または根拠付き反論、最終版と同一 SHA の全検査成功を要する。"
+	perspectives: ["functional-correctness","requirements-closure","test-adequacy","専用接続と宛先、秘密、試験枠の競合、主体と版の証明、停止後の配達と撤収","D-11・12 の一覧の網羅性、所有拒否時の原本不変と予約内の権限再検査","判定間の通常打切り、旧モード全経路の削除呼出しゼロ・残存報告・手順書と経路 b の撤収の分離"]
 	test_commands: ["npm ci --ignore-scripts","npm run lint","npm run typecheck","npm test","git diff --check","spec-dock scope check iss-00010"]
 	record_paths: ["spec-dock/initiatives/00000-00999/iss-00010/report.md"]
 	second_opinion: "review-run"
