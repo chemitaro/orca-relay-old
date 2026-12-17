@@ -3,7 +3,7 @@ import { z } from "zod";
 const id = z.string().regex(/^[a-zA-Z0-9_-]{1,128}$/);
 const count = z.int().nonnegative();
 const port = z.int().min(1024).max(65535);
-const schema = z.strictObject({
+export const schema = z.strictObject({
   mode: z.literal("b"),
   enabled: z.literal(true),
   approvals: z.array(z.literal(true)).length(7),
