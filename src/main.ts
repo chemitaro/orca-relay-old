@@ -125,7 +125,13 @@ async function main(path: string, offline = false) {
     stop();
   }
 }
-if (import.meta.main && process.argv.length === 4 && process.argv[2] === "--inspect") {
+
+import { preflight, privateFiles } from "./trial.ts";
+
+if (import.meta.main && process.argv[2] === "--preflight") {
+  process.exitCode = preflight(process.argv.slice(2), privateFiles, Date.now());
+  if (process.exitCode) process.stderr.write("trial: invalid or incomplete\n");
+} else if (import.meta.main && process.argv.length === 4 && process.argv[2] === "--inspect") {
   main(process.argv[3], true).catch(() => {
     process.stderr.write("closed\n");
     process.exitCode = 1;

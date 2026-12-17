@@ -20,7 +20,7 @@ import { z } from "zod";
 function owned(s: Stats) {
   if (s.uid !== process.getuid?.() || (s.mode & 0o077) !== 0) throw Error("unsafe");
 }
-export function privateRead(path: string) {
+export function privateRead(path: string, exact = false) {
   const dir = dirname(resolve(path));
   if (realpathSync(dir) !== dir) throw Error("unsafe");
   owned(statSync(dir));
@@ -28,6 +28,8 @@ export function privateRead(path: string) {
   try {
     const s = fstatSync(fd);
     owned(s);
+    if (exact && ((s.mode & 0o7777) !== 0o600 || (statSync(dir).mode & 0o7777) !== 0o700))
+      throw Error("unsafe");
     if (!s.isFile() || s.nlink !== 1 || s.size > 131072) throw Error("unsafe");
     return readFileSync(fd, "utf8");
   } finally {
