@@ -1,0 +1,124 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { automation } from "../src/automation.ts";
+import { fixture, msg } from "./fixture.ts";
+import { cli, mapping } from "./raw.ts";
+
+test("T-07 show before attach and every run, use run ID not RPC ID", async (t) => {
+  const { db } = fixture(t);
+  let live = false;
+  const calls: string[] = [];
+  const a = automation(
+    db,
+    () => mapping,
+    async (args: string[]) => {
+      calls.push(args[1]);
+      return cli(args);
+    },
+    () => live,
+    (_id: string, fn: () => Promise<string>) => fn(),
+  );
+  await assert.rejects(a.attach());
+  live = true;
+  await a.attach();
+  const { message_id } = db.post("dot", msg);
+  await Promise.all([a.dispatch(message_id), a.dispatch(message_id)]);
+  assert.deepEqual(calls, ["show", "show", "run"]);
+  assert.equal(
+    db.sql.prepare("SELECT actor FROM evidence WHERE kind='target_admitted'").get()?.actor,
+    "accepted",
+  );
+});
+test("T-07 refuse stale, short, fallback, override and unknown admission", async (t) => {
+  for (const bad of [
+    "short",
+    "generation",
+    "runtime",
+    "home",
+    "schedule",
+    "forward",
+    "edited",
+    "withdraw",
+    "truncated",
+    "missing",
+    "wrong",
+  ]) {
+    const { db } = fixture(t);
+    let enabled = true,
+      runs = 0,
+      shows = 0;
+    const a = automation(
+      db,
+      () => ({
+        ...mapping,
+        ...(bad === "short"
+          ? { automation: "short" }
+          : bad === "generation"
+            ? { generation: 2 }
+            : {}),
+      }),
+      async (args) => {
+        const v = JSON.parse(cli(args));
+        if (args[1] === "show") {
+          shows++;
+          const x = v.result.automation;
+          if (bad === "runtime") v._meta.runtimeId = "other";
+          if (bad === "home") x.bot.chat.homeIfGone = true;
+          if (bad === "schedule") x.enabled = true;
+          if (bad === "forward") x.bot.resultsTo = "chat";
+          if (shows === 2 && bad === "edited") x.updatedAt++;
+          if (shows === 2 && bad === "withdraw") enabled = false;
+        } else {
+          runs++;
+          if (bad === "truncated") return "{";
+          if (bad === "missing") delete v.result.runId;
+          if (bad === "wrong") v.result.run.chatSessionId = "other";
+        }
+        return JSON.stringify(v);
+      },
+      () => enabled,
+      (_id, fn) => fn(),
+    );
+    if (["short", "generation", "runtime", "home", "schedule", "forward"].includes(bad)) {
+      await assert.rejects(a.attach());
+      continue;
+    }
+    await a.attach();
+    const { message_id } = db.post("dot", msg);
+    await a.dispatch(message_id);
+    await a.dispatch(message_id);
+    assert.equal(runs, ["withdraw", "edited"].includes(bad) ? 0 : 1);
+    assert.equal(db.receipt("dot", { message_id }).delivery, "held");
+  }
+});
+test("T-07 display needs matching body, run and fetch", async (t) => {
+  const { db } = fixture(t);
+  const a = automation(
+    db,
+    () => mapping,
+    async (args) => cli(args),
+    () => true,
+    (_id, fn) => fn(),
+  );
+  await a.attach();
+  const { message_id } = db.post("dot", msg);
+  await a.dispatch(message_id);
+  const proof = {
+    trial: "trial",
+    actor: mapping.bot,
+    chat: mapping.chat,
+    generation: 1,
+    source: "dot",
+    at: db.now(),
+    message_id,
+    text: msg.text,
+    runId: "accepted",
+    display: "seen",
+  };
+  assert.throws(() => a.display(proof));
+  db.get("orca", message_id);
+  for (const patch of [{ text: "other" }, { runId: "rpc" }, { generation: 2 }])
+    assert.throws(() => a.display({ ...proof, ...patch }));
+  a.display(proof);
+  assert.equal(db.receipt("dot", { message_id }).display, db.now());
+});
