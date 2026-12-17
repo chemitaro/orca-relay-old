@@ -65,3 +65,22 @@ test("T-05 failures are terminal and use fixed reasons", async (t) => {
     assert.equal(h.active(), undefined);
   }
 });
+test("T-05 expiry at renewal transaction cannot create a fresh life", async (t) => {
+  const { db, clock } = fixture(t);
+  const { net, calls } = transport();
+  const h = new TrialSubscriptions(db, Buffer.alloc(32), net);
+  h.arm();
+  await h.subscribe({ ...sub(), ttlMs: 61000 });
+  clock.ms += 60999;
+  let reads = 0;
+  const previous = db.now;
+  Object.assign(db, {
+    now: () => {
+      if (++reads === 2) clock.ms++;
+      return previous();
+    },
+  });
+  await assert.rejects(h.subscribe(sub(25)));
+  assert.equal(h.active(), undefined);
+  assert.equal(calls.length, 1);
+});

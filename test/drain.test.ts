@@ -155,3 +155,41 @@ test("T-11 no revival during challenge, show or run", async (t) => {
     assert.equal(db.jobs()[0].state, "held");
   }
 });
+test("T-11 recovery refuses replaced credentials and unclaimed attachments", (t) => {
+  for (const changed of ["bot", "attach.json", "ledger.sqlite3", "none"]) {
+    const { db, open } = fixture(t);
+    const ids = new Map(["bot", "forwarder", "seal", "ledger.sqlite3"].map((name) => [name, name]));
+    const identity = (name: string) => ids.get(name);
+    lifecycle(
+      db,
+      "config",
+      () => {},
+      () => {},
+      identity,
+    );
+    db.close();
+    if (changed !== "none") ids.set(changed, "replacement");
+    let removed = false;
+    const a = recover(
+      open(),
+      "config",
+      () => false,
+      () => {
+        removed = true;
+      },
+      identity,
+    );
+    const withdraw = () =>
+      a.withdraw({
+        subscription: true,
+        tunnel: true,
+        computers: true,
+        credentials: true,
+        finished: true,
+        reconciled: true,
+      });
+    if (changed === "none") withdraw();
+    else assert.throws(withdraw);
+    assert.equal(removed, changed === "none");
+  }
+});

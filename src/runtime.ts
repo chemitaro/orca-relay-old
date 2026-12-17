@@ -178,9 +178,10 @@ export async function launch(b: Boundary) {
         url,
         ip,
         packet,
-        (peer) => {
+        (peer, write) => {
           before(peer);
           spend("dot");
+          write?.();
         },
         signal,
       );

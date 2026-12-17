@@ -44,6 +44,7 @@ test("T-07 refuse stale, short, fallback, override and unknown admission", async
     "wrong",
   ]) {
     const { db } = fixture(t);
+    let stopped = false;
     let enabled = true,
       runs = 0,
       shows = 0;
@@ -78,6 +79,10 @@ test("T-07 refuse stale, short, fallback, override and unknown admission", async
       },
       () => enabled,
       (_id, fn) => fn(),
+      () => false,
+      () => {
+        stopped = true;
+      },
     );
     if (["short", "generation", "runtime", "home", "schedule", "forward"].includes(bad)) {
       await assert.rejects(a.attach());
@@ -87,6 +92,7 @@ test("T-07 refuse stale, short, fallback, override and unknown admission", async
     const { message_id } = db.post("dot", msg);
     await a.dispatch(message_id);
     await a.dispatch(message_id);
+    if (bad === "edited") assert.ok(stopped);
     assert.equal(runs, ["withdraw", "edited"].includes(bad) ? 0 : 1);
     assert.equal(db.receipt("dot", { message_id }).delivery, "held");
   }
@@ -121,4 +127,30 @@ test("T-07 display needs matching body, run and fetch", async (t) => {
     assert.throws(() => a.display({ ...proof, ...patch }));
   a.display(proof);
   assert.equal(db.receipt("dot", { message_id }).display, db.now());
+});
+test("T-07 pending renewal during show keeps an unstarted job", async (t) => {
+  const { db } = fixture(t);
+  let checking = false,
+    shows = 0,
+    runs = 0;
+  const a = automation(
+    db,
+    () => mapping,
+    async (args) => {
+      if (args[1] === "show" && ++shows === 2) checking = true;
+      if (args[1] === "run") runs++;
+      return cli(args);
+    },
+    () => !checking,
+    (_id, fn) => fn(),
+    () => checking,
+  );
+  await a.attach();
+  const { message_id } = db.post("dot", msg);
+  await a.dispatch(message_id);
+  assert.equal(runs, 0);
+  checking = false;
+  await a.dispatch(message_id);
+  await a.dispatch(message_id);
+  assert.equal(runs, 1);
 });

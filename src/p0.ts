@@ -19,7 +19,10 @@ type Boundary = {
   network: Network;
   database: (r: Registration) => Ledger;
   execute: (file: string) => Raw;
-  listen: (port: number, handle: (r: Request) => Promise<Response>) => Promise<() => void>;
+  listen: (
+    port: number,
+    handle: (r: Request) => Promise<Response>,
+  ) => Promise<(reply?: Request) => void>;
 };
 export function registration(c: Trial): Registration {
   const party = (s: string, connection: string) => ({
@@ -49,13 +52,15 @@ export async function startB(args: string[], b: Boundary) {
     trial = prepare(files, b.now()),
     c = trial.config;
   const db = b.database(registration(c));
-  let closeBot: (() => void) | undefined, closeDot: (() => void) | undefined;
+  let closeBot: (() => void) | undefined, closeDot: ((reply?: Request) => void) | undefined;
+  let finalReply: Request | undefined;
   try {
     const life = lifecycle(
       db,
       trial.raw,
       () => closeBot?.(),
-      () => closeDot?.(),
+      () => closeDot?.(finalReply),
+      files.identity,
     );
     const quota = budget(db, trial, files, b.now, b.mono);
     const h = new TrialSubscriptions(
@@ -63,7 +68,7 @@ export async function startB(args: string[], b: Boundary) {
       Buffer.from(trial.seal, "base64"),
       b.network,
       () => active(),
-      () => quota.reserve(opaque(), "post", () => {}),
+      (write) => quota.reserve(opaque(), "post", write),
     );
     h.onChallenge = (event) =>
       db.tx(() => {
@@ -85,6 +90,8 @@ export async function startB(args: string[], b: Boundary) {
       b.execute(c.executable),
       connected,
       (id, fn) => quota.reserve(id, "run", fn),
+      () => active() && h.row()?.state === "checking",
+      stop,
     );
     const enabled = () => connected() && bot.attached();
     const control = restrict(db, enabled);
@@ -160,6 +167,7 @@ export async function startB(args: string[], b: Boundary) {
         if (msg.result?.events?.length === 1) events = true;
       }
       const failed = subscribe && h.row()?.state === "off" && active();
+      if (failed) finalReply = r;
       sync();
       if (failed) return response;
       if (
@@ -202,7 +210,9 @@ export async function startB(args: string[], b: Boundary) {
         z.strictObject({ saved: z.literal(true) }).parse(data);
         check(events && tools && connected());
         try {
+          const attachment = files.identity?.("attach.json");
           await bot.attach();
+          life.claimAttachment(attachment);
           closeBot = await b.listen(c.botPort, (r) => track(() => http("orca", r)));
           if (!enabled()) {
             closeBot();

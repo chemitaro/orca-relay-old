@@ -194,7 +194,7 @@ Orca の試験 Bot と Dot を、カスタム MCP を Secure MCP Tunnel の向�
    {"command":"reserve","data":{"kind":"manual","id":"monitor"}}
    ```
 3. 本人：統括が渡す1文の指示を Dot に保存させる。例（`<context_ref>` は試験の値）：
-   > 試験の購読 `<context_ref>` に新着の依頼が来たら list_messages と get_message で読み、内部の担当に指定のファイルを読ませ、要れば同じ依頼宛てに質問して答えを待ち、結果を同じ依頼宛てに投稿してください。
+   > 試験の購読 `<context_ref>` に新着の依頼が来たら list_messages と get_message で読み、依頼に統括の「記帳・事前確認済み」と今回の読取の別名がある場合に限り内部の担当に指定のファイルを一度だけ読ませ、記載なし・読取停止・隔離不成立なら読取を省いて未判定とし、再読取も新しい別名と事前確認が届くまで行わず、要れば同じ依頼宛てに質問して答えを待ち、結果を同じ依頼宛てに投稿してください。
 4. 統括：`{"command":"status"}` で `subscription` が `active`、`challenges` が1。本人：Dot の画面で監視が保存されたこと。
 - 停止：**購読成功の双方の証跡（中継の `active` と本人の画面）がなければ、ここで止めます。** 5分を過ぎた、検証が失敗した場合も、中継は停止します。Bot・Automation は作りません。
 
@@ -231,9 +231,9 @@ Orca の試験 Bot と Dot を、カスタム MCP を Secure MCP Tunnel の向�
 
 | 順 | 送る側 | 種類 | 記入例 | 照合 |
 |---|---|---|---|---|
-| 1 | Bot | `request` | `request.json` の中身（依頼。答えは入れない） | `queued` の後、推論を待たず別作業を始めた時刻。通知、Dot の自動起動、`get_message` で同じ ID と本文 |
-| 2 | Dot | `claim_task` | `task_ref`・依頼の ID・`processing_generation` 1 | `granted` と `claim_ref` |
-| 3 | 統括・本人 | `reserve read` | `{"command":"reserve","data":{"kind":"read","id":"read-a-1"}}` | 読取の依頼ごとに、その前に1回。操作番号は読取ごとに新しくし、`monitor`・`initial`・`control` などの予約と重ねない。本人が直前に ChatGPT の Settings → Usage を確認し、時刻と表示を読取の記録（下）に書く |
+| 1 | 統括・本人 | `reserve read` | `{"command":"reserve","data":{"kind":"read","id":"read-a-1"}}` | 読取を省くときはこの行を飛ばす。読取の依頼ごとに、送信前に1回。操作番号は読取ごとに新しくし、`monitor`・`initial`・`control` などの予約と重ねない。本人が直前に ChatGPT の Settings → Usage を確認し、時刻と表示を読取の記録（下）に書く |
+| 2 | Bot | `request` | `request.json` の中身（依頼。答えは入れない。直前の記帳と本人の確認を終えた場合だけ「記帳・事前確認済み」と読取の別名を添える。画面の値は含めない） | `queued` の後、推論を待たず別作業を始めた時刻。通知、Dot の自動起動、`get_message` で同じ ID と本文 |
+| 3 | Dot | `claim_task` | `task_ref`・依頼の ID・`processing_generation` 1 | `granted` と `claim_ref` |
 | 4 | Dot | `progress` | 開始。確認済み・作業中・不足・次回の予定 | 会話に出所つきで表示 |
 | 5 | Dot | `question` | 税込の条件を尋ねる | 依頼宛て。表示 |
 | 6 | Bot | `message` | 補足（確認中であること）。質問を閉じない | 質問の `reply_ref` |
@@ -247,6 +247,7 @@ Orca の試験 Bot と Dot を、カスタム MCP を Secure MCP Tunnel の向�
 
 P0-2 の読取ごとに1行を、Git の外の非公開の記録に足します。本人は以前の手作業の試しで Dot が Codex を使わずにローカルのファイルを読めたと観察していますが、確かめる対象として扱い、事実として書きません。
 
+- 再読取は同じ依頼でも、統括と本人が表の順1を繰り返してから新しい別名で指示する。追加の起動は事前に予約し、手動介入を自動起動に数えない。
 - 行の単位：統括が、元の依頼の別名（例 `A`）と読取の別名（例 `a-1`）に、`reserve read` の操作番号（例 `read-a-1`）を1対1で対応させる。同じ依頼の再読取も、失敗した読取も別の行にする。事後に分かった読取は、新しい別名を付けて別の行にし、記帳していなければ `usage` の `extraReads` に1を足す（一度だけ）。
 - 前後の確認：本人が、読取の直前と直後に ChatGPT の Settings → Usage を見て、確認した時刻と表示の値を、単位と対象の期間ごと写す。片側でも見えなければその側は「表示なし」、確認自体をしなかった・できなかったら「未確認」と書く。値と時刻を補わない、推定しない。
 - タスクの種類：本人が、その読取に対応する端末のタスク履歴などを確かめ、確かめた箇所を書く。生成を確かめられたら ChatGPT か Codex、生成されなかったと確かめられたときだけ「なし」、履歴が足りない・対応が分からなければ「不明」。複数できたら同じ行に全部を書く。Dot の自己申告や枠の表示の変化だけで、種類・不使用・消費量を断定しない。
@@ -340,6 +341,7 @@ P0-2 の読取ごとに1行を、Git の外の非公開の記録に足します�
 {"command":"withdraw","data":{"subscription":true,"tunnel":true,"computers":true,"credentials":true,"finished":true,"reconciled":true}}
 ```
 
+- 開始時の資格・台帳、結び付け時の添付ファイルと同一性が合わない場合や、未使用の添付ファイルがあれば削除を拒否します。隔離を維持して残存を記録し、所有者に照合を戻します。
 - 期待：`{"result":"removed"}`。`forwarder`・`bot`・`seal`・`attach.json`・台帳と副ファイルが消える。`trial.json` は残るので、不要なら消す。
 - 失敗：`{"result":"denied"}` なら何も消さない（またはどこまで消したかを `remaining:` で示す）。手で消さず原因を調べる。
 - 最後に、既存の資源が変わっていないこと、再配送がないこと、発行元で失効したこと、削除後の残りと費用の明細を確かめる。

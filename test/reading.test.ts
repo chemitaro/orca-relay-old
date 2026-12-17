@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { generate } from "../src/reading.ts";
-import { tree } from "./reader.ts";
+import { reader, tree } from "./reader.ts";
 
 test("T-09 independent Git traversal, distinct inputs, no answer in request", () => {
   const one = generate(),
@@ -31,19 +31,11 @@ import { grade } from "../src/reading.ts";
 
 test("T-09 restrict reader to the specified commits and paths and grade separately", () => {
   const { request, answer, repos } = generate();
-  function readOnly(name: string, revision: string, path: string, operation = "read") {
-    const v = request.versions.find((x) => x.name === name);
-    assert.ok(
-      v &&
-        operation === "read" &&
-        request.paths.includes(path) &&
-        [v.commit, request.base].includes(revision),
-    );
-    return tree(repos[name], revision, revision === request.base ? undefined : request.base).get(
-      path,
-    );
-  }
+  const readOnly = reader({ request, repos });
   const [a, b] = request.versions;
+  assert.equal(readOnly(a.name, a.commit, "rule.txt"), repos[a.name].get("rule.txt")?.toString());
+  const links = new Map([["rule.txt", "../outside"]]);
+  assert.throws(() => readOnly(a.name, a.commit, "rule.txt", "read", links));
   for (const path of ["../outside", "link", "answer.json", ".git/config"])
     assert.throws(() => readOnly(a.name, a.commit, path));
   assert.throws(() => readOnly(a.name, b.commit, "rule.txt"));

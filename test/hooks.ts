@@ -14,8 +14,7 @@ export function transport() {
   const net: Network = {
     resolve: async () => [address],
     send: async (_url, ip, packet, before) => {
-      before(ip);
-      calls.push(packet);
+      before(ip, () => calls.push(packet));
       return { status: 200, body: packet.body };
     },
   };

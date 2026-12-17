@@ -16,6 +16,7 @@ async function setup(t: TestContext, reads = 0) {
     "attach.json",
     JSON.stringify({ ...mapping, trial: sample.context, range: sample.range }),
   );
+  let preserved: Request | undefined;
   const ports = new Map<number, (r: Request) => Promise<Response>>();
   const app = await startB(["--enable-b", "trial.json"], {
     files: () => f,
@@ -45,7 +46,8 @@ async function setup(t: TestContext, reads = 0) {
           ),
         ),
       );
-      return () => {
+      return (reply?: Request) => {
+        preserved = reply;
         ports.delete(port);
       };
     },
@@ -69,6 +71,7 @@ async function setup(t: TestContext, reads = 0) {
   };
   return {
     app,
+    preserved: () => preserved,
     ports,
     dot,
     commands,
@@ -95,7 +98,7 @@ test("T-12 discovery and subscription precede any Bot use", async (t) => {
 });
 
 import { generate, grade } from "../src/reading.ts";
-import { tree } from "./reader.ts";
+import { reader } from "./reader.ts";
 
 const context_ref = sample.context;
 async function active(t: TestContext) {
@@ -135,12 +138,36 @@ async function active(t: TestContext) {
   }
   return { ...env, tool };
 }
-for (const mode of ["automatic", "manual", "unavailable", "no-display"]) {
+for (const mode of ["automatic", "manual", "unavailable", "no-display", "accepted-only"]) {
   test(`T-12 both MCP ends, resumed result and control: ${mode}`, async (t) => {
-    const { app, tool, time, advance, calls, commands, dot, ports } = await active(t);
+    const { app, tool, time, advance, calls, commands, dot, ports, net } = await active(t);
     const timeline: string[] = [];
     const ids: string[] = [];
     const material = generate();
+    async function fetchMessage(side: string, id: string) {
+      const list = await tool(side, "list_messages", { context_ref });
+      assert.equal(list.messages.at(-1).message_id, id);
+      const message = await tool(side, "get_message", { message_id: id });
+      if (timeline.length < 4 && side === "dot") timeline.push("fetch");
+      return message;
+    }
+    const receive = net.send;
+    let notified: string | undefined;
+    let started: Promise<Awaited<ReturnType<typeof fetchMessage>>> | undefined;
+    function launch(source: "automatic" | "manual") {
+      assert.ok(notified);
+      timeline.push(source);
+      started = fetchMessage("dot", notified);
+    }
+    net.send = async (...args) => {
+      const response = await receive(...args);
+      if (!notified && response.status === 200 && !args[2].verification) {
+        notified = JSON.parse(args[2].body.toString()).data.message_id;
+        timeline.push("notification");
+        if (mode !== "manual" && mode !== "accepted-only") launch("automatic");
+      }
+      return response;
+    };
     async function send(
       side: string,
       kind: string,
@@ -159,15 +186,15 @@ for (const mode of ["automatic", "manual", "unavailable", "no-display"]) {
       }
       await app.tick();
       if (kind === "request") {
-        timeline.push("notification");
+        assert.equal(notified, message_id);
         if (mode === "manual") {
+          assert.equal(started, undefined);
           await app.admin("reserve", { kind: "manual", id: "assisted" });
-          timeline.push("manual");
+          launch("manual");
         }
+        if (!started) return;
       }
-      const list = await tool(other, "list_messages", { context_ref });
-      assert.equal(list.messages.at(-1).message_id, message_id);
-      const read = await tool(other, "get_message", { message_id });
+      const read = await (kind === "request" ? started : fetchMessage(other, message_id));
       assert.equal(read.text, text);
       assert.equal(read.message_id, message_id);
       assert.equal(read.in_reply_to, queued.in_reply_to);
@@ -195,7 +222,14 @@ for (const mode of ["automatic", "manual", "unavailable", "no-display"]) {
       assert.deepEqual(receipt.missing, []);
       return read;
     }
+    if (mode !== "unavailable" && mode !== "accepted-only")
+      await app.admin("reserve", { kind: "read", id: "reader" });
     const request = await send("orca", "request", JSON.stringify(material.request));
+    if (mode === "accepted-only") {
+      assert.equal(request, undefined);
+      assert.deepEqual(timeline, ["other work", "notification"]);
+      return;
+    }
     const task_ref = request.task_ref,
       processing_generation = 1;
     const claim = () =>
@@ -207,9 +241,10 @@ for (const mode of ["automatic", "manual", "unavailable", "no-display"]) {
     const { claim_ref } = await claim();
     assert.deepEqual(
       timeline,
-      mode === "manual" ? ["other work", "notification", "manual"] : ["other work", "notification"],
+      mode === "manual"
+        ? ["other work", "notification", "manual", "fetch"]
+        : ["other work", "notification", "automatic", "fetch"],
     );
-    if (mode !== "unavailable") await app.admin("reserve", { kind: "read", id: "reader" });
     const work = {
       task_ref,
       processing_generation,
@@ -234,9 +269,11 @@ for (const mode of ["automatic", "manual", "unavailable", "no-display"]) {
       mode === "unavailable"
         ? []
         : spec.versions.map((v) => {
-            const repo = material.repos[v.name],
-              base = tree(repo, spec.base),
-              current = tree(repo, v.commit, spec.base);
+            const read = reader(material);
+            const at = (revision: string) =>
+              new Map(spec.paths.map((path) => [path, read(v.name, revision, path)]));
+            const base = at(spec.base),
+              current = at(v.commit);
             const code = current.get("charge.js");
             assert.ok(code && code !== base.get("charge.js"));
             const [x, marker] = String(current.get("sample.txt")).trim().split(" ");
@@ -520,4 +557,15 @@ test("T-14 repeated reads of one request count independently of launches", async
   await app.admin("reserve", { kind: "manual", id: "additional" });
   assert.deepEqual(await counts(), [17, 20, "stop"]);
   await assert.rejects(app.admin("reserve", { kind: "read", id: "a-7" }));
+});
+test("T-12 failed verification preserves only the error response while closing", async (t) => {
+  const { app, net, dot, ports, preserved } = await setup(t);
+  await dot("tools/list");
+  await dot("events/list");
+  await app.admin("arm");
+  net.resolve = async () => [];
+  const result = await dot("events/subscribe", { ...sub(), arguments: { context_ref } });
+  assert.equal((await result.json()).error.code, -32015);
+  assert.equal(ports.size, 0);
+  assert.ok(preserved() instanceof Request);
 });

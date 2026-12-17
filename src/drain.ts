@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { check, type Ledger } from "./ledger.ts";
+import { databaseFiles } from "./trial.ts";
 import { ensureSubscriptions } from "./webhook.ts";
 
 function quarantine(db: Ledger) {
@@ -11,8 +12,24 @@ function quarantine(db: Ledger) {
   });
 }
 const hash = (raw: string) => createHash("sha256").update(raw).digest("hex");
-export function lifecycle(db: Ledger, raw: string, closeBot: () => void, closeDot: () => void) {
+type Identity = (name: string) => string | undefined;
+const owned = ["forwarder", "bot", "seal", ...databaseFiles];
+export function lifecycle(
+  db: Ledger,
+  raw: string,
+  closeBot: () => void,
+  closeDot: () => void,
+  identity?: Identity,
+) {
   db.tx(() => {
+    db.sql.exec("CREATE TABLE originals(name TEXT PRIMARY KEY, fingerprint TEXT)");
+    if (identity)
+      for (const name of owned) {
+        const id = identity(name);
+        if (id !== undefined)
+          db.sql.prepare("INSERT INTO originals VALUES(?,?)").run(name, hash(id));
+        else check(databaseFiles.slice(1).includes(name));
+      }
     db.sql.exec("CREATE TABLE owner(config TEXT,pid INTEGER)");
     db.sql.prepare("INSERT INTO owner VALUES(?,?)").run(hash(raw), process.pid);
   });
@@ -32,7 +49,13 @@ export function lifecycle(db: Ledger, raw: string, closeBot: () => void, closeDo
       closeDot();
     }
   }
-  return { drain, stop, state: () => phase };
+  function claimAttachment(id: string | undefined) {
+    if (identity) {
+      check(id && id === identity("attach.json"));
+      db.sql.prepare("INSERT INTO originals VALUES(?,?)").run("attach.json", hash(id));
+    }
+  }
+  return { claimAttachment, drain, stop, state: () => phase };
 }
 
 import { z } from "zod";
@@ -51,6 +74,7 @@ export function recover(
   raw: string,
   alive: (pid: number) => boolean,
   remove: () => void,
+  identity?: Identity,
 ) {
   try {
     const owner = db.sql.prepare("SELECT config,pid FROM owner").get();
@@ -73,6 +97,15 @@ export function recover(
     withdraw(input: unknown) {
       cleared.parse(input);
       check(db.sql.isOpen);
+      if (identity)
+        for (const name of [...owned, "attach.json"]) {
+          const id = identity(name);
+          if (id !== undefined)
+            check(
+              db.sql.prepare("SELECT fingerprint FROM originals WHERE name=?").get(name)
+                ?.fingerprint === hash(id),
+            );
+        }
       db.close();
       remove();
     },

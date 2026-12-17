@@ -35,7 +35,7 @@ export function budget(
   function drain() {
     if (phase === "active") phase = "drain";
   }
-  function state() {
+  function inspect(reserved = false) {
     if (phase === "stop") return phase;
     try {
       const w = wall(),
@@ -45,13 +45,14 @@ export function budget(
       tick = m;
       const effective = Math.max(w, start + m - origin);
       const u = totals();
-      if (effective >= c.end || u.launches >= 20) stop();
+      if (effective >= c.end || (!reserved && u.launches >= 20)) stop();
       else if (effective >= c.end - 600000) drain();
     } catch {
       stop();
     }
     return phase;
   }
+  const state = () => inspect();
   function usage(input: unknown) {
     try {
       const u = z
@@ -92,9 +93,10 @@ export function budget(
         .run(Number(kind !== "read"), Number(kind === "read"));
     });
     try {
+      check(inspect(true) === "active");
       return action();
     } finally {
-      state();
+      if (totals().launches >= 20) stop();
     }
   }
   return { reserve, totals, state, usage, stop, drain };

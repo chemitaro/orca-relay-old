@@ -38,12 +38,14 @@ export function automation(
   execute: Raw,
   allowed: () => boolean,
   reserve: (id: string, action: () => Promise<string>) => Promise<string>,
+  renewing = () => false,
+  invalidate: () => void = () => {},
 ) {
   const r = db.current();
   let bound: Mapping | undefined,
     busy = false;
-  function current() {
-    check(allowed());
+  function current(duringShow = false) {
+    check(allowed() || (duringShow && renewing()));
     const m = mapping.parse(read());
     check(
       m.trial === r.id &&
@@ -62,7 +64,7 @@ export function automation(
   }
   async function show(m: Mapping) {
     const { automation: a } = await command(m, "show");
-    check(JSON.stringify(current()) === JSON.stringify(m));
+    check(JSON.stringify(current(true)) === JSON.stringify(m));
     check(
       a.id === m.automation &&
         a.updatedAt === m.updatedAt &&
@@ -98,6 +100,18 @@ export function automation(
   async function dispatch(id: string) {
     check(bound);
     const m = bound;
+    if (busy || !db.sql.prepare("SELECT 1 FROM jobs WHERE id=? AND state='queued'").get(id)) return;
+    busy = true;
+    try {
+      await show(m);
+      if (renewing()) return;
+    } catch {
+      invalidate();
+      db.sql.prepare("UPDATE jobs SET state='held' WHERE id=? AND state='queued'").run(id);
+      return;
+    } finally {
+      busy = false;
+    }
     await run(
       db,
       id,
@@ -117,7 +131,6 @@ export function automation(
         };
       },
       async () => {
-        await show(m);
         check(db.delivery(id) && JSON.stringify(current()) === JSON.stringify(m));
         return reserve(id, async () => {
           const { run: x, runId } = await command(m, "run");

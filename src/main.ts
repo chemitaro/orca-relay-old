@@ -26,6 +26,8 @@ export function asRequest(
 }
 async function listen(port: number, handle: (request: Request) => Promise<Response>) {
   const host = [127, 0, 0, 1].join(".");
+  const sockets = new Set<import("node:net").Socket>();
+  const requests = new WeakMap<Request, import("node:http").ServerResponse>();
   const server = createServer(async (req, res) => {
     try {
       const chunks: Buffer[] = [];
@@ -38,7 +40,9 @@ async function listen(port: number, handle: (request: Request) => Promise<Respon
         }
         chunks.push(chunk);
       }
-      const response = await handle(asRequest(req, Buffer.concat(chunks)));
+      const request = asRequest(req, Buffer.concat(chunks));
+      requests.set(request, res);
+      const response = await handle(request);
       res
         .writeHead(response.status, Object.fromEntries(response.headers))
         .end(Buffer.from(await response.arrayBuffer()));
@@ -46,10 +50,17 @@ async function listen(port: number, handle: (request: Request) => Promise<Respon
       res.writeHead(400).end();
     }
   });
+  server.on("connection", (socket) => {
+    sockets.add(socket);
+    socket.once("close", () => sockets.delete(socket));
+  });
   await new Promise<void>((ok, fail) => server.once("error", fail).listen(port, host, ok));
-  return () => {
+  return (reply?: Request) => {
     server.close();
-    server.closeAllConnections();
+    const last = reply && requests.get(reply);
+    if (!last) return server.closeAllConnections();
+    last.setHeader("connection", "close");
+    for (const socket of sockets) if (socket !== last.socket) socket.destroy();
   };
 }
 
@@ -109,9 +120,15 @@ type App = {
   admin: (command: string, data: unknown) => unknown;
   withdraw?: (confirmed: boolean) => void;
 };
-async function manage(app: App) {
+export async function manage(
+  app: App,
+  input: NodeJS.ReadableStream = process.stdin,
+  write = (s: string) => {
+    process.stdout.write(s);
+  },
+) {
   const timer = setInterval(() => void app.tick().catch(stop), 1000);
-  const lines = createInterface({ input: process.stdin, terminal: false });
+  const lines = createInterface({ input, terminal: false });
   function stop() {
     clearInterval(timer);
     app.stop();
@@ -125,17 +142,19 @@ async function manage(app: App) {
         const { command, data } = JSON.parse(line);
         if (command === "withdraw" && app.withdraw) {
           app.withdraw(data === true);
-          process.stdout.write('{"result":"removed"}\n');
+          write('{"result":"removed"}\n');
           break;
         }
         const result = await app.admin(command, data);
-        process.stdout.write(`${JSON.stringify(result ?? { result: "ok" })}\n`);
-        if (command === "stop" || command === "withdraw") break;
+        write(`${JSON.stringify(result ?? { result: "ok" })}\n`);
+        if ((command === "stop" && !app.withdraw) || command === "withdraw") break;
       } catch {
-        process.stdout.write('{"result":"denied"}\n');
+        write('{"result":"denied"}\n');
       }
     }
   } finally {
+    process.off("SIGINT", stop);
+    process.off("SIGTERM", stop);
     stop();
   }
 }
@@ -176,6 +195,7 @@ async function trialMain(args: string[]) {
       return s;
     }
     const original = names.map(safe);
+    const initial = new Map(databaseFiles.map((name) => [name, files.identity?.(name)]));
     check(original.at(-1));
     const db = new Ledger(file, () => registration(config), Date.now);
     const admin = recover(
@@ -205,6 +225,7 @@ async function trialMain(args: string[]) {
           }
         }
       },
+      (name) => (initial.has(name) ? initial.get(name) : files.identity?.(name)),
     );
     return manage({
       tick: async () => {},

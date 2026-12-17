@@ -35,7 +35,11 @@ export const schema = z.strictObject({
   seal: z.literal("seal"),
 });
 export type Trial = z.infer<typeof schema>;
-export type Files = { read: (name: string) => string; fresh: () => boolean };
+export type Files = {
+  identity?: (name: string) => string | undefined;
+  read: (name: string) => string;
+  fresh: () => boolean;
+};
 
 import { lstatSync, realpathSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
@@ -57,6 +61,15 @@ export function privateFiles(path: string): Files {
     if (dirname(dir) === dir) break;
   }
   return {
+    identity(name) {
+      const stat = lstatSync(join(root, name), { throwIfNoEntry: false, bigint: true });
+      if (!stat) return;
+      check(stat.isFile() && stat.nlink === 1n);
+      const fileId = [stat.dev, stat.ino, stat.birthtimeNs].join("/");
+      return databaseFiles.includes(name)
+        ? fileId
+        : `${fileId}/${privateRead(join(root, name), true)}`;
+    },
     read(name) {
       check(/^[a-z.]+$/.test(name));
       return privateRead(join(root, name), true);

@@ -127,3 +127,23 @@ test("T-14 a read overflow leaves its operation ID and launch capacity available
   assert.equal(b.totals().launches, 1);
   assert.equal(b.state(), "active");
 });
+test("T-02 deadline during last reservation prevents the write", (t) => {
+  const { db } = fixture(t);
+  const f = files({ ...sample, launches: 19 });
+  let ms = now,
+    reads = 0,
+    writes = 0;
+  const b = budget(
+    db,
+    prepare(f, now),
+    f,
+    () => {
+      if (++reads === 3) ms = sample.end - 600000;
+      return ms;
+    },
+    () => 0,
+  );
+  assert.throws(() => b.reserve("last", "post", () => writes++));
+  assert.equal(writes, 0);
+  assert.equal(b.state(), "stop");
+});

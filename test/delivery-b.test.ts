@@ -15,8 +15,9 @@ test("T-06 independent receiver checks bytes and each write consumes a slot", as
     Buffer.alloc(32),
     net,
     () => true,
-    () => {
+    (write) => {
       used++;
+      write();
     },
   );
   h.arm();
@@ -66,8 +67,9 @@ test("T-06 renewal before TLS write keeps the unsent job, permanent outcomes nev
       Buffer.alloc(32),
       net,
       () => true,
-      () => {
+      (write) => {
         used++;
+        write();
       },
     );
     h.arm();
@@ -87,4 +89,28 @@ test("T-06 renewal before TLS write keeps the unsent job, permanent outcomes nev
     assert.equal(used, status ? 1 : 0);
     assert.equal(!!h.active(), status !== 410);
   }
+});
+test("T-06 TLS write starts inside the reserved action", async (t) => {
+  const { db } = fixture(t);
+  const { net } = transport();
+  const order: string[] = [];
+  const h = new TrialSubscriptions(
+    db,
+    Buffer.alloc(32),
+    net,
+    () => true,
+    (write: () => void) => {
+      order.push("reserve");
+      write();
+      order.push("finish");
+    },
+  );
+  h.arm();
+  await h.subscribe(sub());
+  net.send = async (_url, ip, _packet, before) => {
+    before(ip, () => order.push("write"));
+    return { status: 200, body: Buffer.alloc(0) };
+  };
+  await deliver(h, db.post("orca", msg).message_id);
+  assert.deepEqual(order, ["reserve", "write", "finish"]);
 });

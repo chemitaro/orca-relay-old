@@ -31,3 +31,27 @@ export function tree(files: Map<string, Buffer>, sha: string, parent?: string) {
   }
   return result;
 }
+
+import type { generate } from "../src/reading.ts";
+export function reader({ request, repos }: Pick<ReturnType<typeof generate>, "request" | "repos">) {
+  function readOnly(
+    name: string,
+    revision: string,
+    path: string,
+    operation = "read",
+    links = new Map<string, string>(),
+  ) {
+    const v = request.versions.find((x) => x.name === name);
+    assert.ok(
+      v &&
+        operation === "read" &&
+        !links.has(path) &&
+        request.paths.includes(path) &&
+        [v.commit, request.base].includes(revision),
+    );
+    return tree(repos[name], revision, revision === request.base ? undefined : request.base).get(
+      path,
+    );
+  }
+  return readOnly;
+}

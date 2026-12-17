@@ -39,7 +39,7 @@ export type Network = {
     url: URL,
     ip: string,
     p: Packet,
-    before: (peer: string) => void,
+    before: (peer: string, write?: () => void) => void,
     signal: AbortSignal,
   ) => Promise<{ status: number; body: Buffer }>;
 };
@@ -64,8 +64,9 @@ export const network: Network = {
       req.on("error", reject).once("socket", (socket) =>
         socket.once("secureConnect", () => {
           try {
-            before(socket.remoteAddress ?? "");
-            req.end(p.body);
+            before(socket.remoteAddress ?? "", () => {
+              req.end(p.body);
+            });
           } catch {
             req.destroy(Error("denied"));
           }
@@ -250,12 +251,17 @@ export class Subscriptions {
       target,
       addresses[0],
       { body, headers, verification },
-      (peer) => {
+      (peer, write = () => {}) => {
         check(!signal.aborted && peer === addresses[0] && this.db.now() - start < 10000);
         guard();
-        if (verification) this.onChallenge(event);
-        else this.charge();
-        sent();
+        const startWrite = () => {
+          sent();
+          write();
+        };
+        if (verification) {
+          this.onChallenge(event);
+          startWrite();
+        } else this.charge(startWrite);
       },
       signal,
     );
@@ -264,7 +270,7 @@ export class Subscriptions {
     return response;
   }
   onChallenge: (event: string) => void = () => {};
-  protected charge: () => void = () => {};
+  protected charge: (write: () => void) => void = (write) => write();
   protected permitted = () => true;
   async subscribe(input: unknown) {
     const p = subscribe.parse(input),
@@ -279,6 +285,7 @@ export class Subscriptions {
     const { old, row } = this.db.tx(() => {
       const old = this.active(),
         prior = this.row();
+      if (this instanceof TrialSubscriptions) check(prior ? old : !this.expired());
       check(!prior || prior.id === id || prior.state === "off");
       const row: Row = {
         id,
@@ -378,7 +385,7 @@ export class TrialSubscriptions extends Subscriptions {
     key: Buffer,
     net: Network,
     permitted = () => true,
-    charge: () => void = () => {},
+    charge: (write: () => void) => void = (write) => write(),
   ) {
     super(db, key, "", net);
     this.permitted = permitted;
