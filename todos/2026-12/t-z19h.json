@@ -3,9 +3,9 @@
   "id": "t-z19h",
   "title": "orca-relay実証：合成のリポジトリをDotに読ませる試験（P0-2、試験用のmacOSユーザーを使う）を行うか",
   "kind": "decide",
-  "status": "open",
+  "status": "done",
   "created_at": "2026-12-17T14:46:16Z",
-  "updated_at": "2026-12-17T14:46:16Z",
+  "updated_at": "2026-12-17T15:41:53Z",
   "origin": {
     "by": "human",
     "role": null
@@ -36,7 +36,14 @@
   "links": [],
   "tags": [],
   "subtasks": [],
-  "resolution": null,
+  "resolution": {
+    "at": "2026-12-17T15:41:53Z",
+    "by": "human",
+    "role": null,
+    "choice": "b",
+    "note": "本人の決定（12-18）：行わない。試験用のmacOSユーザーを作るのは本質的に不要。DotがこのPCのファイルを読めることは本人が確認済みで、検証済みとして扱う（P0-2は本人の確認で満たしたとして扱い、実証の手順から段6を外す）。",
+    "record": null
+  },
   "history": [
     {
       "at": "2026-12-17T14:46:16Z",
@@ -45,6 +52,15 @@
       "action": "added",
       "target": null,
       "note": null,
+      "fields": []
+    },
+    {
+      "at": "2026-12-17T15:41:53Z",
+      "by": "human",
+      "role": null,
+      "action": "done",
+      "target": null,
+      "note": "本人の決定（12-18）：行わない。試験用のmacOSユーザーを作るのは本質的に不要。DotがこのPCのファイルを読めることは本人が確認済みで、検証済みとして扱う（P0-2は本人の確認で満たしたとして扱い、実証の手順から段6を外す）。",
       "fields": []
     }
   ]
