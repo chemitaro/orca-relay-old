@@ -223,6 +223,7 @@ export class Subscriptions {
     body: Buffer,
     guard: () => void,
     verification = false,
+    sent = () => {},
   ) {
     check(body.length <= 262144 && url === this.destination);
     const target = new URL(url),
@@ -252,6 +253,8 @@ export class Subscriptions {
       (peer) => {
         check(!signal.aborted && peer === addresses[0] && this.db.now() - start < 10000);
         guard();
+        if (!verification) this.charge();
+        sent();
       },
       signal,
     );
@@ -259,6 +262,7 @@ export class Subscriptions {
     check(!verification || response.body.length <= 4096);
     return response;
   }
+  protected charge: () => void = () => {};
   protected permitted = () => true;
   async subscribe(input: unknown) {
     const p = subscribe.parse(input),
@@ -366,9 +370,16 @@ export function ensureSubscriptions(db: Ledger) {
 export class TrialSubscriptions extends Subscriptions {
   private deadline = 0;
 
-  constructor(db: Ledger, key: Buffer, net: Network, permitted = () => true) {
+  constructor(
+    db: Ledger,
+    key: Buffer,
+    net: Network,
+    permitted = () => true,
+    charge: () => void = () => {},
+  ) {
     super(db, key, "", net);
     this.permitted = permitted;
+    this.charge = charge;
   }
   arm() {
     check(!this.deadline && !this.row() && this.permitted());
