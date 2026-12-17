@@ -290,6 +290,7 @@ export class Ledger {
         .run(task, generation).changes,
     );
   }
+  validatePost?: (side: Side, input: Post, parent?: Message) => void;
   reserve?: (m: Message) => void;
   jobs() {
     return this.sql.prepare("SELECT * FROM jobs").all();
@@ -346,6 +347,7 @@ export class Ledger {
             this.valid(parent) &&
             parent.task_ref === p.task_ref,
         );
+      this.validatePost?.(side, p, parent);
       if (p.kind === "request") {
         check(side === "orca" && !slot && !parent && !p.task_ref);
         check(
