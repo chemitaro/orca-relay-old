@@ -2,6 +2,7 @@ import { randomBytes } from "node:crypto";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import type { Side } from "./mcp.ts";
 import { type Post, post, tools } from "./schema.ts";
+import { openStorage, type Verify } from "./storage.ts";
 
 type Party = {
   connection: string;
@@ -31,6 +32,7 @@ export type Message = {
   from: Side;
   input: Post;
   created: number;
+  controlDue?: number;
   registration: Registration;
   reply: string;
   task_ref?: string;
@@ -46,17 +48,34 @@ export class Ledger {
   sql: DatabaseSync;
   current: () => Registration;
   now: () => number;
-  constructor(path: string, current: () => Registration, now: () => number) {
-    this.sql = new DatabaseSync(path);
+  constructor(
+    path: string,
+    current: () => Registration,
+    now: () => number,
+    verifyExisting?: Verify,
+    options?: Parameters<typeof openStorage>[2],
+  ) {
     this.current = current;
     this.now = now;
-    this.sql.exec(`PRAGMA journal_mode=WAL;PRAGMA synchronous=FULL;PRAGMA foreign_keys=ON;PRAGMA busy_timeout=3000;
+    if (path === ":memory:") {
+      check(!verifyExisting);
+      this.sql = new DatabaseSync(path);
+    } else {
+      this.sql = openStorage(path, verifyExisting, options);
+      if (verifyExisting) return;
+    }
+    try {
+      this.sql.exec(`PRAGMA journal_mode=WAL;PRAGMA synchronous=FULL;PRAGMA foreign_keys=ON;PRAGMA busy_timeout=3000;
  CREATE TABLE IF NOT EXISTS messages(id TEXT PRIMARY KEY,room TEXT,seq INTEGER,tenant TEXT,producer TEXT,key TEXT,intent TEXT,data TEXT,UNIQUE(room,seq),UNIQUE(tenant,producer,key));
  CREATE TABLE IF NOT EXISTS positions(token TEXT PRIMARY KEY,binding TEXT,seq INTEGER);
  CREATE TABLE IF NOT EXISTS tasks(id TEXT PRIMARY KEY,context TEXT UNIQUE,request TEXT,state TEXT DEFAULT 'queued',generation INTEGER DEFAULT 1,claim TEXT,expires INTEGER,result TEXT);
  CREATE TABLE IF NOT EXISTS answers(parent TEXT PRIMARY KEY,answer TEXT UNIQUE);
  CREATE TABLE IF NOT EXISTS evidence(id TEXT,kind TEXT,at INTEGER,actor TEXT,generation INTEGER);
  CREATE TABLE IF NOT EXISTS sender(key TEXT PRIMARY KEY,data TEXT); CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY REFERENCES messages(id),state TEXT DEFAULT 'queued',reason TEXT);`);
+    } catch (error) {
+      this.close();
+      throw error;
+    }
   }
   close() {
     if (this.sql.isOpen) this.sql.close();
@@ -115,7 +134,7 @@ export class Ledger {
       message_id: m.message_id,
       queued: m.created,
       arrival_due: m.created + (r.arrivalMs ?? 120000),
-      response_due: r.due,
+      response_due: m.controlDue ?? r.due,
       task: m.task_ref
         ? this.sql.prepare("SELECT state,generation,expires FROM tasks WHERE id=?").get(m.task_ref)
         : null,
@@ -126,9 +145,12 @@ export class Ledger {
             : "unanswered"
           : null,
       delivery: job?.state,
-      missing: ["callback_accepted", "target_admitted", "fetch", "display"].filter(
-        (k) => first(k) === null,
-      ),
+      missing: (this.validatePost
+        ? m.from === "orca"
+          ? ["callback_accepted", "fetch"]
+          : ["target_admitted", "fetch", "display"]
+        : ["callback_accepted", "target_admitted", "fetch", "display"]
+      ).filter((k) => first(k) === null),
       next: held_reason
         ? m.from === "orca"
           ? "check subscription and attempts"
@@ -230,9 +252,9 @@ export class Ledger {
         in_reply_to: m.in_reply_to,
         scope_ref: r.scope,
         range: r.range,
-        response_due_at: new Date(r.due).toISOString(),
+        response_due_at: new Date(m.controlDue ?? r.due).toISOString(),
         reply_via:
-          answered || slot?.state === "completed" || !r[side].write
+          m.controlDue || answered || slot?.state === "completed" || !r[side].write
             ? null
             : { tool: "post_message", context_ref: r.id, reply_ref: m.reply },
       };
@@ -290,6 +312,7 @@ export class Ledger {
         .run(task, generation).changes,
     );
   }
+  validatePost?: (side: Side, input: Post, parent?: Message) => number | undefined;
   reserve?: (m: Message) => void;
   jobs() {
     return this.sql.prepare("SELECT * FROM jobs").all();
@@ -346,7 +369,16 @@ export class Ledger {
             this.valid(parent) &&
             parent.task_ref === p.task_ref,
         );
-      if (p.kind === "request") {
+      const controlDue = this.validatePost?.(side, p, parent);
+      if (controlDue) {
+        check(
+          slot?.state === "completed" &&
+            side === "orca" &&
+            p.kind === "question" &&
+            !p.task_ref &&
+            !parent,
+        );
+      } else if (p.kind === "request") {
         check(side === "orca" && !slot && !parent && !p.task_ref);
         check(
           !this.sql
@@ -400,13 +432,14 @@ export class Ledger {
         from: side,
         input: p,
         created: this.now(),
+        controlDue,
         registration: r,
         reply: opaque(),
         task_ref: p.kind === "request" ? opaque() : p.task_ref,
         in_reply_to: parent?.message_id,
-        generation: slot ? Number(slot.generation) : undefined,
+        generation: slot && !controlDue ? Number(slot.generation) : undefined,
       };
-      if (slot) {
+      if (slot && !controlDue) {
         if (p.kind === "progress" && slot.state === "queued")
           this.sql.prepare("UPDATE tasks SET state='started' WHERE id=?").run(slot.id);
         if (p.kind === "question")

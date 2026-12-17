@@ -22,27 +22,7 @@ export function assemble(
   db.sql.exec("UPDATE jobs SET state='held' WHERE state='sending'");
   function invoke(side: Side, method: string, args: unknown) {
     check(method === "events/unsubscribe" ? current(side) : enabled(side));
-    switch (method) {
-      case "post_message":
-        return db.post(side, args);
-      case "list_messages":
-        return db.list(side, args);
-      case "get_message":
-        return db.get(side, tools.get_message.parse(args).message_id);
-      case "get_receipt":
-        return db.receipt(side, args);
-      case "claim_task":
-        return db.claim(side, args);
-      case "events/list":
-        z.strictObject({}).parse(args);
-        return { events };
-      case "events/subscribe":
-        return h.subscribe(args);
-      case "events/unsubscribe":
-        return h.unsubscribe(args);
-      default:
-        throw Error("denied");
-    }
+    return invokeTool(h, side, method, args);
   }
   return {
     async http(side: Side, a: Auth, r: Request) {
@@ -78,4 +58,29 @@ export function assemble(
       });
     },
   };
+}
+
+export function invokeTool(h: Subscriptions, side: Side, method: string, args: unknown) {
+  const { db } = h;
+  switch (method) {
+    case "post_message":
+      return db.post(side, args);
+    case "list_messages":
+      return db.list(side, args);
+    case "get_message":
+      return db.get(side, tools.get_message.parse(args).message_id);
+    case "get_receipt":
+      return db.receipt(side, args);
+    case "claim_task":
+      return db.claim(side, args);
+    case "events/list":
+      z.strictObject({}).parse(args);
+      return { events };
+    case "events/subscribe":
+      return h.subscribe(args);
+    case "events/unsubscribe":
+      return h.unsubscribe(args);
+    default:
+      throw Error("denied");
+  }
 }

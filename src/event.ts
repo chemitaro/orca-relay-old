@@ -1,18 +1,24 @@
 import { createHmac } from "node:crypto";
 import { check, type Ledger } from "./ledger.ts";
 import { equal } from "./mcp.ts";
-import { name, type Subscriptions } from "./webhook.ts";
-export async function deliver(h: Subscriptions, id: string, allow = () => true) {
+import { name, type Subscriptions, TrialSubscriptions } from "./webhook.ts";
+export async function deliver(
+  h: Subscriptions,
+  id: string,
+  allow: (slot?: symbol) => boolean = () => true,
+  resume: () => void = () => {},
+) {
   const { db } = h;
   const state = (value: string, reason: string | null = null) =>
     db.sql.prepare("UPDATE jobs SET state=?,reason=? WHERE id=?").run(value, reason, id);
+  const trial = h instanceof TrialSubscriptions;
   const start = db.tx(() => {
     const row = db.sql
       .prepare(
         "SELECT * FROM events JOIN jobs USING(id) WHERE id=? AND state='queued' AND due<=? AND n<4",
       )
       .get(id, db.now());
-    if (!row) return;
+    if (!row || (trial && h.row()?.state === "checking")) return;
     const m = db.delivery(id),
       s = h.active();
     if (!m || !s || s.life !== row.life || !allow()) {
@@ -27,18 +33,30 @@ export async function deliver(h: Subscriptions, id: string, allow = () => true) 
   });
   if (!start) return;
   const { m, s, n, body } = start;
-  let status = 0;
+  let status = 0,
+    written = false;
   try {
     status = (
-      await h.send(s.url, s.id, s.secrets, JSON.parse(body.toString()).eventId, body, () => {
-        check(
-          allow() &&
-            db.valid(m) &&
-            h.active()?.revision === s.revision &&
-            (s.secrets.length === 1 || db.now() < s.rotation) &&
-            db.sql.prepare("SELECT 1 FROM jobs WHERE id=? AND state='sending'").get(id),
-        );
-      })
+      await h.send(
+        s.url,
+        s.id,
+        s.secrets,
+        JSON.parse(body.toString()).eventId,
+        body,
+        (slot) => {
+          check(
+            allow(slot) &&
+              db.valid(m) &&
+              h.active()?.revision === s.revision &&
+              (s.secrets.length === 1 || db.now() < s.rotation) &&
+              db.sql.prepare("SELECT 1 FROM jobs WHERE id=? AND state='sending'").get(id),
+          );
+        },
+        false,
+        () => {
+          written = true;
+        },
+      )
     ).status;
   } catch (e) {
     const code = (e as NodeJS.ErrnoException)?.code;
@@ -49,8 +67,25 @@ export async function deliver(h: Subscriptions, id: string, allow = () => true) 
         ? 408
         : 0;
   }
+  resume();
   db.tx(() => {
     db.sql.prepare("UPDATE attempts SET status=? WHERE id=? AND n=?").run(status, id, n);
+    if (trial) {
+      if (!db.sql.prepare("SELECT 1 FROM jobs WHERE id=? AND state='sending'").get(id)) return;
+      const current = h.row();
+      if (
+        !written &&
+        current?.life === s.life &&
+        current.revision !== s.revision &&
+        current.state !== "off" &&
+        allow()
+      ) {
+        db.sql.prepare("DELETE FROM attempts WHERE id=? AND n=?").run(id, n);
+        db.sql.prepare("UPDATE events SET n=n-1 WHERE id=?").run(id);
+        state("queued");
+        return;
+      }
+    }
     if (status === 410) {
       const current = h.row();
       if (current?.life === s.life) h.disable(current);
@@ -62,7 +97,8 @@ export async function deliver(h: Subscriptions, id: string, allow = () => true) 
       n < 4 &&
       (status === 408 || status === 429 || status >= 500) &&
       db.valid(m) &&
-      h.active()?.life === s.life &&
+      (h.active()?.life === s.life ||
+        (trial && h.row()?.state === "checking" && h.row()?.life === s.life)) &&
       allow()
     ) {
       db.sql.prepare("UPDATE events SET due=? WHERE id=?").run(db.now() + 1000 * 2 ** n, id);

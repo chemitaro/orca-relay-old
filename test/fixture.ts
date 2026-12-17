@@ -1,6 +1,14 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import type { DatabaseSync } from "node:sqlite";
 import type { TestContext } from "node:test";
-import { Ledger } from "../src/ledger.ts";
+import { check, Ledger } from "../src/ledger.ts";
+export function fixtureCheck(path: string) {
+  if (!existsSync(path)) return;
+  return (sql: DatabaseSync) => {
+    check(sql.prepare("SELECT 1 FROM sqlite_schema WHERE name='messages'").get());
+    return () => {};
+  };
+}
 export function fixture(t: TestContext) {
   const dir = mkdtempSync("../.workbench/tests/db-");
   const clock = { ms: 1000 };
@@ -22,6 +30,7 @@ export function fixture(t: TestContext) {
       `${dir}/data`,
       () => config,
       () => clock.ms,
+      fixtureCheck(`${dir}/data`),
     );
     t.after(() => db.close());
     return db;

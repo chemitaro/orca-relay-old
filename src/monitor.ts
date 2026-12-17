@@ -22,12 +22,18 @@ export function monitor(db: Ledger) {
           .get(id, arrival)
       )
         missing("arrival", arrival, "check recipient and conversation");
-      const due = m.registration.due;
+      const due = m.controlDue ?? m.registration.due;
       if (
         m.input.kind === "question" &&
         !messages.some((x) => x.in_reply_to === id && x.input.kind === "answer" && x.created <= due)
       )
-        missing("answer", due, "check unanswered question");
+        missing(
+          "answer",
+          due,
+          m.controlDue
+            ? "check subscription history, conversation and unanswered question"
+            : "check unanswered question",
+        );
       if (m.input.kind !== "request") continue;
       const children = messages.filter((x) => x.in_reply_to === id);
       const result = children.find((x) => x.input.kind === "result");

@@ -1,15 +1,41 @@
-import { existsSync, lstatSync, unlinkSync } from "node:fs";
+import { lstatSync, readdirSync, realpathSync, unlinkSync } from "node:fs";
 import { createServer } from "node:http";
 import { dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { check, Ledger } from "./ledger.ts";
 import { runner } from "./orca.ts";
-import { inspect, launch } from "./runtime.ts";
+import { type Inventory, inspect, launch } from "./runtime.ts";
 import { boot, privateRead } from "./start.ts";
 import { network } from "./webhook.ts";
 
+export function asRequest(
+  req: Pick<import("node:http").IncomingMessage, "headersDistinct" | "url" | "method">,
+  bytes: Buffer,
+) {
+  const headers = new Headers();
+  for (const [k, v] of Object.entries(req.headersDistinct)) {
+    check(v?.length === 1 && !headers.has(k));
+    headers.set(k, v[0]);
+  }
+  check(req.url?.startsWith("/") && !req.url.startsWith("//") && bytes.length <= 131072);
+  return new Request(`http://${[127, 0, 0, 1].join(".")}${req.url}`, {
+    headers,
+    method: req.method,
+    body: req.method === "POST" ? new Uint8Array(bytes) : undefined,
+  });
+}
+export async function sendResponse(
+  response: Response,
+  write: (status: number, headers: Headers, body: Buffer) => void,
+) {
+  const body = Buffer.from(await response.arrayBuffer());
+  if (!mayReply(response)) return write(503, new Headers(), Buffer.alloc(0));
+  write(response.status, response.headers, body);
+}
 async function listen(port: number, handle: (request: Request) => Promise<Response>) {
   const host = [127, 0, 0, 1].join(".");
+  const sockets = new Set<import("node:net").Socket>();
+  const requests = new WeakMap<Request, import("node:http").ServerResponse>();
   const server = createServer(async (req, res) => {
     try {
       const chunks: Buffer[] = [];
@@ -22,114 +48,336 @@ async function listen(port: number, handle: (request: Request) => Promise<Respon
         }
         chunks.push(chunk);
       }
-      const headers = new Headers();
-      for (const [k, v] of Object.entries(req.headersDistinct)) {
-        check(v?.length === 1);
-        headers.set(k, v[0]);
-      }
-      check(req.url?.startsWith("/") && !req.url.startsWith("//"));
-      const response = await handle(
-        new Request(`http://${host}${req.url}`, {
-          headers,
-          method: req.method,
-          body: req.method === "POST" ? Buffer.concat(chunks) : undefined,
-        }),
+      const request = asRequest(req, Buffer.concat(chunks));
+      requests.set(request, res);
+      const response = await handle(request);
+      await sendResponse(response, (status, headers, body) =>
+        res.writeHead(status, Object.fromEntries(headers)).end(body),
       );
-      res
-        .writeHead(response.status, Object.fromEntries(response.headers))
-        .end(Buffer.from(await response.arrayBuffer()));
     } catch {
       res.writeHead(400).end();
     }
   });
+  server.on("connection", (socket) => {
+    sockets.add(socket);
+    socket.once("close", () => sockets.delete(socket));
+  });
   await new Promise<void>((ok, fail) => server.once("error", fail).listen(port, host, ok));
-  return () => {
+  return (reply?: Request) => {
     server.close();
-    server.closeAllConnections();
+    const last = reply && requests.get(reply);
+    if (!last) return server.closeAllConnections();
+    last.setHeader("connection", "close");
+    for (const socket of sockets) if (socket !== last.socket) socket.destroy();
   };
 }
 
+const known = new Set(["trial.json", "credentials", "formal.json", ...databaseFiles]);
+function safeRoot(root: string) {
+  const stat = lstatSync(root);
+  check(
+    stat.isDirectory() &&
+      realpathSync(root) === resolve(root) &&
+      stat.uid === process.getuid?.() &&
+      (stat.mode & 0o077) === 0,
+  );
+}
+function safeFile(name: string | Buffer) {
+  const stat = lstatSync(name, { throwIfNoEntry: false });
+  return (
+    stat?.isFile() &&
+    stat.nlink === 1 &&
+    stat.uid === process.getuid?.() &&
+    (stat.mode & 0o077) === 0
+  );
+}
+export function inventory(root: string, failed = false): Inventory {
+  const result: Inventory = { result: failed ? "incomplete" : "manual", remaining: [] };
+  try {
+    safeRoot(root);
+    for (const name of readdirSync(root, { encoding: "buffer" }).sort(Buffer.compare)) {
+      const path = name
+        .toString("latin1")
+        .replace(/[^a-zA-Z0-9._-]/g, (c) => "%" + c.charCodeAt(0).toString(16).padStart(2, "0"));
+      let verified = false;
+      try {
+        const safe = safeFile(Buffer.concat([Buffer.from(root + "/"), name]));
+        if (safe === undefined) result.result = "incomplete";
+        verified = !!safe && known.has(path) && !failed;
+      } catch {
+        result.result = "incomplete";
+      }
+      result.remaining.push({ path, reason: verified ? "manual_only" : "unverified" });
+    }
+  } catch {
+    result.result = "incomplete";
+  }
+  return result;
+}
+
+export function removal(root: string, names: string[], exact = true) {
+  function identity(name: string) {
+    const s = lstatSync(join(root, name), { bigint: true, throwIfNoEntry: false });
+    if (!s) return;
+    check(s.isFile() && s.nlink === 1n && Number(s.uid) === process.getuid?.());
+    check(exact ? (s.mode & 0o7777n) === 0o600n : (s.mode & 0o077n) === 0n);
+    return [s.dev, s.ino, s.birthtimeNs].join("/");
+  }
+  const original = new Map(names.map((name) => [name, identity(name)]));
+  function present(name: string) {
+    const current = identity(name);
+    if (!current) return false;
+    check(current === original.get(name));
+    return true;
+  }
+  return () => {
+    for (const name of names) present(name);
+    for (const name of names) {
+      if (!present(name)) continue;
+      try {
+        unlinkSync(join(root, name));
+        check(!identity(name));
+      } catch {
+        process.stderr.write(`remaining: ${name} and subsequent files\n`);
+        throw Error("denied");
+      }
+    }
+  };
+}
+export function legacyFiles(root: string, now: () => number) {
+  const file = join(root, "ledger.sqlite3");
+  const files: Pick<
+    Parameters<typeof launch>[0],
+    "read" | "credentials" | "formal" | "database" | "inventory"
+  > = {
+    read: () => privateRead(join(root, "trial.json")),
+    credentials: () => privateRead(join(root, "credentials")),
+    formal: () => JSON.parse(privateRead(join(root, "formal.json"))),
+    database(current, verify, raw) {
+      safeRoot(root);
+      for (const name of ["credentials", "formal.json"])
+        check(safeFile(join(root, name)) !== false);
+      return new Ledger(file, current, now, verify, { raw, exact: false });
+    },
+    inventory: (failed) => inventory(root, failed),
+  };
+  return files;
+}
+function stderrReport(result: Inventory) {
+  process.stderr.write(JSON.stringify(result) + "\n");
+}
+export async function legacySession(
+  root: string,
+  boundary: Parameters<typeof launch>[0],
+  alive?: (pid: number) => boolean,
+  error = stderrReport,
+) {
+  try {
+    return alive ? inspect(boundary, alive) : await launch(boundary);
+  } catch (cause) {
+    error(inventory(root, true));
+    throw cause;
+  }
+}
 async function main(path: string, offline = false) {
-  // Tests only use launch with injected boundaries.
   check(!process.permission || (process.permission.has("net") && process.permission.has("child")));
   const root = dirname(resolve(path));
-  check(resolve(path) === join(root, "trial.json"));
-  const file = join(root, "ledger.sqlite3"),
-    credentials = join(root, "credentials");
-  const files = [file, `${file}-wal`, `${file}-shm`];
-  if (offline) check(existsSync(file));
-  const boundary: Parameters<typeof launch>[0] = {
-    read: () => privateRead(path),
-    credentials: () => privateRead(credentials),
-    formal: () => JSON.parse(privateRead(join(root, "formal.json"))),
-    database: (current) => {
-      for (const f of files) {
-        try {
-          const s = lstatSync(f);
-          check(
-            s.isFile() && s.nlink === 1 && s.uid === process.getuid?.() && (s.mode & 0o077) === 0,
-          );
-        } catch (e) {
-          if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
-        }
-      }
-      process.umask(0o077);
-      return new Ledger(file, current, Date.now);
+  if (resolve(path) !== join(root, "trial.json")) {
+    stderrReport({ result: "incomplete", remaining: [] });
+    throw Error("denied");
+  }
+  process.umask(0o077);
+  const app = await legacySession(
+    root,
+    {
+      ...legacyFiles(root, Date.now),
+      network,
+      listen,
+      execute: runner,
+      now: Date.now,
     },
-    network,
-    listen,
-    execute: runner,
-    now: Date.now,
-    withdraw: () => {
-      for (const f of [credentials, join(root, "formal.json"), ...files]) {
-        if (existsSync(f)) unlinkSync(f);
-        check(!existsSync(f));
-      }
-    },
-  };
-  const app = offline
-    ? inspect(boundary, (pid) => {
-        try {
-          process.kill(pid, 0);
-          return true;
-        } catch (e) {
-          return (e as NodeJS.ErrnoException).code !== "ESRCH";
+    offline
+      ? (pid) => {
+          try {
+            process.kill(pid, 0);
+            return true;
+          } catch (e) {
+            return (e as NodeJS.ErrnoException).code !== "ESRCH";
+          }
         }
-      })
-    : await launch(boundary);
-  const timer = setInterval(() => void app.tick(), 1000);
-  const lines = createInterface({ input: process.stdin, terminal: false });
+      : undefined,
+  );
+  return manage(app);
+}
+type App = {
+  tick: () => Promise<void>;
+  stop: () => void;
+  admin: (command: string, data: unknown) => unknown;
+  withdraw?: (confirmed: boolean) => Inventory;
+  finish?: () => Inventory;
+  stopOnEnd?: boolean;
+};
+export async function manage(
+  app: App,
+  input: NodeJS.ReadableStream = process.stdin,
+  write = (s: string) => {
+    process.stdout.write(s);
+  },
+  error = stderrReport,
+) {
+  let reported = false;
+  const timer = setInterval(() => void app.tick().catch(stop), 1000);
+  const lines = createInterface({ input, terminal: false });
+  let stopped = false;
   function stop() {
+    if (stopped) return;
+    stopped = true;
     clearInterval(timer);
     app.stop();
     lines.close();
   }
+  if (app.stopOnEnd) input.once("end", stop);
   process.once("SIGINT", stop);
   process.once("SIGTERM", stop);
   try {
     for await (const line of lines) {
+      if (stopped) break;
       try {
         const { command, data } = JSON.parse(line);
-        if (command === "withdraw") {
-          app.withdraw(data === true);
-          process.stdout.write('{"result":"removed"}\n');
+        if (command === "withdraw" && app.withdraw) {
+          const result = app.withdraw(data === true);
+          write(JSON.stringify(result) + "\n");
+          reported = true;
           break;
         }
-        const result = app.admin(command, data);
-        process.stdout.write(`${JSON.stringify(result ?? { result: "ok" })}\n`);
+        const result = await app.admin(command, data);
+        write(`${JSON.stringify(result ?? { result: "ok" })}\n`);
+        if ((command === "stop" && !app.withdraw) || command === "withdraw") break;
       } catch {
-        process.stdout.write('{"result":"denied"}\n');
+        write('{"result":"denied"}\n');
       }
     }
   } finally {
+    input.off("end", stop);
+    process.off("SIGINT", stop);
+    process.off("SIGTERM", stop);
     stop();
+    if (!reported && app.finish) error(app.finish());
   }
 }
-if (import.meta.main && process.argv.length === 4 && process.argv[2] === "--inspect") {
-  main(process.argv[3], true).catch(() => {
-    process.stderr.write("closed\n");
-    process.exitCode = 1;
+
+import { localCli } from "./automation.ts";
+import { recover, verifyOwner } from "./drain.ts";
+import { mayReply, registration, startB } from "./p0.ts";
+import { databaseFiles, preflight, privateFiles, schema } from "./trial.ts";
+
+async function trialMain(args: string[]) {
+  check(args.length === 2 && args[1]);
+  const files = privateFiles(args[1]),
+    root = dirname(resolve(args[1])),
+    file = join(root, databaseFiles[0]);
+  process.umask(0o077);
+  if (args[0] === "--inspect") {
+    const raw = files.read("trial.json");
+    const config = schema.parse(JSON.parse(raw));
+    const names = [
+      "forwarder",
+      "bot",
+      "seal",
+      "attach.json",
+      ...databaseFiles.slice(1),
+      databaseFiles[0],
+    ];
+    const remove = removal(root, names);
+    const initial = new Map(databaseFiles.map((name) => [name, files.identity?.(name)]));
+    check(initial.get(databaseFiles[0]));
+    const alive = (pid: number) => {
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch (e) {
+        return (e as NodeJS.ErrnoException).code !== "ESRCH";
+      }
+    };
+    const db = new Ledger(
+      file,
+      () => registration(config),
+      Date.now,
+      (sql) => {
+        const recheck = verifyOwner(sql, raw, alive, (name) => initial.get(name));
+        for (const name of databaseFiles)
+          if (initial.get(name)) check(files.identity?.(name) === initial.get(name));
+        return () => {
+          for (const name of databaseFiles) check(files.identity?.(name) === initial.get(name));
+          recheck();
+        };
+      },
+      { raw },
+    );
+    const admin = recover(
+      db,
+      raw,
+      alive,
+      () => {
+        check(privateFiles(args[1]).read("trial.json") === raw);
+        remove();
+      },
+      (name) => {
+        const id = files.identity?.(name);
+        if (!initial.has(name)) return id;
+        if (initial.get(name)) check(id === initial.get(name));
+        return initial.get(name);
+      },
+    );
+    return manage({
+      tick: async () => {},
+      stop: admin.stop,
+      admin(command, data) {
+        if (command === "jobs") return admin.jobs();
+        if (command === "notices") return admin.notices();
+        if (command === "withdraw") {
+          admin.withdraw(data);
+          return { result: "removed" };
+        }
+        throw Error("denied");
+      },
+    });
+  }
+  const app = await startB(args, {
+    files: () => files,
+    listen,
+    network,
+    now: Date.now,
+    mono: () => performance.now(),
+    execute: localCli,
+    database: (r) => {
+      check(files.fresh());
+      return new Ledger(file, () => r, Date.now);
+    },
   });
+  return manage({ ...app, stop: app.close, stopOnEnd: true });
+}
+function closed(error?: unknown) {
+  if (error instanceof Error && error.message === "remaining: inspection copy")
+    process.stderr.write("remaining: inspection copy\n");
+  else process.stderr.write("check remaining ledger files\n");
+  process.stderr.write("closed\n");
+  process.exitCode = 1;
+}
+if (import.meta.main && process.argv[2] === "--enable-b") {
+  trialMain(process.argv.slice(2)).catch(closed);
+} else if (import.meta.main && process.argv[2] === "--preflight") {
+  process.exitCode = preflight(process.argv.slice(2), privateFiles, Date.now());
+  if (process.exitCode) process.stderr.write("trial: invalid or incomplete\n");
+} else if (import.meta.main && process.argv.length === 4 && process.argv[2] === "--inspect") {
+  try {
+    if (JSON.parse(privateRead(process.argv[3])).mode === "b")
+      trialMain(process.argv.slice(2)).catch(closed);
+    else main(process.argv[3], true).catch(closed);
+  } catch {
+    stderrReport({ result: "incomplete", remaining: [] });
+    closed();
+  }
 } else if (import.meta.main)
   boot(process.argv.slice(2), (path) => {
     main(path).catch(() => {

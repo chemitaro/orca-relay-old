@@ -18,21 +18,25 @@ export function equal(a: string, b: string) {
 }
 export async function handle(
   side: Side,
-  a: Auth,
+  a:
+    | Auth
+    | { trial: ReturnType<typeof import("./trial.ts").prepare>; host: string; origin: string },
   r: Request,
   now: () => number,
   invoke: (method: string, args: unknown) => unknown,
+  admit: (method: string) => boolean = () => true,
 ) {
   const fail = (status: number) => new Response(null, { status });
+  const dedicated = "trial" in a;
   const url = new URL(r.url),
-    resource = new URL(a.resource),
+    resource = dedicated ? new URL("/mcp", url) : new URL(a.resource),
     metadata = "/.well-known/oauth-protected-resource" + resource.pathname;
   if (
     r.headers.get("host") !== a.host ||
     (r.headers.has("origin") && r.headers.get("origin") !== a.origin)
   )
     return fail(403);
-  if (side === "dot" && url.pathname === metadata && r.method === "GET")
+  if (!dedicated && side === "dot" && url.pathname === metadata && r.method === "GET")
     return Response.json({
       resource: a.resource,
       authorization_servers: [a.issuer],
@@ -42,26 +46,37 @@ export async function handle(
   if (r.method !== "POST") return fail(405);
   const key = r.headers.get("authorization")?.match(/^Bearer ([^ ]+)$/i)?.[1];
   try {
-    if (!key) throw Error();
-    if (side === "orca") {
-      if (!equal(key, a.bearer)) throw Error();
-    } else {
-      const { payload: p } = await jwtVerify(key, a.publicKey, {
-        algorithms: ["ES256"],
-        issuer: a.issuer,
-        audience: a.resource,
-        subject: a.subject,
-        currentDate: new Date(now()),
-        requiredClaims: ["exp"],
-      });
+    if (dedicated) {
+      const forwarded = r.headers.get("x-relay-forwarder");
       if (
-        p.client_id !== a.client ||
-        typeof p.scope !== "string" ||
-        !p.scope.split(" ").includes("relay")
+        side === "dot"
+          ? r.headers.has("authorization") || !forwarded || !equal(forwarded, a.trial.forwarder)
+          : forwarded !== null || !key || !equal(key, a.trial.bot)
       )
         throw Error();
+    } else {
+      if (!key) throw Error();
+      if (side === "orca") {
+        if (!equal(key, a.bearer)) throw Error();
+      } else {
+        const { payload: p } = await jwtVerify(key, a.publicKey, {
+          algorithms: ["ES256"],
+          issuer: a.issuer,
+          audience: a.resource,
+          subject: a.subject,
+          currentDate: new Date(now()),
+          requiredClaims: ["exp"],
+        });
+        if (
+          p.client_id !== a.client ||
+          typeof p.scope !== "string" ||
+          !p.scope.split(" ").includes("relay")
+        )
+          throw Error();
+      }
     }
   } catch {
+    if (dedicated) return fail(401);
     return new Response(null, {
       status: 401,
       headers: {
@@ -81,19 +96,42 @@ export async function handle(
   }
   const msg = envelope.safeParse(data).data;
   if (!msg) return fail(400);
-  const { method, id, params = {} } = msg;
+  const { method, id } = msg;
+  let params = msg.params === undefined ? {} : msg.params;
+  if (dedicated) {
+    const obj = z.record(z.string(), z.unknown()).safeParse(params).data;
+    if (!obj) return fail(400);
+    if ("_meta" in obj && !z.record(z.string(), z.unknown()).safeParse(obj._meta).success)
+      return fail(400);
+    delete obj._meta;
+    if (
+      (method === "tools/list" || method === "events/list") &&
+      (obj.cursor === null || obj.cursor === "")
+    )
+      delete obj.cursor;
+    params = obj;
+    if (
+      method !== "initialize" &&
+      !versions.includes(r.headers.get("mcp-protocol-version") ?? "2025-03-26")
+    )
+      return fail(400);
+  }
+  if (!admit(method)) return fail(403);
   const ok = (result: unknown) => Response.json({ jsonrpc: "2.0", id, result });
   const error = (code = -32602) =>
     Response.json({ jsonrpc: "2.0", id, error: { code, message: "invalid" } });
-  if (method !== "initialize" && r.headers.get("mcp-protocol-version") !== version)
+  if (method !== "initialize" && !dedicated && r.headers.get("mcp-protocol-version") !== version)
     return fail(400);
   if (method === "notifications/initialized" && id === undefined && empty.safeParse(params).success)
     return fail(202);
   if (id === undefined) return fail(400);
   if (method === "initialize")
-    return init.safeParse(params).success
+    return (dedicated ? trialInit : init).safeParse(params).success
       ? ok({
-          protocolVersion: version,
+          protocolVersion:
+            dedicated && versions.includes((params as { protocolVersion: string }).protocolVersion)
+              ? (params as { protocolVersion: string }).protocolVersion
+              : version,
           serverInfo: { name: "relay", version: "1" },
           capabilities: { tools: {}, ...(side === "dot" ? { events: {} } : {}) },
         })
@@ -108,7 +146,10 @@ export async function handle(
   ) {
     try {
       return ok(await invoke(method, params));
-    } catch {
+    } catch (e) {
+      const reason = e instanceof Error ? e.message : "";
+      if (dedicated && !["challenge_failed", "timeout", "unsafe_destination"].includes(reason))
+        return error();
       if (method === "events/subscribe")
         return Response.json({
           jsonrpc: "2.0",
@@ -116,7 +157,7 @@ export async function handle(
           error: {
             code: -32015,
             message: "verification failed",
-            data: { reason: "verification_failed" },
+            data: { reason: dedicated ? reason : "verification_failed" },
           },
         });
       return error();
@@ -157,3 +198,14 @@ const init = z.strictObject({
   capabilities: z.record(z.string(), z.unknown()),
 });
 const call = z.strictObject({ name: ref, arguments: z.unknown() });
+
+export const versions = [version, "2025-06-18", "2025-03-26"];
+const trialInit = init.extend({
+  protocolVersion: ref,
+  clientInfo: init.shape.clientInfo.extend({
+    title: ref.optional(),
+    description: z.string().optional(),
+    websiteUrl: z.string().optional(),
+    icons: z.array(z.record(z.string(), z.unknown())).optional(),
+  }),
+});

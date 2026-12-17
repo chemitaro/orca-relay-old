@@ -39,7 +39,7 @@ export type Network = {
     url: URL,
     ip: string,
     p: Packet,
-    before: (peer: string) => void,
+    before: (peer: string, write?: () => void) => void,
     signal: AbortSignal,
   ) => Promise<{ status: number; body: Buffer }>;
 };
@@ -64,8 +64,9 @@ export const network: Network = {
       req.on("error", reject).once("socket", (socket) =>
         socket.once("secureConnect", () => {
           try {
-            before(socket.remoteAddress ?? "");
-            req.end(p.body);
+            before(socket.remoteAddress ?? "", () => {
+              req.end(p.body);
+            });
           } catch {
             req.destroy(Error("denied"));
           }
@@ -221,20 +222,22 @@ export class Subscriptions {
     secrets: string[],
     event: string,
     body: Buffer,
-    guard: () => void,
+    guard: (slot?: symbol) => void,
     verification = false,
+    sent = () => {},
   ) {
     check(body.length <= 262144 && url === this.destination);
     const target = new URL(url),
       signal = AbortSignal.timeout(10000),
       start = this.db.now();
+    guard();
     const addresses = await Promise.race([
       this.net.resolve(target.hostname),
       new Promise<never>((_, reject) =>
         signal.addEventListener("abort", () => reject(Error("timeout"))),
       ),
     ]);
-    check(addresses.length && addresses.every(publicAddress));
+    if (!addresses.length || !addresses.every(publicAddress)) throw Error("unsafe_destination");
     const time = Math.floor(this.db.now() / 1000);
     const headers = {
       "Content-Type": "application/json",
@@ -248,15 +251,33 @@ export class Subscriptions {
       target,
       addresses[0],
       { body, headers, verification },
-      (peer) => {
+      (peer, write = () => {}) => {
         check(!signal.aborted && peer === addresses[0] && this.db.now() - start < 10000);
         guard();
+        const startWrite = (slot?: symbol) => {
+          if (this instanceof TrialSubscriptions) {
+            guard(slot);
+            check(!signal.aborted && this.db.now() - start < 10000);
+          }
+          sent();
+          write();
+        };
+        if (verification) {
+          this.onChallenge(event);
+          startWrite();
+        } else this.charge(startWrite);
       },
       signal,
     );
-    check(this.db.now() - start < 10000 && (!verification || response.body.length <= 4096));
+    // A received refusal must not turn into a retryable timeout.
+    if (!verification && response.status >= 300 && response.status < 500) return response;
+    if (this.db.now() - start >= 10000 || signal.aborted) throw Error("timeout");
+    check(!verification || response.body.length <= 4096);
     return response;
   }
+  onChallenge: (event: string) => void = () => {};
+  protected charge: (write: (slot?: symbol) => void) => void = (write) => write();
+  protected permitted = () => true;
   async subscribe(input: unknown) {
     const p = subscribe.parse(input),
       id = this.identify(p),
@@ -270,6 +291,7 @@ export class Subscriptions {
     const { old, row } = this.db.tx(() => {
       const old = this.active(),
         prior = this.row();
+      if (this instanceof TrialSubscriptions) check(prior ? old : !this.expired());
       check(!prior || prior.id === id || prior.state === "off");
       const row: Row = {
         id,
@@ -289,7 +311,9 @@ export class Subscriptions {
     const guard = () => {
       const current = this.row();
       check(
-        current?.revision === row.revision &&
+        this.permitted() &&
+          (!(this instanceof TrialSubscriptions) || !old || this.db.now() < old.until) &&
+          current?.revision === row.revision &&
           current.id === id &&
           current.state === "checking" &&
           this.db.now() < row.until &&
@@ -358,4 +382,56 @@ export function ensureSubscriptions(db: Ledger) {
   db.sql.exec(
     "CREATE TABLE IF NOT EXISTS subscriptions(id TEXT PRIMARY KEY,revision INTEGER,life TEXT,until INTEGER,binding TEXT,box TEXT,state TEXT)",
   );
+}
+export class TrialSubscriptions extends Subscriptions {
+  private deadline = 0;
+
+  constructor(
+    db: Ledger,
+    key: Buffer,
+    net: Network,
+    permitted = () => true,
+    charge: (write: (slot?: symbol) => void) => void = (write) => write(),
+  ) {
+    super(db, key, "", net);
+    this.permitted = permitted;
+    this.charge = charge;
+  }
+  arm() {
+    check(!this.deadline && !this.row() && this.permitted());
+    this.deadline = this.db.now() + 300000;
+  }
+  expired() {
+    return !!this.deadline && !this.row() && this.db.now() >= this.deadline;
+  }
+  override async subscribe(input: unknown) {
+    const p = subscribe.parse(input);
+    const prior = this.row();
+    check(this.permitted() && (prior ? this.active() : this.deadline && !this.expired()));
+    const bytes = Buffer.from(p.delivery.secret.slice(6), "base64");
+    check(
+      bytes.length >= 24 &&
+        bytes.length <= 64 &&
+        p.delivery.secret === `whsec_${bytes.toString("base64")}`,
+    );
+    check(p.arguments.context_ref === this.db.current().id);
+    if (!prior) this.destination = p.delivery.url;
+    try {
+      check(!new URL(p.delivery.url).port);
+      this.identify(p);
+    } catch {
+      throw Error("unsafe_destination");
+    }
+    try {
+      return await super.subscribe(p);
+    } catch (e) {
+      const row = this.row();
+      if (row?.state === "checking") this.disable(row);
+      throw Error(
+        e instanceof Error && ["unsafe_destination", "timeout"].includes(e.message)
+          ? e.message
+          : "challenge_failed",
+      );
+    }
+  }
 }

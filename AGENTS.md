@@ -61,4 +61,4 @@ commit の author は GitHub の noreply アドレスです（このリポジト
   5. `git diff --check`
   6. 仕様を変えたときは `spec-dock scope check <ID>`
 - テストと CI は実物に触れません。Orca の CLI、外部のネットワーク、実際の資格、実データを使わず、合成データと模擬の宛先だけで動かします。`test/focus.sh` が Node の権限でネットワーク・子プロセス・ワーカーを閉じ、`test/guard.ts` が環境変数を空にします。この遮断を外す変更をしません。CI に秘密、配備、公開を足しません。
-- 実用の入口（`src/main.ts --enable`）の起動、停止、未送信の確認、撤収、判定表は [`docs/runbook-ja.md`](docs/runbook-ja.md) にあります。起動は本人の個別の承認があるときだけです。
+- 実用の入口（`src/main.ts --enable`）の起動、停止、未送信の確認、撤収、判定表は [`docs/runbook-ja.md`](docs/runbook-ja.md) にあります。経路 b（`--preflight`・`--enable-b`）の承認後の実証は [`docs/runbook-b-ja.md`](docs/runbook-b-ja.md) です。起動は本人の個別の承認があるときだけです。
