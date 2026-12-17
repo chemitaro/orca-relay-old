@@ -140,6 +140,7 @@ export async function run(
     const admission = ref.parse(await execute(command.args, command.body));
     db.tx(() => {
       db.sql.prepare("UPDATE effects SET admission=? WHERE id=?").run(admission, id);
+      if (!db.sql.prepare("SELECT 1 FROM jobs WHERE id=? AND state='sending'").get(id)) return;
       db.record(m, "target_admitted", admission);
       state("accepted");
     });
