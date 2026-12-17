@@ -2,7 +2,7 @@ package spec
 
 goal: "同じ版で期限を観測し、実証の進行・停止を机上で再現できるようにする。sdd を継続。既存の購読行、合成時計、実証の判定表で仕様と検証点を確定でき、実機での可否は別途実証に残す。"
 steps: {
-	"S-01": {title: "管理応答で現在の購読期限を確かめる", realizes: ["R-01","F-01"], status: "todo", session: "impl", text: "D-01、AC1〜3。tdd で test/p0.test.ts の T-01〜02 を先に書き、新欄の欠落で失敗した証拠を残す。src/p0.ts の表示だけを変更し、同じ試験と既存の組立試験が全成功、既存欄と作用が不変なら完了。チェックポイントなし。", check: "npm run focus -- test/p0.test.ts"}
+	"S-01": {title: "管理応答で現在の購読期限を確かめる", realizes: ["R-01","F-01"], status: "done", session: "impl", text: "D-01、AC1〜3。tdd で test/p0.test.ts の T-01〜02 を先に書き、新欄の欠落で失敗した証拠を残す。src/p0.ts の表示だけを変更し、同じ試験と既存の組立試験が全成功、既存欄と作用が不変なら完了。チェックポイントなし。", check: "npm run focus -- test/p0.test.ts"}
 	"S-02": {title: "実証手順の進行・停止と後始末を照合する", realizes: ["R-02","R-03","F-01","F-02"], status: "todo", after: ["S-01"], session: "guide", text: "D-02〜06、AC4〜7。実証仕様と現行手順の差を T-03〜05 で先に記録し、docs/runbook-b-ja.md の該当節を更新。S-01 の出力と机上例を統合して再照合し、各条件・記録欄・停止先の欠落と旧記述の矛盾がゼロなら完了。チェックポイントなし。", check: "npm run focus -- test/p0.test.ts と git diff --check、T-03〜05 の机上照合"}
 }
 tests: {
