@@ -36,16 +36,17 @@ export function automation(
   db: Ledger,
   read: () => unknown,
   execute: Raw,
-  allowed: () => boolean,
-  reserve: (id: string, action: () => Promise<string>) => Promise<string>,
+  allowed: (slot?: symbol) => boolean,
+  reserve: (id: string, action: (slot?: symbol) => Promise<string>) => Promise<string>,
   renewing = () => false,
   invalidate: () => void = () => {},
+  subscription: () => unknown = () => undefined,
 ) {
   const r = db.current();
   let bound: Mapping | undefined,
     busy = false;
-  function current(duringShow = false) {
-    check(allowed() || (duringShow && renewing()));
+  function current(duringShow = false, slot?: symbol) {
+    check(allowed(slot) || (duringShow && renewing()));
     const m = mapping.parse(read());
     check(
       m.trial === r.id &&
@@ -100,7 +101,8 @@ export function automation(
   }
   async function dispatch(id: string) {
     check(bound);
-    const m = bound;
+    const m = bound,
+      revision = subscription();
     if (busy || !db.sql.prepare("SELECT 1 FROM jobs WHERE id=? AND state='queued'").get(id)) return;
     busy = true;
     try {
@@ -133,7 +135,26 @@ export function automation(
       },
       async () => {
         check(db.delivery(id) && JSON.stringify(current()) === JSON.stringify(m));
-        return reserve(id, async () => {
+        return reserve(id, async (slot) => {
+          check(
+            JSON.stringify(current(false, slot)) === JSON.stringify(m) &&
+              subscription() === revision,
+          );
+          check(db.sql.prepare("SELECT 1 FROM jobs WHERE id=? AND state='sending'").get(id));
+          const message = db.delivery(id);
+          check(message && message.message_id === id && message.from === "dot");
+          if (message.task_ref) {
+            const task = db.sql
+              .prepare("SELECT claim,generation,expires FROM tasks WHERE id=?")
+              .get(message.task_ref);
+            check(
+              task &&
+                task.claim === message.input.claim_ref &&
+                task.generation === message.input.processing_generation &&
+                typeof task.expires === "number" &&
+                db.now() < task.expires,
+            );
+          }
           const { run: x, runId } = await command(m, "run");
           check(
             x.automationId === m.automation &&

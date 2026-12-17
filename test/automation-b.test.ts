@@ -154,3 +154,87 @@ test("T-07 pending renewal during show keeps an unstarted job", async (t) => {
   await a.dispatch(message_id);
   assert.equal(runs, 1);
 });
+
+import { budget } from "../src/budget.ts";
+import { prepare } from "../src/trial.ts";
+import { files, now, sample } from "./trial.ts";
+
+for (const fault of [
+  "subscription",
+  "expires",
+  "claim",
+  "generation",
+  "mapping",
+  "drain",
+  "result",
+  "sending",
+  "valid",
+]) {
+  test(`T-18 reservation rechecks ${fault} before starting the last run`, async (t) => {
+    const { db, clock, config } = fixture(t);
+    const f = files({ ...sample, launches: 19 });
+    const quota = budget(
+      db,
+      prepare(f, now),
+      f,
+      () => now,
+      () => 0,
+    );
+    let live = true,
+      runs = 0,
+      target = mapping;
+    const request = db.post("orca", { ...msg, kind: "request" });
+    const task_ref = request.task_ref,
+      processing_generation = 1;
+    const reply_ref = db.get("dot", request.message_id).reply_via?.reply_ref;
+    const { claim_ref } = db.claim("dot", {
+      task_ref,
+      processing_generation,
+      message_id: request.message_id,
+    });
+    const work = { ...msg, task_ref, processing_generation, claim_ref, reply_ref };
+    let id = db.post("dot", { ...work, kind: "progress" }).message_id;
+    if (fault === "result")
+      id = db.post("dot", {
+        ...work,
+        kind: "result",
+        client_msg_id: "result",
+        scope_ref: config.scope,
+      }).message_id;
+    const a = automation(
+      db,
+      () => target,
+      async (args) => {
+        if (args[1] === "run") runs++;
+        return cli(args);
+      },
+      (slot) => live && quota.state(slot) === "active",
+      (key, fn) =>
+        quota.reserve(key, "run", (slot) => {
+          if (fault === "subscription") live = false;
+          if (fault === "expires" || fault === "result")
+            clock.ms = Number(db.sql.prepare("SELECT expires FROM tasks").get()?.expires);
+          if (fault === "claim") db.sql.exec("UPDATE tasks SET claim=NULL");
+          if (fault === "generation") db.sql.exec("UPDATE tasks SET generation=2");
+          if (fault === "mapping") target = { ...mapping, chat: "another" };
+          if (fault === "drain") {
+            quota.drain();
+            live = false;
+          }
+          if (fault === "sending") db.sql.exec("UPDATE jobs SET state='held'");
+          return fn(slot);
+        }),
+    );
+    await a.attach();
+    await a.dispatch(id);
+    await a.dispatch(id);
+    assert.equal(runs, fault === "valid" ? 1 : 0);
+    assert.equal(quota.totals().launches, 20);
+    assert.equal(quota.state(), "stop");
+    const effect = db.sql.prepare("SELECT admission FROM effects WHERE id=?").get(id);
+    assert.equal(effect?.admission, fault === "valid" ? "accepted" : null);
+    if (fault !== "valid")
+      assert.equal(db.sql.prepare("SELECT state FROM jobs WHERE id=?").get(id)?.state, "held");
+    if (fault === "result") assert.ok(db.get("orca", id));
+  });
+}

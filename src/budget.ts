@@ -52,8 +52,8 @@ export function budget(
     }
     return phase;
   }
-  let writing = false;
-  const state = () => inspect(writing);
+  let starting: symbol | undefined;
+  const state = (slot?: symbol) => inspect(slot !== undefined && slot === starting);
   function usage(input: unknown) {
     try {
       const u = z
@@ -82,7 +82,12 @@ export function budget(
     }
     return state();
   }
-  function reserve<T>(id: string, kind: "manual" | "post" | "run" | "read", action: () => T) {
+  function reserve<T>(
+    id: string,
+    kind: "manual" | "post" | "run" | "read",
+    action: (slot?: symbol) => T,
+  ) {
+    check(!starting);
     db.tx(() => {
       check(state() === "active" && id.trim() && id.length <= 128);
       const before = totals();
@@ -95,10 +100,10 @@ export function budget(
     });
     try {
       check(inspect(true) === "active");
-      writing = kind === "post";
-      return action();
+      starting = Symbol();
+      return action(kind === "post" || kind === "run" ? starting : undefined);
     } finally {
-      writing = false;
+      starting = undefined;
       if (totals().launches >= 20) stop();
     }
   }

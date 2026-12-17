@@ -147,3 +147,30 @@ test("T-02 deadline during last reservation prevents the write", (t) => {
   assert.equal(writes, 0);
   assert.equal(b.state(), "stop");
 });
+
+for (const kind of ["run", "post"] as const)
+  test(`T-18 ${kind} reservation cannot be reentered or reused`, async (t) => {
+    const { db } = fixture(t);
+    const f = files({ ...sample, launches: 18 });
+    const b = budget(
+      db,
+      prepare(f, now),
+      f,
+      () => now,
+      () => 0,
+    );
+    let starts = 0;
+    b.reserve("first", kind, () => {
+      assert.throws(() => b.reserve("nested", kind, () => starts++));
+    });
+    const pending = b.reserve("last", kind, async () => {
+      starts++;
+      await Promise.resolve();
+      assert.equal(b.state(), "stop");
+    });
+    assert.equal(b.state(), "stop");
+    assert.throws(() => b.reserve("later", kind, () => starts++));
+    await pending;
+    assert.equal(starts, 1);
+    assert.equal(b.totals().launches, 20);
+  });

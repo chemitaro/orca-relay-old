@@ -2,7 +2,11 @@ import { createHmac } from "node:crypto";
 import { check, type Ledger } from "./ledger.ts";
 import { equal } from "./mcp.ts";
 import { name, type Subscriptions, TrialSubscriptions } from "./webhook.ts";
-export async function deliver(h: Subscriptions, id: string, allow = () => true) {
+export async function deliver(
+  h: Subscriptions,
+  id: string,
+  allow: (slot?: symbol) => boolean = () => true,
+) {
   const { db } = h;
   const state = (value: string, reason: string | null = null) =>
     db.sql.prepare("UPDATE jobs SET state=?,reason=? WHERE id=?").run(value, reason, id);
@@ -38,9 +42,9 @@ export async function deliver(h: Subscriptions, id: string, allow = () => true) 
         s.secrets,
         JSON.parse(body.toString()).eventId,
         body,
-        () => {
+        (slot) => {
           check(
-            allow() &&
+            allow(slot) &&
               db.valid(m) &&
               h.active()?.revision === s.revision &&
               (s.secrets.length === 1 || db.now() < s.rotation) &&

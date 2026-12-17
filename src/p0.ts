@@ -72,27 +72,34 @@ export async function startB(args: string[], b: Boundary) {
         : undefined,
     );
     const quota = budget(db, trial, files, b.now, b.mono);
+    function reserve<T>(id: string, kind: "run" | "post", action: (slot?: symbol) => T) {
+      try {
+        return quota.reserve(id, kind, action);
+      } finally {
+        sync();
+      }
+    }
     const h = new TrialSubscriptions(
       db,
       Buffer.from(trial.seal, "base64"),
       b.network,
       () => active(),
-      (write) => quota.reserve(opaque(), "post", write),
+      (write) => reserve(opaque(), "post", write),
     );
     h.onChallenge = (event) =>
       db.tx(() => {
         check(active());
         db.sql.prepare("INSERT INTO reservations VALUES(?, 'challenge', ?)").run(event, b.now());
       });
-    function active() {
-      return life.state() === "active" && quota.state() === "active";
+    function active(slot?: symbol) {
+      return life.state() === "active" && quota.state(slot) === "active";
     }
     let tools = false,
       events = false,
       pending = 0,
       busy = false,
       closing = false;
-    const connected = () => active() && !!h.active();
+    const connected = (slot?: symbol) => active(slot) && !!h.active();
     function invalidate() {
       sync();
       if (life.state() === "active") stop();
@@ -102,9 +109,10 @@ export async function startB(args: string[], b: Boundary) {
       () => JSON.parse(files.read("attach.json")),
       b.execute(c.executable),
       connected,
-      (id, fn) => quota.reserve(id, "run", fn),
+      (id, fn) => reserve(id, "run", fn),
       () => active() && h.row()?.state === "checking",
       invalidate,
+      () => h.row()?.revision,
     );
     const enabled = () => !!closeBot && connected() && bot.attached();
     const control = restrict(db, enabled);
@@ -261,7 +269,7 @@ export async function startB(args: string[], b: Boundary) {
           const id = String(job.id),
             m = db.delivery(id);
           if (!m) continue;
-          if (m.from === "orca") await deliver(h, id, () => active() && bot.attached());
+          if (m.from === "orca") await deliver(h, id, (slot) => active(slot) && bot.attached());
           else await bot.dispatch(id);
         }
       } finally {

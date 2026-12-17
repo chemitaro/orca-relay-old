@@ -222,7 +222,7 @@ export class Subscriptions {
     secrets: string[],
     event: string,
     body: Buffer,
-    guard: () => void,
+    guard: (slot?: symbol) => void,
     verification = false,
     sent = () => {},
   ) {
@@ -254,9 +254,9 @@ export class Subscriptions {
       (peer, write = () => {}) => {
         check(!signal.aborted && peer === addresses[0] && this.db.now() - start < 10000);
         guard();
-        const startWrite = () => {
+        const startWrite = (slot?: symbol) => {
           if (this instanceof TrialSubscriptions) {
-            guard();
+            guard(slot);
             check(!signal.aborted && this.db.now() - start < 10000);
           }
           sent();
@@ -274,7 +274,7 @@ export class Subscriptions {
     return response;
   }
   onChallenge: (event: string) => void = () => {};
-  protected charge: (write: () => void) => void = (write) => write();
+  protected charge: (write: (slot?: symbol) => void) => void = (write) => write();
   protected permitted = () => true;
   async subscribe(input: unknown) {
     const p = subscribe.parse(input),
@@ -389,7 +389,7 @@ export class TrialSubscriptions extends Subscriptions {
     key: Buffer,
     net: Network,
     permitted = () => true,
-    charge: (write: () => void) => void = (write) => write(),
+    charge: (write: (slot?: symbol) => void) => void = (write) => write(),
   ) {
     super(db, key, "", net);
     this.permitted = permitted;

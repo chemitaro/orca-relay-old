@@ -706,3 +706,48 @@ for (const stage of ["show", "listen"]) {
     }
   }
 }
+
+test("T-18 the last run starts once and stops before its reply", async (t) => {
+  const { app, tool, raw, ports, commands } = await active(t);
+  const request = await tool("orca", "post_message", {
+    context_ref,
+    kind: "request",
+    client_msg_id: "first",
+    text: "test",
+  });
+  await app.tick();
+  const data = await tool("dot", "get_message", { message_id: request.message_id });
+  const work = { task_ref: data.task_ref, processing_generation: 1 };
+  const { claim_ref } = await tool("dot", "claim_task", {
+    ...work,
+    message_id: request.message_id,
+  });
+  await tool("dot", "post_message", {
+    ...work,
+    claim_ref,
+    context_ref,
+    kind: "progress",
+    client_msg_id: "second",
+    text: "start",
+    reply_ref: data.reply_via.reply_ref,
+  });
+  for (let i = 0; i < 16; i++) await app.admin("reserve", { kind: "manual", id: "final-" + i });
+  const started = Promise.withResolvers<void>(),
+    reply = Promise.withResolvers<void>();
+  raw.execute = async (args) => {
+    if (args[1] === "run") {
+      started.resolve();
+      await reply.promise;
+    }
+    return cli(args);
+  };
+  const tick = app.tick();
+  await started.promise;
+  assert.equal(ports.size, 0);
+  reply.resolve();
+  await tick;
+  await app.tick();
+  assert.deepEqual(commands, ["show", "show", "run"]);
+  const jobs = await app.admin("jobs");
+  assert.ok(Array.isArray(jobs) && "state" in jobs[1] && jobs[1].state === "held");
+});
