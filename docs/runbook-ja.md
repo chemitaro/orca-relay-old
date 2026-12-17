@@ -2,6 +2,8 @@
 
 orca-relay の試作を、同じ版で再現し、止め、片付けるための手順です。仕様は SpecDock の `iss-00005`、全件の判定と未確認事項は同じ Issue の `report.md` にあります。
 
+経路 b（カスタム MCP を Secure MCP Tunnel の向こうに置き、Dot とつなぐ。`--preflight`・`--enable-b`）の承認後の実証は、別冊 [`runbook-b-ja.md`](runbook-b-ja.md) に従います。この手順書は経路 a（`--enable`）を扱います。
+
 この手順書は合成データと模擬の宛先での検証を前提にします。実物（Orca の CLI、OpenAI のアカウント、外部のネットワーク、実際の資格）に触れる操作は、本人の個別の承認がある範囲でだけ行います（`AGENTS.md`「本人の個別の承認が要ること」）。
 
 ## 1. 版
