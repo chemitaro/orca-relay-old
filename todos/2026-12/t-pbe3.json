@@ -3,9 +3,9 @@
   "id": "t-pbe3",
   "title": "orca-relay：Dot とつなぐ経路を選ぶ（3分、画面を開かずに答えられる）",
   "kind": "decide",
-  "status": "open",
+  "status": "done",
   "created_at": "2026-12-16T15:15:34Z",
-  "updated_at": "2026-12-17T04:32:09Z",
+  "updated_at": "2026-12-17T04:35:03Z",
   "origin": {
     "by": "agent",
     "role": "coordinator"
@@ -44,7 +44,14 @@
   "links": [],
   "tags": [],
   "subtasks": [],
-  "resolution": null,
+  "resolution": {
+    "at": "2026-12-17T04:35:03Z",
+    "by": "human",
+    "role": null,
+    "choice": "b",
+    "note": "本人の答え（12/17、CTOのチャット）：経路はb（DotにCodexのタスクを使わせない。トークンを使い、Codexの上限で止まるため）。プランはPro（今は100ドル、今後200ドルのプランに変える予定）。費用：OpenAI側でかかる費用は許してよい。具体的な上限はt-4bsxで決める。",
+    "record": null
+  },
   "history": [
     {
       "at": "2026-12-16T15:15:34Z",
@@ -90,6 +97,15 @@
       "action": "updated",
       "target": null,
       "note": "本人の回答（1のみ、CTO経由、2026-12-17）：経路は b（カスタム MCP を Tunnel の向こうに置く）。理由は、a だと Dot が Codex のタスクを起こしてトークンを使い、Codex の利用枠が尽きると止まるため。2〜5 は未回答。b では 3（Mac を Dot につなぐか）と 4（確かめる間隔）は不要になり、残るのは 2（プラン）と 5（費用）。",
+      "fields": []
+    },
+    {
+      "at": "2026-12-17T04:35:03Z",
+      "by": "human",
+      "role": null,
+      "action": "done",
+      "target": null,
+      "note": "本人の答え（12/17、CTOのチャット）：経路はb（DotにCodexのタスクを使わせない。トークンを使い、Codexの上限で止まるため）。プランはPro（今は100ドル、今後200ドルのプランに変える予定）。費用：OpenAI側でかかる費用は許してよい。具体的な上限はt-4bsxで決める。",
       "fields": []
     }
   ]
