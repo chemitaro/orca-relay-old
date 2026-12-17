@@ -144,7 +144,10 @@ export async function handle(
   ) {
     try {
       return ok(await invoke(method, params));
-    } catch {
+    } catch (e) {
+      const reason = e instanceof Error ? e.message : "";
+      if (dedicated && !["challenge_failed", "timeout", "unsafe_destination"].includes(reason))
+        return error();
       if (method === "events/subscribe")
         return Response.json({
           jsonrpc: "2.0",
@@ -152,7 +155,7 @@ export async function handle(
           error: {
             code: -32015,
             message: "verification failed",
-            data: { reason: "verification_failed" },
+            data: { reason: dedicated ? reason : "verification_failed" },
           },
         });
       return error();
