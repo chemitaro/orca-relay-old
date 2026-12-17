@@ -3,9 +3,9 @@
   "id": "t-4bsx",
   "title": "orca-relay P0：依頼書どおりの実証（接続・読取・質問と再開）の承認7行を認めるか（残りは承認だけ）",
   "kind": "decide",
-  "status": "open",
+  "status": "done",
   "created_at": "2026-12-17T04:32:37Z",
-  "updated_at": "2026-12-17T05:23:22Z",
+  "updated_at": "2026-12-17T06:28:29Z",
   "origin": {
     "by": "agent",
     "role": "coordinator"
@@ -40,7 +40,14 @@
   "links": [],
   "tags": [],
   "subtasks": [],
-  "resolution": null,
+  "resolution": {
+    "at": "2026-12-17T06:28:29Z",
+    "by": "human",
+    "role": null,
+    "choice": "a",
+    "note": "本人が承認（2026-12-17）。条件：この方式（ProのカスタムMCP、Secure MCP Tunnel、MCP EventsでDotと通信）が本当に成り立つかを、実地の手順の前に調査で確かめる（iss-00011）。成り立たないと分かれば、実地に進まず本人に戻す。",
+    "record": null
+  },
   "history": [
     {
       "at": "2026-12-17T04:32:37Z",
@@ -112,6 +119,15 @@
         "options",
         "recommendation"
       ]
+    },
+    {
+      "at": "2026-12-17T06:28:29Z",
+      "by": "human",
+      "role": null,
+      "action": "done",
+      "target": null,
+      "note": "本人が承認（2026-12-17）。条件：この方式（ProのカスタムMCP、Secure MCP Tunnel、MCP EventsでDotと通信）が本当に成り立つかを、実地の手順の前に調査で確かめる（iss-00011）。成り立たないと分かれば、実地に進まず本人に戻す。",
+      "fields": []
     }
   ]
 }
