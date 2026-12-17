@@ -71,12 +71,13 @@ export function key(value: string) {
   return value;
 }
 export function readTrial(files: Files) {
-  const config = schema.parse(JSON.parse(files.read("trial.json")));
+  const raw = files.read("trial.json");
+  const config = schema.parse(JSON.parse(raw));
   const forwarder = key(files.read(config.forwarder)),
     bot = key(files.read(config.bot)),
     seal = key(files.read(config.seal));
   check(new Set([forwarder, bot, seal]).size === 3);
-  return { config, forwarder, bot, seal };
+  return { raw, config, forwarder, bot, seal };
 }
 export function prepare(files: Files, now: number) {
   const trial = readTrial(files);

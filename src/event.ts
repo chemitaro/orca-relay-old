@@ -91,7 +91,8 @@ export async function deliver(h: Subscriptions, id: string, allow = () => true) 
       n < 4 &&
       (status === 408 || status === 429 || status >= 500) &&
       db.valid(m) &&
-      h.active()?.life === s.life &&
+      (h.active()?.life === s.life ||
+        (trial && h.row()?.state === "checking" && h.row()?.life === s.life)) &&
       allow()
     ) {
       db.sql.prepare("UPDATE events SET due=? WHERE id=?").run(db.now() + 1000 * 2 ** n, id);

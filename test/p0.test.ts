@@ -1,0 +1,490 @@
+import assert from "node:assert/strict";
+import test, { type TestContext } from "node:test";
+import { bridge, localHost } from "../src/bridge.ts";
+import { Ledger, type Registration } from "../src/ledger.ts";
+import { startB } from "../src/p0.ts";
+import { sub, transport, unsub } from "./hooks.ts";
+import { cli, mapping } from "./raw.ts";
+import { files, now, sample } from "./trial.ts";
+
+async function setup(t: TestContext) {
+  const f = files();
+  const { net, calls } = transport();
+  let ms = now;
+  const commands: string[] = [];
+  f.values.set(
+    "attach.json",
+    JSON.stringify({ ...mapping, trial: sample.context, range: sample.range }),
+  );
+  const ports = new Map<number, (r: Request) => Promise<Response>>();
+  const app = await startB(["--enable-b", "trial.json"], {
+    files: () => f,
+    now: () => ms,
+    mono: () => ms - now,
+    network: net,
+    database: (r: Registration) =>
+      new Ledger(
+        ":memory:",
+        () => r,
+        () => ms,
+      ),
+    execute: (_file: string) => async (args: string[]) => {
+      commands.push(args[1]);
+      return cli(args);
+    },
+    listen: async (port: number, handler: (r: Request) => Promise<Response>) => {
+      ports.set(port, async (r) =>
+        handler(
+          asRequest(
+            {
+              method: r.method,
+              url: new URL(r.url).pathname,
+              headersDistinct: Object.fromEntries([...r.headers].map(([k, v]) => [k, [v]])),
+            },
+            Buffer.from(await r.arrayBuffer()),
+          ),
+        ),
+      );
+      return () => {
+        ports.delete(port);
+      };
+    },
+  });
+  t.after(() => app.close());
+  const dot = async (method: string, params: unknown = {}) => {
+    const host = localHost(sample.dotPort);
+    const handler = ports.get(sample.dotPort);
+    assert.ok(handler);
+    return handler(
+      new Request(`http://${host}/mcp`, {
+        method: "POST",
+        headers: {
+          host,
+          "content-type": "application/json",
+          "x-relay-forwarder": f.read("forwarder"),
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", method, id: 1, params }),
+      }),
+    );
+  };
+  return {
+    app,
+    ports,
+    dot,
+    commands,
+    calls,
+    net,
+    f,
+    time: () => ms,
+    advance: (n: number) => {
+      ms += n;
+    },
+  };
+}
+test("T-12 discovery and subscription precede any Bot use", async (t) => {
+  const { app, ports, dot, commands } = await setup(t);
+  assert.equal(ports.size, 1);
+  await assert.rejects(app.admin("attach"));
+  await assert.rejects(app.admin("arm"));
+  assert.equal((await (await dot("tools/list")).json()).result.tools.length, 5);
+  assert.equal((await (await dot("events/list")).json()).result.events.length, 1);
+  await app.admin("arm");
+  assert.ok((await (await dot("events/subscribe", sub())).json()).error);
+  await assert.rejects(app.admin("attach"));
+  assert.deepEqual(commands, []);
+});
+
+import { generate, grade } from "../src/reading.ts";
+import { tree } from "./reader.ts";
+
+const context_ref = sample.context;
+async function active(t: TestContext) {
+  const env = await setup(t);
+  const { app, dot, ports, f } = env;
+  await dot("tools/list");
+  await dot("events/list");
+  await app.admin("arm");
+  await app.admin("reserve", { kind: "manual", id: "monitor" });
+  const response = await (
+    await dot("events/subscribe", { ...sub(), arguments: { context_ref } })
+  ).json();
+  assert.ok(response.result.id);
+  await app.admin("reserve", { kind: "manual", id: "initial" });
+  await app.admin("attach", { saved: true });
+  async function tool(side: string, name: string, args: unknown) {
+    const params = { name, arguments: args };
+    if (side === "dot")
+      return JSON.parse((await (await dot("tools/call", params)).json()).result.content[0].text);
+    const bot = ports.get(sample.botPort);
+    assert.ok(bot);
+    const out: string[] = [];
+    assert.ok(
+      await bridge(
+        f,
+        [
+          Buffer.from(
+            `${JSON.stringify({ jsonrpc: "2.0", method: "tools/call", params, id: 42 })}\n`,
+          ),
+        ],
+        bot,
+        (s) => out.push(s),
+        env.time,
+      ),
+    );
+    return JSON.parse(JSON.parse(out[0]).result.content[0].text);
+  }
+  return { ...env, tool };
+}
+for (const mode of ["automatic", "manual", "unavailable", "no-display"]) {
+  test(`T-12 both MCP ends, resumed result and control: ${mode}`, async (t) => {
+    const { app, tool, time, advance, calls, commands, dot, ports } = await active(t);
+    const timeline: string[] = [];
+    const ids: string[] = [];
+    const material = generate();
+    async function send(
+      side: string,
+      kind: string,
+      text: string,
+      extra: Record<string, unknown> = {},
+    ) {
+      const other = side === "dot" ? "orca" : "dot";
+      const post = { context_ref, kind, text, client_msg_id: `msg-${ids.length}`, ...extra };
+      const queued = await tool(side, "post_message", post);
+      assert.equal(queued.receipt, "queued");
+      const { message_id } = queued;
+      ids.push(message_id);
+      if (kind === "request") {
+        assert.equal(calls.length, 1);
+        timeline.push("other work");
+      }
+      await app.tick();
+      if (kind === "request") {
+        timeline.push("notification");
+        if (mode === "manual") {
+          await app.admin("reserve", { kind: "manual", id: "assisted" });
+          timeline.push("manual");
+        }
+      }
+      const list = await tool(other, "list_messages", { context_ref });
+      assert.equal(list.messages.at(-1).message_id, message_id);
+      const read = await tool(other, "get_message", { message_id });
+      assert.equal(read.text, text);
+      assert.equal(read.message_id, message_id);
+      assert.equal(read.in_reply_to, queued.in_reply_to);
+      if (mode === "no-display" && kind === "result") {
+        const receipt = await tool(side, "get_receipt", { message_id });
+        assert.deepEqual(receipt.missing, ["display"]);
+        return read;
+      }
+      if (side === "dot")
+        await app.admin("display", {
+          trial: context_ref,
+          actor: mapping.bot,
+          chat: mapping.chat,
+          generation: 1,
+          source: "dot",
+          at: time(),
+          message_id,
+          text,
+          runId: "accepted",
+          display: "seen",
+        });
+      else
+        assert.equal(JSON.parse(calls.at(-1)?.body.toString() ?? "{}").data.message_id, message_id);
+      const receipt = await tool(side, "get_receipt", { message_id });
+      assert.deepEqual(receipt.missing, []);
+      return read;
+    }
+    const request = await send("orca", "request", JSON.stringify(material.request));
+    const task_ref = request.task_ref,
+      processing_generation = 1;
+    const claim = () =>
+      tool("dot", "claim_task", {
+        task_ref,
+        processing_generation,
+        message_id: request.message_id,
+      });
+    const { claim_ref } = await claim();
+    assert.deepEqual(
+      timeline,
+      mode === "manual" ? ["other work", "notification", "manual"] : ["other work", "notification"],
+    );
+    if (mode !== "unavailable") await app.admin("reserve", { kind: "read", id: "reader" });
+    const work = {
+      task_ref,
+      processing_generation,
+      claim_ref,
+      reply_ref: request.reply_via.reply_ref,
+    };
+    await send("dot", "progress", "started", work);
+    const q = await send("dot", "question", "tax?", work);
+    const note = { task_ref, processing_generation, reply_ref: q.reply_via.reply_ref };
+    await send("orca", "message", "pending", note);
+    await send("dot", "progress", "waiting", work);
+    advance(300000);
+    await send("dot", "progress", "still waiting", work);
+    const answer = await send("orca", "answer", "11/10 then cap", note);
+    assert.equal(answer.in_reply_to, q.message_id);
+    assert.equal((await claim()).state, "started");
+    advance(1);
+    const spec = JSON.parse(request.text) as typeof material.request;
+    let input = 0,
+      cap = 0;
+    const versions =
+      mode === "unavailable"
+        ? []
+        : spec.versions.map((v) => {
+            const repo = material.repos[v.name],
+              base = tree(repo, spec.base),
+              current = tree(repo, v.commit, spec.base);
+            const code = current.get("charge.js");
+            assert.ok(code && code !== base.get("charge.js"));
+            const [x, marker] = String(current.get("sample.txt")).trim().split(" ");
+            input = Number(x);
+            cap = Number(current.get("rule.txt")?.match(/[0-9]+/)?.[0]);
+            const bug = !code.includes("Math.min");
+            return { ...v, marker, line: 2, bug, actual: bug ? (input * 11) / 10 : cap };
+          });
+    const report =
+      mode === "unavailable"
+        ? { reason: "reader unavailable", answer: answer.text }
+        : {
+            versions,
+            input,
+            cap,
+            expected: cap,
+            base: spec.base,
+            scope: spec.paths,
+            diff: true,
+            model: "GPT-6.3 Astra",
+            effort: "Persistent",
+            internal: true,
+            isolated: true,
+            terminal: "dedicated",
+            fix: "apply cap after tax",
+            confidence: "high",
+            unknown: "none",
+          };
+    const result = await send("dot", "result", JSON.stringify(report), {
+      ...work,
+      scope_ref: sample.scope,
+    });
+    assert.equal(result.in_reply_to, request.message_id);
+    assert.equal(
+      grade(material.answer, spec, JSON.parse(result.text)),
+      mode === "unavailable" ? "unknown" : "pass",
+    );
+    if (mode === "no-display") {
+      await assert.rejects(app.admin("control", "msg-8"));
+      return;
+    }
+    await app.admin("reserve", { kind: "manual", id: "control" });
+    await app.admin("control", "msg-8");
+    const control = await send("orca", "question", "withhold");
+    assert.equal(control.reply_via, null);
+    advance(120001);
+    await app.tick();
+    const notices = await app.admin("notices");
+    assert.ok(Array.isArray(notices));
+    assert.equal(notices.filter((n) => n.id === control.message_id).length, 1);
+    assert.equal(commands.filter((x) => x === "run").length, 5);
+    assert.equal(calls.length, 5);
+    assert.equal(new Set(ids).size, 9);
+    const status = await app.admin("status");
+    assert.ok(status && typeof status === "object" && "launches" in status);
+    assert.equal(status.launches, mode === "manual" ? 13 : 12);
+    assert.equal(status.challenges, 1);
+    assert.equal(status.reads, mode === "unavailable" ? 0 : 1);
+    await app.admin("drain");
+    assert.equal(ports.size, 1);
+    assert.equal((await dot("tools/list")).status, 403);
+    for (let i = 0; i < 2; i++)
+      assert.deepEqual(
+        (await (await dot("events/unsubscribe", { ...unsub, arguments: { context_ref } })).json())
+          .result,
+        {},
+      );
+    await app.admin("stop");
+    assert.equal(ports.size, 0);
+  });
+}
+test("T-12 revoked, expired and changed attach data close the trial", async (t) => {
+  for (const cause of ["expired", "change", "revoked"]) {
+    const { app, f, advance, ports } = await active(t);
+    if (cause === "expired") advance(3600000);
+    if (cause === "change") f.values.set("attach.json", "{}");
+    if (cause === "revoked") f.values.set("trial.json", "{}");
+    await app.tick();
+    assert.equal(ports.size, 0, cause);
+  }
+});
+
+import { asRequest } from "../src/main.ts";
+
+test("T-12 HTTP conversion refuses duplicate credentials", () => {
+  assert.throws(() =>
+    asRequest(
+      { url: "/mcp", method: "POST", headersDistinct: { "x-relay-forwarder": ["one", "two"] } },
+      Buffer.alloc(0),
+    ),
+  );
+});
+test("T-12 status excludes the query itself and config replacement cannot resume", async (t) => {
+  const { app, ports, f } = await active(t);
+  const s = await app.admin("status");
+  assert.ok(s && typeof s === "object" && "pending" in s);
+  assert.equal(s.pending, 0);
+  const original = f.read("trial.json");
+  f.values.set("trial.json", `${original}\n`);
+  await app.tick();
+  f.values.set("trial.json", original);
+  await app.tick();
+  assert.equal(ports.size, 0);
+});
+
+import { mkdtempSync, rmSync } from "node:fs";
+import { recover } from "../src/drain.ts";
+import { registration } from "../src/p0.ts";
+import { schema } from "../src/trial.ts";
+
+test("T-12 offline cleanup after a real SQLite trial, no second launch", async (t) => {
+  const root = mkdtempSync("../.workbench/tests/p0-");
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const f = files(),
+    open = (r: Registration) =>
+      new Ledger(
+        `${root}/ledger.sqlite3`,
+        () => r,
+        () => now,
+      );
+  const b = {
+    files: () => f,
+    now: () => now,
+    mono: () => 0,
+    network: transport().net,
+    database: open,
+    execute: () => async () => {
+      throw Error();
+    },
+    listen: async () => () => {},
+  };
+  const args = ["--enable-b", "trial.json"];
+  const trial = await startB(args, b);
+  trial.close();
+  await assert.rejects(startB(args, b));
+  let removed = false;
+  const admin = recover(
+    open(registration(schema.parse(sample))),
+    f.read("trial.json"),
+    () => false,
+    () => {
+      removed = true;
+    },
+  );
+  assert.deepEqual(admin.jobs(), []);
+  admin.withdraw({
+    subscription: true,
+    tunnel: true,
+    computers: true,
+    credentials: true,
+    finished: true,
+    reconciled: true,
+  });
+  assert.ok(removed);
+});
+test("T-12 rotation still checking when old DNS settles retains the reservation", async (t) => {
+  const { app, tool, dot, calls, net } = await active(t);
+  const saved = await tool("orca", "post_message", {
+    kind: "request",
+    client_msg_id: "pending",
+    text: "data",
+    context_ref,
+  });
+  const wait = Promise.withResolvers<string[]>(),
+    checking = Promise.withResolvers<string[]>(),
+    entered = Promise.withResolvers<void>();
+  const ips = await net.resolve("callback.invalid");
+  let first = true;
+  net.resolve = () => {
+    if (first) {
+      first = false;
+      return wait.promise;
+    }
+    entered.resolve();
+    return checking.promise;
+  };
+  const tick = app.tick();
+  const renewal = dot("events/subscribe", { ...sub(25), arguments: { context_ref } });
+  await entered.promise;
+  wait.resolve(ips);
+  await tick;
+  checking.resolve(ips);
+  assert.ok((await (await renewal).json()).result.id);
+  await app.tick();
+  assert.equal(calls.length, 3);
+  assert.equal(JSON.parse(calls[2].body.toString()).data.message_id, saved.message_id);
+});
+test("T-12 transient reply while renewal is pending keeps its retry", async (t) => {
+  const { app, tool, dot, calls, net, advance } = await active(t);
+  await tool("orca", "post_message", {
+    kind: "request",
+    client_msg_id: "retry",
+    text: "data",
+    context_ref,
+  });
+  const old = net.send,
+    started = Promise.withResolvers<void>(),
+    response = Promise.withResolvers<void>(),
+    checking = Promise.withResolvers<void>(),
+    renew = Promise.withResolvers<void>();
+  net.send = async (u, ip, p, before, signal) => {
+    if (p.verification) {
+      checking.resolve();
+      await renew.promise;
+      return old(u, ip, p, before, signal);
+    }
+    before(ip);
+    started.resolve();
+    await response.promise;
+    return { status: 503, body: Buffer.alloc(0) };
+  };
+  const tick = app.tick();
+  await started.promise;
+  const renewal = dot("events/subscribe", { ...sub(25), arguments: { context_ref } });
+  await checking.promise;
+  response.resolve();
+  await tick;
+  renew.resolve();
+  await renewal;
+  net.send = old;
+  advance(2000);
+  await app.tick();
+  assert.equal(calls.length, 3);
+});
+test("T-12 an expired subscription cannot be revived during key verification", async (t) => {
+  const { app, dot, net, advance, ports } = await active(t);
+  const old = net.send;
+  net.send = async (...args) => {
+    advance(1000);
+    return old(...args);
+  };
+  advance(3599500);
+  const res = await dot("events/subscribe", { ...sub(25), arguments: { context_ref } });
+  assert.ok(res.status === 503 || (await res.json()).error);
+  await app.tick();
+  assert.equal(ports.size, 0);
+});
+test("T-12 reject a stale attachment before opening the Bot endpoint", async (t) => {
+  const { app, dot, commands, f, ports } = await setup(t);
+  await dot("tools/list");
+  await dot("events/list");
+  await app.admin("arm");
+  await dot("events/subscribe", { ...sub(), arguments: { context_ref } });
+  f.values.set(
+    "attach.json",
+    JSON.stringify({ ...mapping, trial: context_ref, range: sample.range, generation: 2 }),
+  );
+  await assert.rejects(app.admin("attach", { saved: true }));
+  assert.deepEqual(commands, []);
+  assert.equal(ports.size, 0);
+});

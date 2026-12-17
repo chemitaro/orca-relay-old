@@ -8,6 +8,22 @@ import { inspect, launch } from "./runtime.ts";
 import { boot, privateRead } from "./start.ts";
 import { network } from "./webhook.ts";
 
+export function asRequest(
+  req: Pick<import("node:http").IncomingMessage, "headersDistinct" | "url" | "method">,
+  bytes: Buffer,
+) {
+  const headers = new Headers();
+  for (const [k, v] of Object.entries(req.headersDistinct)) {
+    check(v?.length === 1 && !headers.has(k));
+    headers.set(k, v[0]);
+  }
+  check(req.url?.startsWith("/") && !req.url.startsWith("//") && bytes.length <= 131072);
+  return new Request(`http://${[127, 0, 0, 1].join(".")}${req.url}`, {
+    headers,
+    method: req.method,
+    body: req.method === "POST" ? new Uint8Array(bytes) : undefined,
+  });
+}
 async function listen(port: number, handle: (request: Request) => Promise<Response>) {
   const host = [127, 0, 0, 1].join(".");
   const server = createServer(async (req, res) => {
@@ -22,19 +38,7 @@ async function listen(port: number, handle: (request: Request) => Promise<Respon
         }
         chunks.push(chunk);
       }
-      const headers = new Headers();
-      for (const [k, v] of Object.entries(req.headersDistinct)) {
-        check(v?.length === 1);
-        headers.set(k, v[0]);
-      }
-      check(req.url?.startsWith("/") && !req.url.startsWith("//"));
-      const response = await handle(
-        new Request(`http://${host}${req.url}`, {
-          headers,
-          method: req.method,
-          body: req.method === "POST" ? Buffer.concat(chunks) : undefined,
-        }),
-      );
+      const response = await handle(asRequest(req, Buffer.concat(chunks)));
       res
         .writeHead(response.status, Object.fromEntries(response.headers))
         .end(Buffer.from(await response.arrayBuffer()));
@@ -97,7 +101,16 @@ async function main(path: string, offline = false) {
         }
       })
     : await launch(boundary);
-  const timer = setInterval(() => void app.tick(), 1000);
+  return manage(app);
+}
+type App = {
+  tick: () => Promise<void>;
+  stop: () => void;
+  admin: (command: string, data: unknown) => unknown;
+  withdraw?: (confirmed: boolean) => void;
+};
+async function manage(app: App) {
+  const timer = setInterval(() => void app.tick().catch(stop), 1000);
   const lines = createInterface({ input: process.stdin, terminal: false });
   function stop() {
     clearInterval(timer);
@@ -110,13 +123,14 @@ async function main(path: string, offline = false) {
     for await (const line of lines) {
       try {
         const { command, data } = JSON.parse(line);
-        if (command === "withdraw") {
+        if (command === "withdraw" && app.withdraw) {
           app.withdraw(data === true);
           process.stdout.write('{"result":"removed"}\n');
           break;
         }
-        const result = app.admin(command, data);
+        const result = await app.admin(command, data);
         process.stdout.write(`${JSON.stringify(result ?? { result: "ok" })}\n`);
+        if (command === "stop" || command === "withdraw") break;
       } catch {
         process.stdout.write('{"result":"denied"}\n');
       }
@@ -126,16 +140,118 @@ async function main(path: string, offline = false) {
   }
 }
 
-import { preflight, privateFiles } from "./trial.ts";
+import { closeSync, openSync } from "node:fs";
 
-if (import.meta.main && process.argv[2] === "--preflight") {
+import { localCli } from "./automation.ts";
+import { recover } from "./drain.ts";
+import { registration, startB } from "./p0.ts";
+import { databaseFiles, preflight, privateFiles, schema } from "./trial.ts";
+
+async function trialMain(args: string[]) {
+  check(args.length === 2 && args[1]);
+  const files = privateFiles(args[1]),
+    root = dirname(resolve(args[1])),
+    file = join(root, databaseFiles[0]);
+  process.umask(0o077);
+  if (args[0] === "--inspect") {
+    const raw = files.read("trial.json");
+    const config = schema.parse(JSON.parse(raw));
+    const names = [
+      "forwarder",
+      "bot",
+      "seal",
+      "attach.json",
+      ...databaseFiles.slice(1),
+      databaseFiles[0],
+    ];
+    function safe(name: string) {
+      const s = lstatSync(join(root, name), { throwIfNoEntry: false });
+      if (s)
+        check(
+          s.isFile() &&
+            s.nlink === 1 &&
+            s.uid === process.getuid?.() &&
+            (s.mode & 0o7777) === 0o600,
+        );
+      return s;
+    }
+    const original = names.map(safe);
+    check(original.at(-1));
+    const db = new Ledger(file, () => registration(config), Date.now);
+    const admin = recover(
+      db,
+      raw,
+      (pid) => {
+        try {
+          process.kill(pid, 0);
+          return true;
+        } catch (e) {
+          return (e as NodeJS.ErrnoException).code !== "ESRCH";
+        }
+      },
+      () => {
+        check(privateFiles(args[1]).read("trial.json") === raw);
+        for (const [i, name] of names.entries()) {
+          try {
+            const current = safe(name);
+            if (current) {
+              check(current.ino === original[i]?.ino && current.dev === original[i]?.dev);
+              unlinkSync(join(root, name));
+              check(!safe(name));
+            }
+          } catch {
+            process.stderr.write(`remaining: ${name} and subsequent files\n`);
+            throw Error("denied");
+          }
+        }
+      },
+    );
+    return manage({
+      tick: async () => {},
+      stop: admin.stop,
+      admin(command, data) {
+        if (command === "jobs") return admin.jobs();
+        if (command === "notices") return admin.notices();
+        if (command === "withdraw") {
+          admin.withdraw(data);
+          return { result: "removed" };
+        }
+        throw Error("denied");
+      },
+    });
+  }
+  const app = await startB(args, {
+    files: () => files,
+    listen,
+    network,
+    now: Date.now,
+    mono: () => performance.now(),
+    execute: localCli,
+    database: (r) => {
+      check(files.fresh());
+      closeSync(openSync(file, "wx", 0o600));
+      return new Ledger(file, () => r, Date.now);
+    },
+  });
+  return manage({ ...app, stop: app.close });
+}
+function closed() {
+  process.stderr.write("closed\n");
+  process.exitCode = 1;
+}
+if (import.meta.main && process.argv[2] === "--enable-b") {
+  trialMain(process.argv.slice(2)).catch(closed);
+} else if (import.meta.main && process.argv[2] === "--preflight") {
   process.exitCode = preflight(process.argv.slice(2), privateFiles, Date.now());
   if (process.exitCode) process.stderr.write("trial: invalid or incomplete\n");
 } else if (import.meta.main && process.argv.length === 4 && process.argv[2] === "--inspect") {
-  main(process.argv[3], true).catch(() => {
-    process.stderr.write("closed\n");
-    process.exitCode = 1;
-  });
+  try {
+    if (JSON.parse(privateRead(process.argv[3])).mode === "b")
+      trialMain(process.argv.slice(2)).catch(closed);
+    else main(process.argv[3], true).catch(closed);
+  } catch {
+    closed();
+  }
 } else if (import.meta.main)
   boot(process.argv.slice(2), (path) => {
     main(path).catch(() => {

@@ -160,5 +160,13 @@ export function automation(
     );
     observe(db, { ...p, chat: r.conversation, actor: r.orca.subject });
   }
-  return { attach, dispatch, display, attached: () => !!bound };
+  return {
+    attach,
+    dispatch,
+    display,
+    verify: () => {
+      if (bound) current();
+    },
+    attached: () => !!bound,
+  };
 }

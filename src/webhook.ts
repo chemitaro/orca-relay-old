@@ -253,7 +253,8 @@ export class Subscriptions {
       (peer) => {
         check(!signal.aborted && peer === addresses[0] && this.db.now() - start < 10000);
         guard();
-        if (!verification) this.charge();
+        if (verification) this.onChallenge(event);
+        else this.charge();
         sent();
       },
       signal,
@@ -262,6 +263,7 @@ export class Subscriptions {
     check(!verification || response.body.length <= 4096);
     return response;
   }
+  onChallenge: (event: string) => void = () => {};
   protected charge: () => void = () => {};
   protected permitted = () => true;
   async subscribe(input: unknown) {
@@ -297,6 +299,7 @@ export class Subscriptions {
       const current = this.row();
       check(
         this.permitted() &&
+          (!(this instanceof TrialSubscriptions) || !old || this.db.now() < old.until) &&
           current?.revision === row.revision &&
           current.id === id &&
           current.state === "checking" &&
