@@ -1,20 +1,36 @@
 {
   "schema": "specdock.todo/v1",
   "id": "t-pbe3",
-  "title": "ChatGPT・Dot・OpenAI Platform の設定画面で、orca-relay をつなげるかを確かめる8項目（見るだけ）",
-  "kind": "check",
+  "title": "orca-relay：Dot とつなぐ経路を選ぶ（3分、画面を開かずに答えられる）",
+  "kind": "decide",
   "status": "open",
   "created_at": "2026-12-16T15:15:34Z",
-  "updated_at": "2026-12-17T04:11:21Z",
+  "updated_at": "2026-12-17T04:21:10Z",
   "origin": {
     "by": "agent",
     "role": "coordinator"
   },
-  "body": "## 1. 何を確かめるか（1文）\n\norca-relay には画面がない。確かめるのは orca-relay の画面ではなく、**ChatGPT・Dot・OpenAI Platform の設定画面**で、本人の今のアカウントから orca-relay をつなげるかどうかを、下の8項目で見るだけで確かめる。\n\nなぜ要るか：Dot は orca-relay を「カスタム MCP のツール」としてつなぐが、OpenAI はこの接続を Business・Enterprise・Edu のプランでしか説明しておらず、個人のプランでつなげるかは本人の設定画面でしか分からないため。\n\n本人は orca-relay をできるだけ早く使い始めたい。結果が返ったら、統括がその日のうちに判断シート（承認の絞り込みと P0 の構成）にして出す。\n\n## 2. 背景と、守ること\n\n- t-tvxf で「承認の審査の前に、画面の表示だけを先に確かめる」（a）と決まった。根拠の調査は iss-00003 の `report.md`（「公開原本との照合」「事前承認の一覧」「本人に確認する事実と選択肢」、確認日 2026-12-16）。\n- 原本（OpenAI のヘルプ）は、カスタム MCP の接続を「ChatGPT Business と Enterprise/Edu の Web」と明記し、Plus・Pro には触れていない。個人の Dot で使えるかは、本人の画面でしか分からない。\n- **押さないもの**：作成（Create）、追加の確定、インストール、Allow・許可、購読、鍵（API キー）の発行、プランの変更・購入、Tunnel の作成。画面を開いて見るだけにし、確定の手前で閉じる。\n- **返さないもの**：秘密（鍵・トークン）、画面全体のスクリーンショット、実際の URL・メール・組織名・端末名。返すのは「可・不可・不明」と、見えた種類（例：「Plus」「Manage は付けられる表示」）だけ。\n- メニューの名前が下と違ったり、見つからないときは「不明（見つからない）」で足りる。探し回らなくてよい。\n\n## 3. 確かめる8項目（どこを開くか → 何が見えたら可・不可か）\n\n1. **プラン**\n   - 開く：ChatGPT の設定のアカウント（または プラン）の表示。\n   - 可：今の Dot が使っているプランの種類が読める（個人の Plus・Pro・そのほか、または組織のみ）。種類をそのまま返す。\n   - 不可・不明：プランの表示がない。\n2. **カスタム MCP の入口**\n   - 開く：ChatGPT の Web の Plugins（アプリ）の追加の画面。参考：[接続ヘルプ](https://help.openai.com/en/articles/12584461-connecting-custom-mcp-servers-in-chatgpt)、[追加手順](https://developers.openai.com/api/docs/guides/custom-mcp-server)。\n   - 可：自作サーバーを URL で追加する入口がある。さらに、その入口で Tunnel を選ぶ欄があるかを別に返す。\n   - 不可：入口がない、または「組織のプランが要る」等の表示が出る（その文言の要旨を返す）。\n3. **Dot での利用・Events・書込みの確認**\n   - 開く：Dot の設定・Plugins の一覧、イベントで動くタスク（監視）の作成の画面。参考：[Events](https://developers.openai.com/plugins/build/mcp-events)、[タスク](https://help.openai.com/en/articles/10291617-scheduled-tasks-in-chatgpt)。\n   - 見るもの（各々 可・不可・不明）：(a) Dot の側で Plugins を有効にする欄がある。(b) イベントで起動するタスク（監視）を作る入口がある。(c) 書込みのツールの実行に確認が出る設定（毎回・条件付き・禁止）の表示がある。\n4. **Tunnel の権限と料金**\n   - 開く：OpenAI Platform の自分（個人）の組織の設定で、Tunnels と、メンバーのロール・権限の画面。参考：[Secure MCP Tunnels](https://developers.openai.com/api/docs/guides/secure-mcp-tunnels)。\n   - 見るもの（各々 可・不可・不明）：(a) 個人の Platform の組織がある。(b) Tunnels の Read・Manage・Use の権限を付けられる表示がある（付けなくてよい）。(c) Tunnel の料金・無償枠の表示（あれば要旨）。\n5. **内部の担当の指定と記録**\n   - 開く：Dot のタスクや担当の設定、実行の記録（履歴）の画面。参考：[タスクと記憶](https://learn.chatgpt.com/docs/dots/tasks-and-memory)。\n   - 見るもの（各々 可・不可・不明）：(a) 内部の担当に GPT-6.3 Astra と Persistent を指定する欄がある。(b) 担当の実行の記録（何を読んだか）が見える。(c) 指定できるのが別の ChatGPT・Codex タスクとしての起動だけか。\n6. **Mac の隔離**\n   - 開く：Dot の Computers（接続した PC）の画面。参考：[端末とアプリ](https://learn.chatgpt.com/docs/dots/computers-and-apps)。\n   - 見るもの：試験専用の環境（別のユーザーや別の Mac）を、今の接続と分けて足せそうか（可・既存の接続を共有するしかない・不明）。**Allow は押さない。**\n7. **Orca 側の受け取り方（見るより選ぶ項目）**\n   - 答えるもの：(a) 試験用の Bot・固定の会話・Automation を使ってよいか（可・不可）。(b) Dot の進捗・成果は、固定の会話に独立した投稿として見えれば足りるか、Orca の正式な質問への回答（reply）まで要るか。(c) 代わりの入力（会話への user としての入力）の試験を別にしてよいか（可・不可・今は不要）。\n8. **費用・時間・保存の上限**\n   - 開く：ChatGPT の Settings → Usage（利用枠）。参考：[共通枠 FAQ](https://help.openai.com/en/articles/20001625-understanding-chatgpt-and-codex-shared-usage-limits)。\n   - 答えるもの：(a) 利用枠の残りの見え方（数値は不要。「余裕あり・少ない」程度）。(b) 試験に使ってよい時間と起動回数の上限。(c) 追加費用は0か（0を推奨。金額を許すならその上限）。(d) 試験データの保存期限（推奨：試験の終了時に削除）。\n\n## 4. 返し方\n\nCTO のチャットに、番号ごとに1行で返す。例：\n\n```text\n1 可 Plus\n2 可（URL）／Tunnel の欄 不明\n3 a可 b不明 c毎回\n4 a可 b不明 c表示なし\n5 a不可 b不明 c別タスクのみ\n6 不明\n7 a可 b独立の投稿で足りる c今は不要\n8 a余裕あり b30分・10回 c0 d終了時に削除\n```\n\n全部そろわなくても、分かった項目だけで返してよい（残りは「不明」とする）。\n\n## 5. 止まる仕事と、待つ間に進める仕事\n\n- 止まる：iss-00006（P0 の実証）と、承認10件（A1〜A10）の審査。\n- 進める：iss-00005（合成データと模擬の宛先だけの手元の試作、PR #8）の仕上げ。実アカウント・送信・Tunnel・鍵には触れない。\n\n## 6. 期限と、返した後\n\n- 期限：3日。\n- 返した後：orca-relay の統括が、**結果が届いたその日のうちに**、結果で承認の一覧を絞り直し（例：2 か 4 が不可なら Tunnel の A3 を外し、公開 HTTPS の A4 を審査するかを別に問う。3 の (b) が不可なら自動起動の P0-1 を手動の対照に変える）、P0 の構成と、審査に出す承認を1枚の判断シート（decide の todo）にして出す。それまで費用・鍵・接続には触れない。\n\n",
-  "options": [],
-  "recommendation": null,
+  "body": "## 1. 何を決めるか\n\nDot と orca-relay をつなぐ経路を、軽い順の3案から1つ選ぶ。あわせて、本人しか知らない4つの事実を返す。画面を開く必要はない。\n\n## 2. 背景と事実（原本、2026-12-17 に確認）\n\n- orca-relay は Mac の常駐の中継で、Orca 側は Orca の CLI だけでつながる。止めているのは Dot 側だけ。Dot は OpenAI のクラウドで動くので、Mac の中継に届く道が要る。\n- Dot に Mac をつなぐと、Dot は**その Mac で ChatGPT や Codex のローカルのタスクを作れる**（[Dot：端末とアプリ](https://learn.chatgpt.com/docs/dots/computers-and-apps)、[タスクと記憶](https://learn.chatgpt.com/docs/dots/tasks-and-memory)）。Dot 自身がシェルのコマンドを直接打てるとは書いていない。だから CLI を動かすのは、Dot が作るローカルの Codex のタスクになる。\n- つないだ Mac は、オンラインで ChatGPT のアプリを開いたままにしておく必要がある。\n- Dot は会話の合間も仕事を続け、自分で起きる時刻を決められる。決まった時刻に繰り返すなら予定を保存する。予定のタスクは、有料のプランで**最短1時間ごと**（[予定のタスク](https://help.openai.com/en/articles/10291617-scheduled-tasks-in-chatgpt)。これは ChatGPT の予定のタスクの説明で、Dot の予定に同じ上限が当たるかは書いていない）。\n- 送信や外部の変更には承認が要ることがあり、その間タスクは止まる（同上）。Codex のタスクがコマンドを動かすときの確認は、Codex の側の設定による。Dot の原本には書いていない。\n- Dot 自身の仕事は、今は共通の利用枠から引かれない。Dot が起こした ChatGPT や Codex のタスクは利用枠を使う（[共通枠 FAQ](https://help.openai.com/en/articles/20001625-understanding-chatgpt-and-codex-shared-usage-limits)）。追加の金額は書いていない。\n- カスタム MCP をつなぐ方法は、Business・Enterprise・Edu についてしか説明がない（[接続ヘルプ](https://help.openai.com/en/articles/12584461-connecting-custom-mcp-servers-in-chatgpt)）。\n\n## 3. 選択肢（軽い順）\n\n- **a（推奨）：Dot が、つないだ Mac のローカルの Codex で orca-relay の CLI を動かす。** Dot は定期（または自分で決めた時刻）に起きて新着を取り、返事を送る。\n  - 要るもの：Dot を使えるプラン。この Mac を Dot につなぐこと。Codex に orca-relay のコマンドだけを許すこと。中継をこの Mac で常駐させること。中継には CLI の入口を足す（小さな実装）。\n  - 要らないもの：MCP の登録、Tunnel、公開の入口、新しい鍵、購読。\n  - 費用：追加の金額はないと見込む。Codex のタスクごとに利用枠を使う。\n  - できないこと：届いたらすぐ知らせること（新着は次に起きたときに読む）。Mac が眠っているかアプリを閉じている間の配達。\n  - 危うい点：Codex がこの Mac の上でコマンドを動かせること。作業用の空のディレクトリと、許すコマンドを1つに絞って抑える。Codex の確認の画面が毎回出るなら、無人では止まる。最初の試しで確かめる。\n- **b：カスタム MCP を Tunnel（または公開 HTTPS）の向こうに置き、Events で知らせる**（iss-00003 の P0 案）。\n  - 良い点：すぐ知らせられる。\n  - 要るもの：個人のプランで登録できるか（不明）。Platform の Tunnel の権限。鍵、OAuth、購読。承認は最大10件。\n  - 費用：Tunnel の料金は不明。最も重い。\n- **c：Dot が使えるアプリ（GitHub の非公開リポジトリ、または Slack）を郵便受けにする。** 中継はそこを読み書きし、Dot はアプリと出来事の監視で受ける。\n  - 良い点：Tunnel も MCP の登録も要らず、出来事で起こせる。\n  - 要るもの：本文を外部のサービスに置くこと。中継がそのサービスの資格を使うこと。Dot の書込みには毎回の承認が出得る。\n  - 用途：a が使えないときの代案。\n\n## 4. 推奨とその理由\n\na を推奨する。本人の考える「CLI で受け渡す軽い常駐」に最も近い。鍵も公開経路も足さず、つなぐのはこの Mac と Dot だけ。原本で未確認の点（Codex の確認を無人で通せるか、起きる間隔）は、合成のメッセージ1通の試しで、1時間以内に確かめられる。使えなければ c に移る。b は最後の手段にする。\n\n## 5. 本人に返してほしいこと（画面を開かずに答えられる範囲）\n\n1. 経路：a・b・c のどれか。\n2. ChatGPT のプラン：Plus・Pro・Business・そのほか。\n3. この Mac は、もう Dot につながっているか（はい・いいえ・分からない）。いいえなら、つないでよいか。\n4. 新着の確かめ方：1時間ごとでよいか。もっと短く要るか。Dot が自分で起きる時刻に任せてよいか。\n5. 費用：追加の金額は0か。利用枠を使うのはよいか。\n\n返し方：CTO のチャットに、番号ごとに1行で。例：`1 a／2 Plus／3 はい／4 1時間でよい／5 0、枠はよい`\n\n3 が「分からない」のときだけ、ChatGPT のアプリで Dot の Computers を開いて、この Mac の名前が出ているかを見る。ほかに知る方法がないため。\n\n## 6. 止まる仕事と、答えた後\n\n- 止まる：iss-00006（P0 の実証）。\n- 答えた後（a のとき）：統括は、答えが届いた日のうちに次を出す。\n  - orca-relay に CLI の入口を足す仕様と実装。中継の部分は試作（PR #8）のまま使う。\n  - 合成の1通で試す手順と、その承認の1枚。承認は、この Mac を Dot につなぐこと、Codex に許すコマンド、中継の常駐の3つに絞る。\n- 答えた後（b・c のとき）：その経路の承認の一覧を1枚にして出す。\n- 期限：3日。本人は早く使い始めたい。\n",
+  "options": [
+    {
+      "key": "a",
+      "text": "Dot がつないだ Mac のローカルの Codex で orca-relay の CLI を動かす（鍵・Tunnel・公開なし）"
+    },
+    {
+      "key": "b",
+      "text": "カスタム MCP を Tunnel の向こうに置き Events で知らせる（重い、承認は最大10件）"
+    },
+    {
+      "key": "c",
+      "text": "GitHub か Slack を郵便受けにする（外部に本文を置く）"
+    }
+  ],
+  "recommendation": {
+    "key": "a",
+    "reason": "本人の考える CLI の軽い常駐に最も近く、鍵も公開経路も足さず、未確認の点は合成の1通の試しで1時間以内に確かめられるため"
+  },
   "reply_to": "orca-relay の統括（CTO経由）",
-  "effort": "15m",
+  "effort": "3m",
   "due": "2026-12-19T15:15:34Z",
   "snooze_until": null,
   "scopes": {
@@ -49,6 +65,22 @@
       "fields": [
         "title",
         "body"
+      ]
+    },
+    {
+      "at": "2026-12-17T04:21:10Z",
+      "by": "agent",
+      "role": "coordinator",
+      "action": "updated",
+      "target": null,
+      "note": "本人が画面の確認の8項目を退けたため、経路の判断に書き直した。",
+      "fields": [
+        "title",
+        "body",
+        "kind",
+        "effort",
+        "options",
+        "recommendation"
       ]
     }
   ]
