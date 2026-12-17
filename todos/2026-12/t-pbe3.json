@@ -5,7 +5,7 @@
   "kind": "decide",
   "status": "open",
   "created_at": "2026-12-16T15:15:34Z",
-  "updated_at": "2026-12-17T04:21:10Z",
+  "updated_at": "2026-12-17T04:32:09Z",
   "origin": {
     "by": "agent",
     "role": "coordinator"
@@ -82,6 +82,15 @@
         "options",
         "recommendation"
       ]
+    },
+    {
+      "at": "2026-12-17T04:32:09Z",
+      "by": "agent",
+      "role": "coordinator",
+      "action": "updated",
+      "target": null,
+      "note": "本人の回答（1のみ、CTO経由、2026-12-17）：経路は b（カスタム MCP を Tunnel の向こうに置く）。理由は、a だと Dot が Codex のタスクを起こしてトークンを使い、Codex の利用枠が尽きると止まるため。2〜5 は未回答。b では 3（Mac を Dot につなぐか）と 4（確かめる間隔）は不要になり、残るのは 2（プラン）と 5（費用）。",
+      "fields": []
     }
   ]
 }
