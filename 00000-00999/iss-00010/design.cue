@@ -3,6 +3,7 @@ package spec
 current: "requirement.cue の差分表を基準とする。試作の初期設定では、購読前に callback URL と作成前の会話 ID が必要になる。"
 target: "初めに試験枠と Dot の接続を固定し、購読成功後だけ実際の Bot 側の対応を一度追加する。既存の登録に使う試験内の別名を変えず、同じ購読と台帳を使い続ける。"
 sources: [
+	"2026-12-17 [SQLite WAL](https://sqlite.org/wal.html) §4・5、[WAL の構成](https://sqlite.org/walformat.html) §1。未反映の確定内容は WAL にあり、最後の切断で本体への反映と副ファイルの消去が起こり得る。読取専用接続でも副ファイルが作られ得る。SHM は再構築できる索引。",
 	"2026-12-17 [Computers](https://learn.chatgpt.com/docs/dots/computers-and-apps) Connect your computers、[Tasks](https://learn.chatgpt.com/docs/dots/tasks-and-memory) Assigned work、[共通枠](https://help.openai.com/en/articles/20001625-understanding-chatgpt-and-codex-shared-usage-limits)。端末の許可は継続し、オフラインでも失効しない。公式のローカル ChatGPT・Codex タスクは共通枠を使う。指定モデルの本人環境での可用性と隔離は未確認。",
 	"以下はすべて 2026-12-17 に照合。[MCP Events](https://developers.openai.com/plugins/build/mcp-events) Before you start、Advertise、Create、Verify、Sign、Handle delivery responses、Manage。Dot、initialize、同じ認証済み入口、主体、署名、更新、解除の根拠。Tunnel との組合せや固定 callback ドメインの指定は見当たらない。",
 	"[Secure MCP Tunnel](https://developers.openai.com/api/docs/guides/secure-mcp-tunnels) Permissions、Associate、Set up、Connect from ChatGPT、OAuth。外向き長期ポーリング、組織と対象の関連、実行用資格、HTTP 転送。料金の明記なし。[導入](https://github.com/openai/tunnel-client/blob/master/docs/onboarding.md) §4〜6、[設定](https://github.com/openai/tunnel-client/blob/master/docs/configuration.md) Static headers、OAuth discovery。mcp.extra_headers は転送先専用、file: 参照可、同名の転送ヘッダーが優先する。",
@@ -131,6 +132,59 @@ design: {
 			- 統括は試験プロファイルに --tunnel-id と --mcp-server-url（Dot ローカル口）、D-03 の追加設定を使い、CONTROL_PLANE_API_KEY は専用プロセスだけに安全に渡す。doctor、run、ready と polling を確認（3）。本人が Plugins で Tunnel と認証なしを選択し、リスクを確認して登録、Dot で有効化する（4）。5ツールとイベントを確認し arm、試験枠で新着の取得・指定担当への読取・質問・再開・明示投稿を指示して監視を保存。購読成功の双方の証跡がなければここで止める。OAuth 変更は別判断。公開やプラン変更に進まない。
 			- 統括が行6を準備し、D-07 の読取ごとの記録欄と記入例、D-05〜08 の固定文、送受信の記入例、端末の許可範囲と対照を示す。本人と統括の記録欄には時計の基準、試験・版・主体の別名、送信・保存・別作業・通知・起動・取得・処理権・進捗間隔・質問・補足・回答・再開・結果・表示、確認操作、残枠・費用・未測定、合否と次の照合先を置く。ID と本文は非公開の場で照合、公開は別名と判定だけ。
 			- 統括が受付・配達と進行中の作業を止め履歴を照合。本人が監視解除・登録削除、統括が client 停止、本人が関連解除・Tunnel 削除、Computers の Revoke access（Offline だけでは不足）、API キー失効、統括がローカル値・署名秘密を破棄。試験 Automation・ツール・会話・Bot、DB・ログ・プロファイル・合成 Git・採点表・試験ユーザーと非公開の読取記録を各所有者が照合後に削除。既存資源不変、再配送なし、発行元失効、削除後の残存と明細を確認。外部に送った事実や推論は戻せない。未完なら安全な封じ込めと失効を優先し、残存範囲・担当・期限を明記、再開しない。
+			"""
+	}
+	"D-11": {
+		title: "通常終了の途中で戻る処理（AC16・19、D-02・05・09 の補足）"
+		satisfies: ["R-10","R-06","R-03","F-04"]
+		text: """
+			経路 b の状態は active → drain → stop の一方向。各復帰点の成功・例外の両方で p0.ts の sync を先に通す。管理入力、認証済み解除、終了10分前の通常停止による購読 off は異常と区別する。stop 済み、最終期限、設定・資格の撤回、時計異常、上限、明示 stop、シグナル、EOF、隔離不能などの独立した停止理由を優先する。drain なら中断した操作を拒否し、解除用の Dot 口を残す。active での照合不能や待受失敗は従来どおり stop。単に例外を無視する案では異常も見逃す。
+
+			attach と dispatch の失敗判定を共有する。show の復帰から対応表の保存、添付の指紋確定、Bot 待受開始、成功返却の各直前で継続可否を確認。待受開始までは業務に使える結び付けを公開せず、遅れて得た閉鎖関数はその場で一度だけ使う。確定済みの所有記録は撤収用に保持し、未確定の添付を自動削除しない。管理入力は直列なので、実経路で attach 待ちに割り込む打切り時計・HTTP 解除も試す。
+
+			### 通常停止と交差する経路の一覧（基点 972ea05、ファイルは src 配下）
+
+			|ファイル・関数|交差する経路と処置|確かめ方|
+			|---|---|---|
+			|main.ts manage、p0.ts startB・admin・track・close|標準入力待ち、毎秒の tick、管理応答待ち。終了時だけ全閉鎖し pending が尽きてから DB を閉じる。初回 Dot listen は管理開始前で復帰時にも状態を確認|T-16・19、admin.test.ts。arm・usage・reserve・control・display・状態照会は処理自体に await なし|
+			|p0.ts admin、automation.ts attach・show・command、drain.ts claimAttachment|show の遅延成功・失敗、復帰と保存の間、添付確定、Bot listen の遅延成功・失敗。停止後の業務開始なし|T-16、模擬ポートと受付履歴|
+			|main.ts listen、mcp.ts handle、p0.ts http、service.ts invokeTool|受信中、本文読取、認証後の admit、呼出し、応答複製・本文返却。復帰時に再判定し、通常停止後は D-09 の Dot 許可集合だけ。送出済み応答は回収扱いしない|T-03・16・19、受信・応答を保留して検査。実ソケットを開かず送出直前の判定を注入して確認|
+			|bridge.ts bridge・local|入力待ち、転送、応答読取、出力待ち。別プロセスで停止の通知はない。新規業務は中継の Bot 口で拒否し、既に返した応答の受領を新規配送に数えない|T-04・19、閉鎖した模擬先へ再送なし|
+			|webhook.ts TrialSubscriptions.subscribe・Subscriptions.subscribe・send・network.send・readResponse|初回・更新の DNS、接続、challenge 書込、応答、失敗処理。直前の許可と revision を確認し、遅延完了で有効化せず、通常の off から全閉鎖しない|T-05・11・19、購読状態・鍵・解除応答|
+			|p0.ts tick、event.ts deliver、webhook.ts send、budget.ts reserve|通知の DNS・TLS、予約と書込、応答・タイムアウト、再送待ち、次ジョブ。各復帰で確認し保留を維持。遅い結果は試行記録に限る|T-06・11・18・19、実書込数・held・後続ゼロ|
+			|automation.ts dispatch・show・command・localCli、orca.ts run|show 復帰、予約、run 開始、受付の遅延成功・失敗。開始済みは履歴照合だけ。held を accepted に変えず後続を起こさない|T-07・11・18・19、模擬 CLI と effects・jobs|
+			|drain.ts lifecycle・quarantine、webhook.ts unsubscribe、p0.ts sync|状態遷移・隔離は同期。競合元は上記の各復帰。認証済み同一解除の反復だけ成功し、緊急停止後は解除も不可|T-11・16・19。runtime.ts launch と service.ts assemble は旧モード専用で drain なし、inspect は管理限定|
+			"""
+	}
+	"D-12": {
+		title: "原本を SQLite に渡す前に所有を判定する（AC17・19）"
+		satisfies: ["R-10","R-01","R-06","F-04"]
+		text: """
+			専用ディレクトリを単独で扱う既存の条件を維持する。原本の読取専用 SQLite 接続や、開いてから SELECT だけで判定する案は、副ファイルへの作用を排除できない。原本上の SQLite 操作は所有確認後に限る。新規確保と既存検査を分け、既存検査に初期化経路を使わせない。
+
+			1. 設定と固定名の本体・-wal・-shm・-journal の有無を取得。既存の所有者・モード・単リンク・実パス検査を適用。原本は通常ファイルとして追従せず読取専用で開き、開く前後の識別子を照合。存在する各ファイルの識別子（デバイス、inode、生成時刻）、長さ、内容の SHA-256 を固定する。本体欠落、想定外の rollback journal、読取不能・変動は拒否。新規時は4名すべて不在を確認し、本体を排他的に新規確保して同一性と副ファイル不在を再確認する。
+			2. 既存時は専用領域内に排他的に作った一時ディレクトリ（0700）に本体と存在する WAL を同じ名前の組で複製（0600）。SHM は原本で同一性を検査し、複製側では SQLite に再構築させる。書込み先は自分が新規確保したものだけ。複製だけで SQLite の復旧と固定の照会を行う。b は verifyOwner で設定指紋・有効な元 PID の終了・originals の本体及び存在する副ファイルの指紋を原本の識別子と照合する。旧形式は trial の設定指紋と元 PID の終了を照合する。別形式、欠落、曖昧な所有行、生存・不明、照会失敗は拒否。資格や添付の消去許可は別途 withdraw 時に確認する。
+			3. 成功・失敗とも finally で複製を閉じ、自分の一時物だけを片付ける。片付け不能も停止し残存を示す。異常終了による一時物は自動で拾わず隔離・照合対象。成功時だけ設定と原本一式を再走査し、全件の有無・安全性・識別子・内容、元プロセス終了を再確認。一つでも不一致なら原本への SQLite 接続ゼロ。ここまでを所有判定とする。並行利用・第三者による最終検査後の差替えを原子的に防ぐとはしない。排他を確保できなければ実行しない。
+			4. 受理後に限り原本を開き、同じ接続で所有を再照合してから既存の隔離と管理照合へ進む。接続で作られた副ファイルを開始時の原本と混同しない。受理後の障害は直ちに閉じて残存を記録し、削除・再開を禁止。withdraw は従来の確認項目と各原本の再照合を保ち、置換や未登録のファイルを消さない。
+
+			### SQLite の作用点の一覧（src 配下）
+
+			|ファイル・関数|開くまで及び開いた後の作用|確かめ方|
+			|---|---|---|
+			|main.ts 引数判定・trialMain、trial.ts privateFiles・prepare・preflight|設定の読取、fresh、ファイル照合。preflight は SQLite に渡さない|T-01・17、既存副ファイル単独も拒否|
+			|main.ts trialMain → p0.ts startB、main.ts main → runtime.ts launch|両起動の database で新規確保だけ。既存を拒否してから初期化。旧入口から b のファイルも変えない|T-17・19、開いたパスの記録と4名の比較|
+			|main.ts trialMain → drain.ts verifyOwner・recover、main.ts main → runtime.ts inspect|両 inspect の database 境界で上記1〜4を共用。旧形式は trial の検査を初期化・取引より前にも行う|T-17・19、正常終了と WAL にだけ所有記録がある異常終了、旧 T-11 の初期化中断も維持|
+			|ledger.ts Ledger.constructor・close・tx|DatabaseSync の open、最初の照会に伴う復旧・索引作成、失敗時を含む close の checkpoint・削除、PRAGMA・DDL・BEGIN IMMEDIATE。既存用の検査コールバックより前に原本を開く抜け道を残さない|T-17、現行の直接構築の再現を新しい検査境界へ引き継ぎ、原本の開閉履歴も検査|
+			|drain.ts lifecycle・quarantine・recover、budget.ts budget、webhook.ts ensureSubscriptions、runtime.ts inspect、main.ts の削除処理|表の作成、隔離更新、監視・消去は新規所有確定後か検証済み接続だけ。他の SQL 利用者は渡された Ledger だけを使用|T-11・17・19、拒否時の呼出しゼロ、正例の隔離と撤収、置換時の拒否|
+			"""
+	}
+	"D-13": {
+		title: "予約内での起動判定（AC18・19）"
+		satisfies: ["R-10","R-04","R-01","R-05","F-02"]
+		text: """
+			automation.ts dispatch は show 後と予約前の検査を保ち、orca.ts run の effects 確保と budget.ts reserve の記帳が済んだコールバック内で再判定する。固定した対応表を再読し current と照合、p0.ts connected から active と同一購読の有効性を確認、jobs の当該 sending と Ledger.delivery(id) で発言・登録・世代・処理権を再照合する。処理権付き発言は tasks の claim・世代一致と現在時刻＜expires が必須。確定した成果を期限後も取得できる Ledger.valid の例外は新規起動には適用しない。処理権不要の発言に新たな条件を課さない。最後の検査と command の execute 開始の間に await・再予約を挟まない。
+
+			予約前だけの検査では計上中に失効し得る。一方で計上後に通常の総数検査を使うと20件目自身を失う。reserve が同期的に開始する当該 run と既存の post に限り、計上済みの自分の1枠を総数判定で認める。時間・設定・資格・停止・購読・処理権の検査は省略しない。再入・別予約に権利を渡さず、Promise の完了を待たず finally で例外扱いを解き、20件目なら直ちに停止。拒否や例外でも予約と effects は戻さず、held のまま再試行しない。確認済みの起動前拒否と実行後の結果不明は模擬 CLI の呼出し数でも区別する。
 			"""
 	}
 }

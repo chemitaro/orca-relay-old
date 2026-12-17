@@ -1,6 +1,6 @@
 package spec
 
-goal: "基点 262e9b55073a8a7590f13784d1d8c880eeb27698 から経路 b の不足分だけを追加する。合成の主試行、読取不能時の縮退、無応答対照、撤収までを同一版で示す。8dd60fa で完了した S-01〜13 を保ち、読取条件の改訂は S-14〜15 で反映する。"
+goal: "基点 262e9b55073a8a7590f13784d1d8c880eeb27698 から経路 b の不足分だけを追加する。合成の主試行、読取不能時の縮退、無応答対照、撤収までを同一版で示す。8dd60fa で完了した S-01〜13 を保ち、読取条件の改訂は S-14〜15 で反映する。972ea05 までの S-01〜15 を完了のまま残し、停止・所有・起動の境界を S-16〜20 で検証し直す。"
 // ## 実装step
 steps: {
 	"S-01": {title: "起動せずに承認条件を検査する", realizes: ["R-01","F-01"], status: "done", session: "impl", text: "D-01・AC1。T-01 で見本と副作用の観測を先に固定し、設定型と事前検査を追加。npm run focus -- test/preflight.test.ts で安全な合成例だけ0なら完了。"}
@@ -18,6 +18,11 @@ steps: {
 	"S-13": {title: "承認後の実証手順と判定表を引き渡す", realizes: ["R-07","R-06","R-08","R-09","F-01","F-04"], status: "done", after: ["S-12"], session: "guide", text: "D-10・AC11。T-13 の対照表を先に作り欠落を記録し、別冊と導線を書く。npm run focus -- test/p0.test.ts と同じ入力・順序で机上照合し git diff --check。全欄一致で完了。"}
 	"S-14": {title: "回数で読取を止めずに件数と起動数を区別する", realizes: ["R-01","R-08","F-01"], status: "done", after: ["S-13"], session: "impl", text: "D-01・02・07、AC1・2・15。T-14 の拒否と停止を先に再現し、src/trial.ts の reads、src/budget.ts の state・reserve・usage.extraReads と旧上限の試験を改訂。src/p0.ts の管理入力と status を通して集計を検証し、模擬の読取記録例を T-15 に渡す。npm run focus -- test/preflight.test.ts test/budget.test.ts test/p0.test.ts で T-02・14 の件数と停止条件が一致すれば完了。"}
 	"S-15": {title: "読取ごとのタスクと共通枠を手順書で照合する", realizes: ["R-07","R-08","R-01","F-01"], status: "done", after: ["S-14"], session: "guide", text: "D-02・07・10、AC2・11・15。T-15 で docs/runbook-b-ja.md の仮制約と記録欄の不足を先に示し、承認表、上限、起動前設定、管理入力、段9、判定・撤収を S-14 に合わせる。npm run focus -- test/p0.test.ts と git diff --check、T-13・15 の机上照合で旧制限がなく全例を記録・判定できれば完了。"}
+	"S-16": {title: "結び付けの途中でも解除を完了できる", realizes: ["R-10","R-06","R-03","F-04"], status: "todo", after: ["S-15"], session: "impl", text: "D-11・AC16。T-16 の show 中の再現を先に失敗させ、attach の全復帰点と dispatch の停止判定をそろえる。npm run focus -- test/p0.test.ts test/drain.test.ts test/admin.test.ts で通常時に解除を反復でき、Bot 残存ゼロ、異常時に全口が閉じれば完了。"}
+	"S-17": {title: "所有を確認できない台帳を変えない", realizes: ["R-10","R-01","R-06","F-04"], status: "todo", after: ["S-16"], session: "impl", text: "D-12・AC17。T-17 の実ファイルによる WAL 再現を現行の検査付き Ledger で最初に失敗させる。両モードの新規確保・隔離複製・受理後の接続を分け、同じ再現を実用のファイル処理に通す。npm run focus -- test/drain.test.ts test/roundtrip.test.ts test/preflight.test.ts で拒否時の原本作用と一時物残存ゼロ、正規の隔離・撤収と失敗時の残存報告を確認して完了。"}
+	"S-18": {title: "起動を予約した後の失効も拒否する", realizes: ["R-10","R-04","R-01","R-05","F-02"], status: "todo", after: ["S-17"], session: "impl", text: "D-13・AC18。T-18 の予約内の購読失効を先に失敗させ、処理権の反例も固定してから run 直前の検査と20件目の扱いを実装。npm run focus -- test/automation-b.test.ts test/budget.test.ts test/delivery-b.test.ts test/p0.test.ts で不正な開始ゼロ、正当な最終枠の開始1回、再試行ゼロなら完了。"}
+	"S-19": {title: "全経路で停止後の作用と所有確認前の変更を防ぐ", realizes: ["R-10","R-06","R-03","F-04"], status: "todo", after: ["S-18"], session: "impl", text: "D-11〜13・AC16〜19。T-19 で実装後の入口・復帰点・例外・終了処理を一覧と突合する。漏れは先に反例を試験にして同種の経路も修正する。npm run focus -- test/p0.test.ts test/bridge.test.ts test/tunnel.test.ts test/subscription-b.test.ts test/delivery-b.test.ts test/drain.test.ts test/roundtrip.test.ts test/admin.test.ts と npm test を実施。全行に試験名と結果又は作用不能の根拠を記録し、未確認・復活・誤消去ゼロで完了。"}
+	"S-20": {title: "停止競合と台帳拒否時の撤収を手順書で区別する", realizes: ["R-10","R-07","R-06","F-04"], status: "todo", after: ["S-19"], session: "guide", text: "D-10〜13・AC11・19。T-20 の対照で不足を先に示し、docs/runbook-b-ja.md の段8・11と上限・残存欄を更新する。npm run focus -- test/p0.test.ts test/drain.test.ts と git diff --check、T-13・20 の机上照合で模擬結果と処置が全行一致すれば完了。"}
 }
 tests: {
 	"T-01": {title: "引数なし、無効見本、承認各行欠落、旧形式混入、期限、所有者・権限・リンク・既存 DB・資格混用、正常設定。読み取り以外の呼出しゼロと診断への値の混入ゼロ。", verifies: ["R-01","F-01"]}
@@ -35,26 +40,32 @@ tests: {
 	"T-13": {title: "承認7行×担当・条件・入力・観測・費用・停止・撤収を記載前後に照合。版、全検査、指示例、専用ユーザー、失効、未確認・残存、時刻欄と実装の一致を記録。実操作ゼロ。", verifies: ["R-07","R-06","R-08","R-09","F-01","F-04"]}
 	"T-14": {title: "初期 reads が5以上でも開始可能。異なる番号で6件以上の読取、同一番号の重複拒否、extraReads が6以上の反映後も active。status の合計と launches 不変を照合し、追加起動だけを加算して20回で停止。負数・小数・安全整数超過・加算あふれの拒否と部分更新なし、期限・費用・停止後の拒否も検査。模擬の元依頼と複数の操作番号を照合し、画面情報を中継へ渡さない。", verifies: ["R-01","R-08","F-01"]}
 	"T-15": {title: "同じ依頼の再読取を別行にし、ChatGPT・Codex・複数生成・なし・不明、両側表示・片側だけ・両側なし・確認漏れを合成例で記入。前後の時刻、識別根拠、表示値、未判定、追加起動の扱いと撤収を照合。表示欠落だけでは全停止せず、費用不明なら停止。回数による打切り、推定、自動取得、実操作はゼロ。", verifies: ["R-07","R-08","R-01","F-01"]}
+	"T-16": {title: "発見・arm・購読後、模擬 show 内で drain して attach を拒否。phase=drain、Bot 閉鎖、Dot の同一解除2回は {}、別解除と業務は拒否。show と Bot listen の成功・例外それぞれで管理 drain・打切り時計・HTTP 解除を挟み、遅延ポートと run ゼロ。稼働時の照合失敗・緊急停止・最終期限は stop。", verifies: ["R-10","R-06","R-03","F-04"]}
+	"T-17": {title: "別 DB の WAL モードで確定直後・切断前の本体と WAL・SHM を別名一式にコピーして検査し、拒否前後で4名の存在・識別子・モード・全バイト一致。副ファイル欠落・単独・journal、別設定、生存・不明 PID、指紋違い、複製中の差替え、照会・清掃失敗も注入し原本 SQLite open ゼロ。正規の本体単独と WAL 込みは隔離・jobs・notices・確認後の withdraw を照合する。", verifies: ["R-10","R-01","R-06","F-04"]}
+	"T-18": {title: "予約の入口では許可、コールバック直前で購読を失効させ run ゼロ。別々に処理期限ちょうど・claim 取消・世代変更・固定先変更・drain を注入。成果の期限後の取得と起動も区別。held・受付なし・再 dispatch ゼロ。実際の budget と接続し19→20の有効な run と POST は各別試行で1回、失効時と21件目は0回。再入、例外、応答保留中も枠を戻さない。", verifies: ["R-10","R-04","R-01","R-05","F-02"]}
+	"T-19": {title: "D-11・12 の全行を入口から照合。保留可能な模擬先と仮想時計で HTTP 本文・応答、購読開始・更新、DNS・TLS、challenge・通知、再送待ち、show・run、管理中の通常停止と異常停止を対比。遅い成功・失敗とも再有効化・後続送出なし。両形式の起動・inspect・初期化失敗・閉鎖・削除で原本の変更時点を記録。旧形式から b への誤操作も拒否。", verifies: ["R-10","R-06","R-03","F-04"]}
+	"T-20": {title: "通常終了中の attach 拒否から解除・stop、異常時の外部照合、失効した予約と20件目、inspect の排他・複製・所有拒否・一時物残存・自動削除禁止・正規の撤収を、模擬の入力と結果で担当、判定、処置まで照合。", verifies: ["R-10","R-07","R-06","F-04"]}
 }
 verification: """
 	.node-version の Node で npm ci --ignore-scripts 後、各 S と同番号の T を一例ずつ先に実行し、意図した失敗→最小実装→同じ検査の成功→整理を記録。未収集や環境不備は失敗の証拠にしない。各手順の指定コマンド、影響する既存検査、npm run lint と npm run typecheck が通り、対応する条件がそろえば完了。文書は対照表の不足から始める。試験は test/focus.sh・test/guard.ts の遮断を維持し、合成ファイルは .workbench/tests 配下だけで作成し消す。リンク等を作れない場合は境界を注入し実ファイル検査もコードで照合する。外部操作は手順書にしか書かず実行しない。
+	S-16〜19 でファイル又はシンボルの移動・改名が必要な場合は、共通 skill semantic-refactoring（sem-refactor）を使う。T-17・19 は実用のファイル操作を共用し、Git 外の専用ディレクトリ確認や PID 判定等、遮断下で実行できない境界だけを注入する。実際のファイル識別子と WAL を使い、外部差替えは注入した変更以外に作用がないことを比較する。撤収の仕組みの見直しが必要なら仕様・実装を変えずに止め、判断材料を統括に返す。
 	"""
 // ## モデルと推論
 execution: sessions: {
 	spec: {task: "Phase A 仕様作成・改訂のみ", provider: "codex", model: "gpt-6.3-astra", effort: "xhigh", rationale: "2026-12-17 統括による起動値と方針 §2。"}
-	impl: {task: "Phase B S-01〜12、改訂後 S-14", provider: "codex", model: "gpt-6.3-astra", effort: "medium", rationale: "方針 §2。テストで確認するバックエンド・合成 Git・統合試験。"}
-	guide: {task: "Phase B S-13、改訂後 S-15", provider: "claude", model: "claude-opus-5-5", effort: "medium", rationale: "方針 §2。日本語の運用手順書。"}
+	impl: {task: "Phase B S-01〜12、改訂後 S-14、追補 S-16〜19", provider: "codex", model: "gpt-6.3-astra", effort: "medium", rationale: "方針 §2。テストで確認するバックエンド・合成 Git・統合試験。"}
+	guide: {task: "Phase B S-13、改訂後 S-15、追補 S-20", provider: "claude", model: "claude-opus-5-5", effort: "medium", rationale: "方針 §2。日本語の運用手順書。"}
 }
 reviewers: {
-	basis: "方針 §2。改訂分は統括指定の担当名と起動値を再利用し、完了済みの割当は保つ。13手順の codex が主実装。Phase C 担当は codex gpt-6.3-astra / medium。"
+	basis: "方針 §2。改訂分は統括指定の担当名と起動値を再利用し、完了済みの割当は保つ。17手順の codex が主実装。Phase C 担当は codex gpt-6.3-astra / medium。"
 	spec_and_final: {primary: {provider: "anthropic", model: "claude-opus-5-5", effort: "high"}, secondary: {provider: "openai", model: "gpt-6.3-astra", effort: "high"}}
 	gemini: {provider: "google", backend: "gemini-web", model: "neon", note: "Gemini 4 Neon。推論指定なし。毎回通常の追加担当と別に並行。"}
 }
 // ## 関門
 gates: {
-	checkpoints: "S-01〜15 はすべてなし。既存契約の破壊や不可逆な移行を伴わない追加モード。"
-	scope: "仕様3文書の spec-review と基点から S-15 完了まで全差分の最終品質ゲートを review-run で行う。合否担当の合格、追加担当の P0/P1 全件の修正または根拠付き反論、最終版と同一 SHA の全検査成功を要する。"
-	perspectives: ["functional-correctness","requirements-closure","test-adequacy","専用接続と宛先、秘密、試験枠の競合、主体と版の証明、停止後の配達と撤収"]
+	checkpoints: "S-01〜20 はすべてなし。既存契約の破壊や不可逆な移行を伴わない追加モード。"
+	scope: "仕様3文書の spec-review と基点 262e9b55073a8a7590f13784d1d8c880eeb27698 から S-20 完了まで全差分の最終品質ゲートを review-run で行う。旧キャンペーンは上限到達で終了のまま。未解決3件と一掃範囲を引き継ぐ新しい最終品質ゲートのキャンペーンを開始し、通常2回まで、未収束なら外部分析後の回復1回まで、残れば統括に戻す。合否担当の合格、追加担当の P0/P1 全件の修正または根拠付き反論、最終版と同一 SHA の全検査成功を要する。"
+	perspectives: ["functional-correctness","requirements-closure","test-adequacy","専用接続と宛先、秘密、試験枠の競合、主体と版の証明、停止後の配達と撤収","D-11・12 の一覧の網羅性、所有拒否時の原本不変と予約内の権限再検査"]
 	test_commands: ["npm ci --ignore-scripts","npm run lint","npm run typecheck","npm test","git diff --check","spec-dock scope check iss-00010"]
 	record_paths: ["spec-dock/initiatives/00000-00999/iss-00010/report.md"]
 	second_opinion: "review-run"
