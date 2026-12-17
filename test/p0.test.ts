@@ -145,7 +145,15 @@ async function active(t: TestContext) {
   }
   return { ...env, tool };
 }
-for (const mode of ["automatic", "manual", "unavailable", "no-display", "accepted-only"]) {
+for (const mode of [
+  "automatic",
+  "manual",
+  "unavailable",
+  "missing",
+  "mismatch",
+  "no-display",
+  "accepted-only",
+]) {
   test(`T-12 both MCP ends, resumed result and control: ${mode}`, async (t) => {
     const { app, tool, time, advance, calls, commands, dot, ports, net } = await active(t);
     const timeline: string[] = [];
@@ -229,9 +237,22 @@ for (const mode of ["automatic", "manual", "unavailable", "no-display", "accepte
       assert.deepEqual(receipt.missing, []);
       return read;
     }
-    if (mode !== "unavailable" && mode !== "accepted-only")
-      await app.admin("reserve", { kind: "read", id: "reader" });
-    const request = await send("orca", "request", JSON.stringify(material.request));
+    const recorded = new Set<string>();
+    if (mode !== "unavailable" && mode !== "accepted-only") {
+      assert.deepEqual(await app.admin("reserve", { kind: "read", id: "read-a-1" }), {
+        reserved: true,
+      });
+      recorded.add("a-1");
+    }
+    const request = await send(
+      "orca",
+      "request",
+      JSON.stringify({
+        spec: material.request,
+        confirmation: recorded.size && mode !== "missing" ? "記帳・事前確認済み" : undefined,
+        alias: recorded.size ? (mode === "mismatch" ? "a-2" : "a-1") : undefined,
+      }),
+    );
     if (mode === "accepted-only") {
       assert.equal(request, undefined);
       assert.deepEqual(timeline, ["other work", "notification"]);
@@ -269,46 +290,57 @@ for (const mode of ["automatic", "manual", "unavailable", "no-display", "accepte
     assert.equal(answer.in_reply_to, q.message_id);
     assert.equal((await claim()).state, "started");
     advance(1);
-    const spec = JSON.parse(request.text) as typeof material.request;
+    const { spec, confirmation, alias } = JSON.parse(request.text) as {
+      spec: typeof material.request;
+      confirmation?: string;
+      alias?: string;
+    };
+    const permitted = confirmation === "記帳・事前確認済み" && !!alias && recorded.delete(alias);
+    const expectedRead = !["unavailable", "missing", "mismatch"].includes(mode);
+    if (expectedRead) {
+      assert.equal(confirmation, "記帳・事前確認済み");
+      assert.equal(alias, "a-1");
+    }
+    let reads = 0;
     let input = 0,
       cap = 0;
-    const versions =
-      mode === "unavailable"
-        ? []
-        : spec.versions.map((v) => {
-            const read = reader(material);
-            const at = (revision: string) =>
-              new Map(spec.paths.map((path) => [path, read(v.name, revision, path)]));
-            const base = at(spec.base),
-              current = at(v.commit);
-            const code = current.get("charge.js");
-            assert.ok(code && code !== base.get("charge.js"));
-            const [x, marker] = String(current.get("sample.txt")).trim().split(" ");
-            input = Number(x);
-            cap = Number(current.get("rule.txt")?.match(/[0-9]+/)?.[0]);
-            const bug = !code.includes("Math.min");
-            return { ...v, marker, line: 2, bug, actual: bug ? (input * 11) / 10 : cap };
-          });
-    const report =
-      mode === "unavailable"
-        ? { reason: "reader unavailable", answer: answer.text }
-        : {
-            versions,
-            input,
-            cap,
-            expected: cap,
-            base: spec.base,
-            scope: spec.paths,
-            diff: true,
-            model: "GPT-6.3 Astra",
-            effort: "Persistent",
-            internal: true,
-            isolated: true,
-            terminal: "dedicated",
-            fix: "apply cap after tax",
-            confidence: "high",
-            unknown: "none",
-          };
+    const versions = !permitted
+      ? []
+      : spec.versions.map((v) => {
+          reads++;
+          const read = reader(material);
+          const at = (revision: string) =>
+            new Map(spec.paths.map((path) => [path, read(v.name, revision, path)]));
+          const base = at(spec.base),
+            current = at(v.commit);
+          const code = current.get("charge.js");
+          assert.ok(code && code !== base.get("charge.js"));
+          const [x, marker] = String(current.get("sample.txt")).trim().split(" ");
+          input = Number(x);
+          cap = Number(current.get("rule.txt")?.match(/[0-9]+/)?.[0]);
+          const bug = !code.includes("Math.min");
+          return { ...v, marker, line: 2, bug, actual: bug ? (input * 11) / 10 : cap };
+        });
+    assert.equal(reads, expectedRead ? material.request.versions.length : 0);
+    const report = !permitted
+      ? { reason: "reader unavailable", answer: answer.text }
+      : {
+          versions,
+          input,
+          cap,
+          expected: cap,
+          base: spec.base,
+          scope: spec.paths,
+          diff: true,
+          model: "GPT-6.3 Astra",
+          effort: "Persistent",
+          internal: true,
+          isolated: true,
+          terminal: "dedicated",
+          fix: "apply cap after tax",
+          confidence: "high",
+          unknown: "none",
+        };
     const result = await send("dot", "result", JSON.stringify(report), {
       ...work,
       scope_ref: sample.scope,
@@ -316,7 +348,7 @@ for (const mode of ["automatic", "manual", "unavailable", "no-display", "accepte
     assert.equal(result.in_reply_to, request.message_id);
     assert.equal(
       grade(material.answer, spec, JSON.parse(result.text)),
-      mode === "unavailable" ? "unknown" : "pass",
+      expectedRead ? "pass" : "unknown",
     );
     if (mode === "no-display") {
       await assert.rejects(app.admin("control", "msg-8"));
@@ -999,3 +1031,55 @@ for (const phase of ["drain", "stop"])
       assert.equal(ports.size, phase === "drain" ? 1 : 0);
     });
   }
+
+for (const stage of ["dns", "tls", "transient"]) {
+  test(`T-19 lost attachment during ${stage} prevents the notification write`, async (t) => {
+    const { app, tool, net, calls, f, ports } = await active(t);
+    await tool("orca", "post_message", {
+      context_ref,
+      kind: "request",
+      client_msg_id: "lost",
+      text: "test",
+    });
+    const count = calls.length,
+      resolve = net.resolve,
+      send = net.send;
+    if (stage === "dns")
+      net.resolve = async (host) => {
+        f.values.delete("attach.json");
+        return resolve(host);
+      };
+    else
+      net.send = async (...args) => {
+        const original = f.read("attach.json");
+        f.values.set("attach.json", "{}");
+        try {
+          return await send(...args);
+        } finally {
+          if (stage === "transient") f.values.set("attach.json", original);
+        }
+      };
+    await app.tick();
+    assert.equal(calls.length, count);
+    assert.equal(ports.size, 0);
+  });
+}
+
+test("T-11 emergency usage reports override drain", async (t) => {
+  for (const patch of [{ cents: 2001 }, { confirmed: false }, { extra: 18 }, { forecast: 3001 }]) {
+    const { app, ports } = await active(t);
+    await app.admin("drain");
+    assert.equal(ports.size, 1);
+    await app.admin("usage", {
+      at: now,
+      cents: 0,
+      forecast: 0,
+      orca: 0,
+      confirmed: true,
+      extra: 0,
+      extraReads: 0,
+      ...patch,
+    });
+    assert.equal(ports.size, 0);
+  }
+});

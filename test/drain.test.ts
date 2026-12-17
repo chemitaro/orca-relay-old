@@ -596,3 +596,25 @@ test("T-19 failure on accepted connection closes it and leaves the ledger for in
   assert.equal(accepted?.isOpen, false);
   assert.ok(existsSync(path));
 });
+
+test("T-19 legacy formal state must be created before startup and updated in place", (t) => {
+  for (const change of ["update", "late", "replace"]) {
+    const root = mkdtempSync("../.workbench/tests/formal-");
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    const path = `${root}/formal.json`;
+    writeFileSync(`${root}/credentials`, "original", { mode: 0o600 });
+    if (change !== "late") writeFileSync(path, "", { mode: 0o600 });
+    const remove = legacyRemoval(root);
+    if (change === "replace") renameSync(path, path + ".old");
+    writeFileSync(path, JSON.stringify({ pending: true }), { mode: 0o600 });
+    const before = snapshot(root);
+    if (change === "update") {
+      remove();
+      assert.deepEqual(readdirSync(root), []);
+    } else {
+      assert.throws(remove, /denied/);
+      assert.deepEqual(snapshot(root), before);
+      assert.ok(existsSync(path));
+    }
+  }
+});

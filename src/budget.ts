@@ -68,7 +68,7 @@ export function budget(
         })
         .parse(input);
       check(
-        state() === "active" && u.at >= reported && u.at <= wall() && u.cents + u.forecast <= 3000,
+        state() !== "stop" && u.at >= reported && u.at <= wall() && u.cents + u.forecast <= 3000,
       );
       db.tx(() => {
         check(Number.isSafeInteger(totals().reads + u.extraReads));

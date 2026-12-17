@@ -102,8 +102,7 @@ export function automation(
   }
   async function dispatch(id: string) {
     check(bound);
-    const m = bound,
-      revision = subscription();
+    const m = bound;
     if (busy || !db.sql.prepare("SELECT 1 FROM jobs WHERE id=? AND state='queued'").get(id)) return;
     busy = true;
     try {
@@ -116,6 +115,7 @@ export function automation(
     } finally {
       busy = false;
     }
+    const revision = subscription();
     await run(
       db,
       id,
@@ -202,8 +202,8 @@ export function automation(
     attach,
     dispatch,
     display,
-    verify: () => {
-      if (bound) current();
+    verify: (slot?: symbol) => {
+      if (bound) current(true, slot);
     },
     attached: () => !!bound,
   };

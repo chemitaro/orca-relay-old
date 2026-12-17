@@ -227,6 +227,7 @@ export async function startB(args: string[], b: Boundary) {
       if (command === "jobs") return db.jobs();
       if (command === "notices") return monitor(db);
       if (command === "drain") return drain();
+      if (command === "usage" && life.state() !== "stop") return quota.usage(data);
       check(active());
       if (command === "arm") {
         check(tools && events);
@@ -238,7 +239,6 @@ export async function startB(args: string[], b: Boundary) {
           .parse(data);
         return quota.reserve(`manual-${p.id}`, p.kind, () => ({ reserved: true }));
       }
-      if (command === "usage") return quota.usage(data);
       if (command === "attach") {
         z.strictObject({ saved: z.literal(true) }).parse(data);
         check(events && tools && connected());
@@ -268,6 +268,17 @@ export async function startB(args: string[], b: Boundary) {
       if (command === "control") return control(z.string().parse(data));
       throw Error("denied");
     }
+    function permitNotification(slot?: symbol) {
+      if (!active(slot) || !bot.attached()) return false;
+      try {
+        bot.verify(slot);
+        return true;
+      } catch {
+        // Remember a failed check even if the next read succeeds before sync.
+        quota.stop();
+        return false;
+      }
+    }
     async function tick() {
       sync();
       if (busy || !enabled()) return;
@@ -281,8 +292,7 @@ export async function startB(args: string[], b: Boundary) {
           const id = String(job.id),
             m = db.delivery(id);
           if (!m) continue;
-          if (m.from === "orca")
-            await deliver(h, id, (slot) => active(slot) && bot.attached(), sync);
+          if (m.from === "orca") await deliver(h, id, permitNotification, sync);
           else await bot.dispatch(id);
         }
       } finally {

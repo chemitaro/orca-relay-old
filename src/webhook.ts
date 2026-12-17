@@ -269,6 +269,8 @@ export class Subscriptions {
       },
       signal,
     );
+    // A received refusal must not turn into a retryable timeout.
+    if (!verification && response.status >= 300 && response.status < 500) return response;
     if (this.db.now() - start >= 10000 || signal.aborted) throw Error("timeout");
     check(!verification || response.body.length <= 4096);
     return response;

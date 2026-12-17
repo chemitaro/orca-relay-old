@@ -238,3 +238,28 @@ for (const fault of [
     if (fault === "result") assert.ok(db.get("orca", id));
   });
 }
+
+test("T-07 renewal completed during show uses the current revision for the reservation", async (t) => {
+  const { db } = fixture(t);
+  let revision = 1,
+    runs = 0;
+  const a = automation(
+    db,
+    () => mapping,
+    async (args) => {
+      if (args[1] === "show") revision++;
+      else runs++;
+      return cli(args);
+    },
+    () => true,
+    (_id, fn) => fn(),
+    () => false,
+    () => {},
+    () => revision,
+  );
+  await a.attach();
+  const { message_id } = db.post("dot", msg);
+  await a.dispatch(message_id);
+  await a.dispatch(message_id);
+  assert.equal(runs, 1);
+});

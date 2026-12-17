@@ -58,37 +58,39 @@ test("T-06 independent receiver checks bytes and each write consumes a slot", as
   assert.equal(used, 5);
 });
 test("T-06 renewal before TLS write keeps the unsent job, permanent outcomes never retry", async (t) => {
-  for (const status of [410, 413, 302, 0]) {
-    const { db, clock } = fixture(t);
-    const { net } = transport();
-    let used = 0;
-    const h = new TrialSubscriptions(
-      db,
-      Buffer.alloc(32),
-      net,
-      () => true,
-      (write) => {
-        used++;
-        write();
-      },
-    );
-    h.arm();
-    await h.subscribe(sub());
-    const { message_id } = db.post("orca", msg);
-    const pending = deliver(h, message_id);
-    await h.subscribe(sub(25));
-    await pending;
-    assert.equal(used, 0);
-    net.send = async (_u, ip, _p, before) => {
-      before(status ? ip : "wrong");
-      return { status, body: Buffer.alloc(0) };
-    };
-    await deliver(h, message_id);
-    clock.ms += 20000;
-    await deliver(h, message_id);
-    assert.equal(used, status ? 1 : 0);
-    assert.equal(!!h.active(), status !== 410);
-  }
+  for (const delay of [0, 10000])
+    for (const status of [410, 413, 302, 0]) {
+      const { db, clock } = fixture(t);
+      const { net } = transport();
+      let used = 0;
+      const h = new TrialSubscriptions(
+        db,
+        Buffer.alloc(32),
+        net,
+        () => true,
+        (write) => {
+          used++;
+          write();
+        },
+      );
+      h.arm();
+      await h.subscribe(sub());
+      const { message_id } = db.post("orca", msg);
+      const pending = deliver(h, message_id);
+      await h.subscribe(sub(25));
+      await pending;
+      assert.equal(used, 0);
+      net.send = async (_u, ip, _p, before) => {
+        before(status ? ip : "wrong");
+        clock.ms += delay;
+        return { status, body: Buffer.alloc(0) };
+      };
+      await deliver(h, message_id);
+      clock.ms += 20000;
+      await deliver(h, message_id);
+      assert.equal(used, status ? 1 : 0);
+      assert.equal(!!h.active(), status !== 410);
+    }
 });
 test("T-06 TLS write starts inside the reserved action", async (t) => {
   const { db } = fixture(t);
