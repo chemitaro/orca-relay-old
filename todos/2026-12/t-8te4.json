@@ -3,9 +3,9 @@
   "id": "t-8te4",
   "title": "orca-relay実証：あなたが手を動かす約2時間の枠の日時を決める",
   "kind": "act",
-  "status": "open",
+  "status": "done",
   "created_at": "2026-12-17T14:46:22Z",
-  "updated_at": "2026-12-17T14:46:22Z",
+  "updated_at": "2026-12-17T15:42:48Z",
   "origin": {
     "by": "human",
     "role": null
@@ -24,7 +24,14 @@
   "links": [],
   "tags": [],
   "subtasks": [],
-  "resolution": null,
+  "resolution": {
+    "at": "2026-12-17T15:42:48Z",
+    "by": "human",
+    "role": null,
+    "choice": null,
+    "note": "本人の決定（12-18 00:42）：明日の朝に実施。具体的な作業手順書をHTMLで用意しておくこと。「明日の朝」は12-18の朝（起床後）と解し、12-18 07:00までに用意する。",
+    "record": null
+  },
   "history": [
     {
       "at": "2026-12-17T14:46:22Z",
@@ -33,6 +40,15 @@
       "action": "added",
       "target": null,
       "note": null,
+      "fields": []
+    },
+    {
+      "at": "2026-12-17T15:42:48Z",
+      "by": "human",
+      "role": null,
+      "action": "done",
+      "target": null,
+      "note": "本人の決定（12-18 00:42）：明日の朝に実施。具体的な作業手順書をHTMLで用意しておくこと。「明日の朝」は12-18の朝（起床後）と解し、12-18 07:00までに用意する。",
       "fields": []
     }
   ]
