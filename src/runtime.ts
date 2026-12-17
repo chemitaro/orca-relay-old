@@ -7,6 +7,7 @@ import { monitor } from "./monitor.ts";
 import { bind, contractSchema, observe, type Runner } from "./orca.ts";
 import { assemble } from "./service.ts";
 import { approval, ref } from "./start.ts";
+import type { Verify } from "./storage.ts";
 import { ensureSubscriptions, type Network, Subscriptions } from "./webhook.ts";
 
 const party = z.strictObject({
@@ -49,7 +50,7 @@ type Boundary = {
   read: () => string;
   credentials: () => string;
   formal?: () => unknown;
-  database: (current: () => Registration) => Ledger;
+  database: (current: () => Registration, verify?: Verify, raw?: string) => Ledger;
   network: Network;
   execute: (path: string) => Runner;
   listen: (port: number, handler: (r: Request) => Promise<Response>) => Promise<() => void>;
@@ -59,17 +60,26 @@ type Boundary = {
 export function inspect(b: Boundary, alive: (pid: number) => boolean) {
   const raw = b.read();
   const cfg = schema.parse(JSON.parse(raw));
-  const db = b.database(() => cfg.registration);
+  const verify: Verify = (sql) => {
+    const rows = sql.prepare("SELECT config,pid FROM trial LIMIT 2").all();
+    check(
+      rows.length === 1 && !sql.prepare("SELECT 1 FROM sqlite_schema WHERE name='owner'").get(),
+    );
+    const { config, pid } = rows[0];
+    check(
+      config === createHash("sha256").update(raw).digest("hex") &&
+        typeof pid === "number" &&
+        Number.isSafeInteger(pid) &&
+        pid > 0 &&
+        pid <= 2147483647 &&
+        alive(pid) === false,
+    );
+    return () => check(alive(pid) === false);
+  };
+  const db = b.database(() => cfg.registration, verify, raw);
   try {
+    verify(db.sql);
     db.tx(() => {
-      const prior = db.sql.prepare("SELECT config,pid FROM trial").get();
-      check(
-        prior &&
-          prior.config === createHash("sha256").update(raw).digest("hex") &&
-          typeof prior.pid === "number" &&
-          prior.pid > 0 &&
-          !alive(prior.pid),
-      );
       ensureSubscriptions(db);
       db.sql.exec(
         "UPDATE trial SET stopped=1;UPDATE jobs SET state='held' WHERE state IN ('queued','sending');UPDATE subscriptions SET state='off',box='',revision=revision+1 WHERE state!='off'",
@@ -143,11 +153,11 @@ export async function launch(b: Boundary) {
       return false;
     }
   };
-  db.sql.exec(
-    "CREATE TABLE IF NOT EXISTS budget(side TEXT PRIMARY KEY,n INTEGER); CREATE TABLE IF NOT EXISTS trial(config TEXT PRIMARY KEY,stopped INTEGER,pid INTEGER)",
-  );
-  const fingerprint = createHash("sha256").update(raw).digest("hex");
   try {
+    db.sql.exec(
+      "CREATE TABLE IF NOT EXISTS budget(side TEXT PRIMARY KEY,n INTEGER); CREATE TABLE IF NOT EXISTS trial(config TEXT PRIMARY KEY,stopped INTEGER,pid INTEGER)",
+    );
+    const fingerprint = createHash("sha256").update(raw).digest("hex");
     db.tx(() => {
       check(!db.sql.prepare("SELECT 1 FROM trial").get());
       ensureSubscriptions(db);

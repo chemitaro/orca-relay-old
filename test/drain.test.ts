@@ -260,3 +260,215 @@ test("T-11 verified inspection opens the original ledger only", (t) => {
   assert.deepEqual(inspection.jobs(), []);
   inspection.stop();
 });
+
+import { chmodSync, copyFileSync, lstatSync, readdirSync, writeFileSync } from "node:fs";
+import { databaseFiles } from "../src/trial.ts";
+
+function snapshot(root: string) {
+  return readdirSync(root)
+    .filter((name) => !name.startsWith("inspect-"))
+    .sort()
+    .map((name) => {
+      const path = `${root}/${name}`;
+      const { dev, ino, birthtimeNs, mode } = lstatSync(path, { bigint: true });
+      return [name, dev, ino, birthtimeNs, mode, readFileSync(path).toString("base64")];
+    });
+}
+
+test("T-17 foreign WAL rejection leaves every original byte and identity intact", (t) => {
+  const root = mkdtempSync("../.workbench/tests/wal-");
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const source = new DatabaseSync(`${root}/source`);
+  source.exec(
+    "PRAGMA journal_mode=WAL; CREATE TABLE unrelated(x); INSERT INTO unrelated VALUES(1)",
+  );
+  for (const name of databaseFiles.slice(0, 3)) {
+    const path = `${root}/${name}`;
+    copyFileSync(`${root}/source${name.slice(databaseFiles[0].length)}`, path);
+    chmodSync(path, 0o600);
+  }
+  source.close();
+  writeFileSync(`${root}/trial.json`, "config", { mode: 0o600 });
+  const before = snapshot(root);
+  const { config } = fixture(t);
+  assert.throws(
+    () =>
+      new Ledger(
+        `${root}/ledger.sqlite3`,
+        () => config,
+        Date.now,
+        (sql) => verifyOwner(sql, "config", () => false),
+      ),
+  );
+  assert.deepEqual(
+    snapshot(root).map((row) => row[0]),
+    before.map((row) => row[0]),
+  );
+  assert.deepEqual(snapshot(root), before);
+});
+
+test("T-17 ambiguous owners and invalid PIDs cannot authorize recovery", (t) => {
+  const { db } = fixture(t);
+  lifecycle(
+    db,
+    "config",
+    () => {},
+    () => {},
+  );
+  const verify = () => verifyOwner(db.sql, "config", () => false);
+  db.sql.exec("INSERT INTO owner SELECT * FROM owner");
+  assert.throws(verify);
+  db.sql.exec("DELETE FROM owner WHERE rowid=2; UPDATE owner SET pid=1.5");
+  assert.throws(verify);
+});
+
+import { renameSync, unlinkSync } from "node:fs";
+import type { TestContext } from "node:test";
+
+function ownedFiles(t: TestContext, wal: boolean) {
+  const root = mkdtempSync("../.workbench/tests/owned-");
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const path = `${root}/ledger.sqlite3`;
+  const { config } = fixture(t);
+  writeFileSync(`${root}/trial.json`, "config", { mode: 0o600 });
+  const identity = (name: string) => {
+    if (["forwarder", "bot", "seal"].includes(name)) return name;
+    const stat = lstatSync(`${root}/${name}`, { bigint: true, throwIfNoEntry: false });
+    if (stat) return [stat.dev, stat.ino, stat.birthtimeNs].join("/");
+  };
+  const seed = new Ledger(
+    `${root}/seed`,
+    () => config,
+    () => 1000,
+  );
+  t.after(() => seed.close());
+  const names = databaseFiles.slice(0, wal ? 3 : 1);
+  for (const name of names) writeFileSync(`${root}/${name}`, "", { mode: 0o600 });
+  lifecycle(
+    seed,
+    "config",
+    () => {},
+    () => {},
+    identity,
+  );
+  seed.post("orca", msg);
+  if (!wal) seed.close();
+  for (const name of names)
+    writeFileSync(
+      `${root}/${name}`,
+      readFileSync(`${root}/seed${name.slice(databaseFiles[0].length)}`),
+    );
+  seed.close();
+  const original = new Map(databaseFiles.map((name) => [name, identity(name)]));
+  const initial = (name: string) => (original.has(name) ? original.get(name) : identity(name));
+  const opened: string[] = [];
+  const open = (alive = (_pid: number) => false, remove?: (path: string) => void) =>
+    new Ledger(
+      path,
+      () => config,
+      Date.now,
+      (sql) => {
+        const recheck = verifyOwner(sql, "config", alive, initial);
+        assert.equal(identity(databaseFiles[0]), initial(databaseFiles[0]));
+        return recheck;
+      },
+      {
+        raw: "config",
+        remove,
+        open(file) {
+          opened.push(file);
+          return new DatabaseSync(file);
+        },
+      },
+    );
+  return { root, path, identity: initial, opened, open, config };
+}
+for (const wal of [false, true])
+  test(`T-17 accepts owned WAL=${wal} only after copy verification`, (t) => {
+    const { open, opened, path, identity, root } = ownedFiles(t, wal);
+    const db = open();
+    assert.equal(opened.length, 2);
+    assert.equal(opened[1], path);
+    assert.equal(existsSync(opened[0]), false);
+    const admin = recover(
+      db,
+      "config",
+      () => false,
+      () => unlinkSync(path),
+      identity,
+    );
+    assert.equal(admin.jobs()[0].state, "held");
+    assert.equal(admin.notices().length, 1);
+    assert.throws(() => admin.withdraw({}));
+    admin.withdraw({
+      subscription: true,
+      tunnel: true,
+      computers: true,
+      credentials: true,
+      finished: true,
+      reconciled: true,
+    });
+    assert.equal(existsSync(path), false);
+    assert.ok(!readdirSync(root).some((n) => n.startsWith("inspect-")));
+  });
+for (const fault of [
+  "alive",
+  "unknown",
+  "revived",
+  "config",
+  "swap",
+  "journal",
+  "missing",
+  "cleanup",
+  "query",
+  "fingerprint",
+  "unsafe",
+]) {
+  test(`T-17 rejects ${fault} before SQLite opens originals`, (t) => {
+    const { root, path, opened, open, config } = ownedFiles(t, true);
+    if (fault === "journal") writeFileSync(path + "-journal", "", { mode: 0o600 });
+    if (fault === "missing") unlinkSync(path);
+    if (fault === "unsafe") chmodSync(path, 0o644);
+    if (fault === "query") {
+      writeFileSync(path, "broken");
+      unlinkSync(path + "-wal");
+    }
+    if (fault === "config") writeFileSync(`${root}/trial.json`, "other");
+    const swap = () => {
+      renameSync(path, path + ".old");
+      writeFileSync(path, readFileSync(path + ".old"), { mode: 0o600 });
+    };
+    if (fault === "fingerprint") {
+      swap();
+    }
+    let before = snapshot(root),
+      calls = 0;
+    assert.throws(
+      () =>
+        open(
+          () => {
+            if (fault === "unknown") throw Error("unknown");
+            if (fault === "swap") {
+              swap();
+              before = snapshot(root);
+            }
+            return fault === "alive" || (fault === "revived" && ++calls === 2);
+          },
+          fault === "cleanup"
+            ? () => {
+                throw Error("busy");
+              }
+            : undefined,
+        ),
+      fault === "cleanup" ? /remaining/ : /./,
+    );
+    assert.ok(!opened.includes(path));
+    assert.deepEqual(snapshot(root), before);
+    assert.equal(
+      readdirSync(root).some((n) => n.startsWith("inspect-")),
+      fault === "cleanup",
+    );
+    assert.throws(() => new Ledger(path, () => config, Date.now));
+    assert.deepEqual(snapshot(root), before);
+  });
+}

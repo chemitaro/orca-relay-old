@@ -71,25 +71,16 @@ async function main(path: string, offline = false) {
   check(resolve(path) === join(root, "trial.json"));
   const file = join(root, "ledger.sqlite3"),
     credentials = join(root, "credentials");
-  const files = [file, `${file}-wal`, `${file}-shm`];
+  const files = databaseFiles.map((name) => join(root, name));
   if (offline) check(existsSync(file));
   const boundary: Parameters<typeof launch>[0] = {
     read: () => privateRead(path),
     credentials: () => privateRead(credentials),
     formal: () => JSON.parse(privateRead(join(root, "formal.json"))),
-    database: (current) => {
-      for (const f of files) {
-        try {
-          const s = lstatSync(f);
-          check(
-            s.isFile() && s.nlink === 1 && s.uid === process.getuid?.() && (s.mode & 0o077) === 0,
-          );
-        } catch (e) {
-          if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
-        }
-      }
+    database: (current, verify, raw) => {
       process.umask(0o077);
-      return new Ledger(file, current, Date.now);
+      check(offline === !!verify);
+      return new Ledger(file, current, Date.now, verify, { raw, exact: false });
     },
     network,
     listen,
@@ -159,8 +150,6 @@ export async function manage(
   }
 }
 
-import { closeSync, openSync } from "node:fs";
-
 import { localCli } from "./automation.ts";
 import { recover, verifyOwner } from "./drain.ts";
 import { registration, startB } from "./p0.ts";
@@ -210,9 +199,15 @@ async function trialMain(args: string[]) {
       () => registration(config),
       Date.now,
       (sql) => {
-        verifyOwner(sql, raw, alive, (name) => initial.get(name));
-        check(files.identity?.(databaseFiles[0]) === initial.get(databaseFiles[0]));
+        const recheck = verifyOwner(sql, raw, alive, (name) => initial.get(name));
+        for (const name of databaseFiles)
+          if (initial.get(name)) check(files.identity?.(name) === initial.get(name));
+        return () => {
+          for (const name of databaseFiles) check(files.identity?.(name) === initial.get(name));
+          recheck();
+        };
       },
+      { raw },
     );
     const admin = recover(
       db,
@@ -234,7 +229,12 @@ async function trialMain(args: string[]) {
           }
         }
       },
-      (name) => (initial.has(name) ? initial.get(name) : files.identity?.(name)),
+      (name) => {
+        const id = files.identity?.(name);
+        if (!initial.has(name)) return id;
+        if (initial.get(name)) check(id === initial.get(name));
+        return initial.get(name);
+      },
     );
     return manage({
       tick: async () => {},
@@ -259,13 +259,15 @@ async function trialMain(args: string[]) {
     execute: localCli,
     database: (r) => {
       check(files.fresh());
-      closeSync(openSync(file, "wx", 0o600));
       return new Ledger(file, () => r, Date.now);
     },
   });
   return manage({ ...app, stop: app.close });
 }
-function closed() {
+function closed(error?: unknown) {
+  if (error instanceof Error && error.message === "remaining: inspection copy")
+    process.stderr.write("remaining: inspection copy\n");
+  else process.stderr.write("check remaining ledger files\n");
   process.stderr.write("closed\n");
   process.exitCode = 1;
 }

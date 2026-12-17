@@ -2,6 +2,7 @@ import { randomBytes } from "node:crypto";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import type { Side } from "./mcp.ts";
 import { type Post, post, tools } from "./schema.ts";
+import { openStorage, type Verify } from "./storage.ts";
 
 type Party = {
   connection: string;
@@ -51,27 +52,30 @@ export class Ledger {
     path: string,
     current: () => Registration,
     now: () => number,
-    verifyExisting?: (sql: DatabaseSync) => void,
+    verifyExisting?: Verify,
+    options?: Parameters<typeof openStorage>[2],
   ) {
-    this.sql = new DatabaseSync(path);
     this.current = current;
     this.now = now;
-    if (verifyExisting) {
-      try {
-        verifyExisting(this.sql);
-      } catch (error) {
-        this.sql.close();
-        throw error;
-      }
-      return;
+    if (path === ":memory:") {
+      check(!verifyExisting);
+      this.sql = new DatabaseSync(path);
+    } else {
+      this.sql = openStorage(path, verifyExisting, options);
+      if (verifyExisting) return;
     }
-    this.sql.exec(`PRAGMA journal_mode=WAL;PRAGMA synchronous=FULL;PRAGMA foreign_keys=ON;PRAGMA busy_timeout=3000;
+    try {
+      this.sql.exec(`PRAGMA journal_mode=WAL;PRAGMA synchronous=FULL;PRAGMA foreign_keys=ON;PRAGMA busy_timeout=3000;
  CREATE TABLE IF NOT EXISTS messages(id TEXT PRIMARY KEY,room TEXT,seq INTEGER,tenant TEXT,producer TEXT,key TEXT,intent TEXT,data TEXT,UNIQUE(room,seq),UNIQUE(tenant,producer,key));
  CREATE TABLE IF NOT EXISTS positions(token TEXT PRIMARY KEY,binding TEXT,seq INTEGER);
  CREATE TABLE IF NOT EXISTS tasks(id TEXT PRIMARY KEY,context TEXT UNIQUE,request TEXT,state TEXT DEFAULT 'queued',generation INTEGER DEFAULT 1,claim TEXT,expires INTEGER,result TEXT);
  CREATE TABLE IF NOT EXISTS answers(parent TEXT PRIMARY KEY,answer TEXT UNIQUE);
  CREATE TABLE IF NOT EXISTS evidence(id TEXT,kind TEXT,at INTEGER,actor TEXT,generation INTEGER);
  CREATE TABLE IF NOT EXISTS sender(key TEXT PRIMARY KEY,data TEXT); CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY REFERENCES messages(id),state TEXT DEFAULT 'queued',reason TEXT);`);
+    } catch (error) {
+      this.close();
+      throw error;
+    }
   }
   close() {
     if (this.sql.isOpen) this.sql.close();

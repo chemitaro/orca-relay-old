@@ -75,13 +75,19 @@ export function verifyOwner(
   alive: (pid: number) => boolean,
   identity?: Identity,
 ) {
-  const owner = sql.prepare("SELECT config,pid FROM owner").get();
+  const owners = sql.prepare("SELECT config,pid FROM owner LIMIT 2").all();
+  check(
+    owners.length === 1 && !sql.prepare("SELECT 1 FROM sqlite_schema WHERE name='trial'").get(),
+  );
+  const owner = owners[0];
   check(
     owner &&
       owner.config === hash(raw) &&
       typeof owner.pid === "number" &&
+      Number.isSafeInteger(owner.pid) &&
       owner.pid > 0 &&
-      !alive(owner.pid),
+      owner.pid <= 2147483647 &&
+      alive(owner.pid) === false,
   );
 
   if (identity) {
@@ -95,6 +101,8 @@ export function verifyOwner(
         );
     }
   }
+  const pid = owner.pid;
+  return () => check(alive(pid) === false);
 }
 export function recover(
   db: Ledger,

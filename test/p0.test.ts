@@ -3,6 +3,7 @@ import test, { type TestContext } from "node:test";
 import { bridge, localHost } from "../src/bridge.ts";
 import { Ledger, type Registration } from "../src/ledger.ts";
 import { startB } from "../src/p0.ts";
+import { fixtureCheck } from "./fixture.ts";
 import { sub, transport, unsub } from "./hooks.ts";
 import { cli, mapping } from "./raw.ts";
 import { files, now, sample } from "./trial.ts";
@@ -396,6 +397,7 @@ test("T-12 offline cleanup after a real SQLite trial, no second launch", async (
         `${root}/ledger.sqlite3`,
         () => r,
         () => now,
+        fixtureCheck(`${root}/ledger.sqlite3`),
       );
   const b = {
     files: () => f,
@@ -619,6 +621,7 @@ test("T-12 launch refuses credentials replaced while opening the database", asyn
       `${root}/data`,
       () => registration(schema.parse(sample)),
       () => now,
+      fixtureCheck(`${root}/data`),
     );
   const identity = (name: string) => (name === "bot" && swapped ? "other" : name);
   await assert.rejects(

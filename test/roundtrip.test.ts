@@ -515,3 +515,46 @@ test("T-11 inspect interrupted initialization before subscription schema", async
   view.withdraw(true);
   assert.ok(removed());
 });
+
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
+import { Ledger, type Registration } from "../src/ledger.ts";
+import type { Verify } from "../src/storage.ts";
+
+test("T-17 legacy launch and inspect share exclusive creation and copy inspection", async (t) => {
+  const { boundary } = await trial(t);
+  const root = mkdtempSync("../.workbench/tests/legacy-");
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const path = root + "/ledger.sqlite3",
+    raw = boundary.read();
+  writeFileSync(root + "/trial.json", raw, { mode: 0o600 });
+  const opened: string[] = [];
+  const b = {
+    ...boundary,
+    database: (current: () => Registration, verify?: Verify, config?: string) =>
+      new Ledger(path, current, boundary.now, verify, {
+        raw: config,
+        exact: false,
+        open(name) {
+          opened.push(name);
+          return new DatabaseSync(name);
+        },
+      }),
+  };
+  const app = await launch(b);
+  app.stop();
+  app.withdraw(true);
+  const snapshot = () =>
+    readdirSync(root)
+      .sort()
+      .map((name) => readFileSync(root + "/" + name));
+  const before = snapshot();
+  await assert.rejects(launch(b));
+  assert.throws(() => runtime.inspect(b, () => true));
+  assert.equal(opened.filter((name) => name === path).length, 1);
+  assert.deepEqual(snapshot(), before);
+  const view = runtime.inspect(b, () => false);
+  assert.deepEqual(view.admin("jobs"), []);
+  view.withdraw(true);
+  assert.equal(opened.filter((name) => name === path).length, 2);
+});
