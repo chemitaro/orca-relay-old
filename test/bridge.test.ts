@@ -62,3 +62,25 @@ test("T-04 closed on oversized, malformed, expired, redirect, secret or mismatch
     ),
   );
 });
+
+test("T-19 a closed Bot port terminates forwarding without replay", async () => {
+  const seen: number[] = [];
+  const output: string[] = [];
+  assert.equal(
+    await bridge(
+      files(),
+      [Buffer.from([line(1), line(2), line(3), ""].join("\n"))],
+      async (r) => {
+        const { id } = await r.json();
+        seen.push(id);
+        if (id === 2) throw Error("closed");
+        return reply(id);
+      },
+      (s) => output.push(s),
+      () => now,
+    ),
+    false,
+  );
+  assert.deepEqual(seen, [1, 2]);
+  assert.equal(output.length, 1);
+});

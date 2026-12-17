@@ -558,3 +558,41 @@ test("T-17 legacy launch and inspect share exclusive creation and copy inspectio
   view.withdraw(true);
   assert.equal(opened.filter((name) => name === path).length, 2);
 });
+
+import { lifecycle } from "../src/drain.ts";
+
+test("T-19 legacy inspect cannot adopt a b ledger", async (t) => {
+  const { boundary, config } = await trial(t);
+  const root = mkdtempSync("../.workbench/tests/mixed-");
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const path = `${root}/ledger.sqlite3`,
+    raw = boundary.read();
+  writeFileSync(`${root}/trial.json`, raw, { mode: 0o600 });
+  const db = new Ledger(path, () => config, boundary.now);
+  lifecycle(
+    db,
+    raw,
+    () => {},
+    () => {},
+  );
+  db.close();
+  const before = readFileSync(path);
+  const opened: string[] = [];
+  const b = {
+    ...boundary,
+    database: (current: () => Registration, verify?: Verify) =>
+      new Ledger(path, current, boundary.now, verify, {
+        raw,
+        exact: false,
+        open(name) {
+          opened.push(name);
+          return new DatabaseSync(name);
+        },
+      }),
+  };
+  await assert.rejects(launch(b));
+  assert.throws(() => runtime.inspect(b, () => false));
+  assert.equal(opened.includes(path), false);
+  assert.deepEqual(readFileSync(path), before);
+  assert.deepEqual(readdirSync(root).sort(), ["ledger.sqlite3", "trial.json"]);
+});

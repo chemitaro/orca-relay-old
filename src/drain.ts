@@ -37,17 +37,20 @@ export function lifecycle(
   function drain() {
     if (phase !== "active") return;
     phase = "drain";
-    closeBot();
-    quarantine(db);
+    try {
+      closeBot();
+      quarantine(db);
+    } catch (error) {
+      phase = "stop";
+      closeDot();
+      throw error;
+    }
   }
   function stop() {
     if (phase === "stop") return;
-    try {
-      drain();
-    } finally {
-      phase = "stop";
-      closeDot();
-    }
+    drain();
+    phase = "stop";
+    closeDot();
   }
   function claimAttachment(id: string | undefined) {
     if (identity) {

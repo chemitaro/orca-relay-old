@@ -12,6 +12,10 @@ import { invokeTool } from "./service.ts";
 import { type Files, prepare, type Trial } from "./trial.ts";
 import { type Network, TrialSubscriptions } from "./webhook.ts";
 
+const outgoing = new WeakMap<Response, () => boolean>();
+export function mayReply(response: Response) {
+  return outgoing.get(response)?.() ?? true;
+}
 type Boundary = {
   files: (path: string) => Files;
   now: () => number;
@@ -62,7 +66,11 @@ export async function startB(args: string[], b: Boundary) {
       db,
       trial.raw,
       () => closeBot?.(),
-      () => closeDot?.(finalReply),
+      () => {
+        const close = closeDot;
+        closeDot = undefined;
+        close?.(finalReply);
+      },
       files.identity
         ? (name) => {
             const id = files.identity?.(name);
@@ -113,6 +121,7 @@ export async function startB(args: string[], b: Boundary) {
       () => active() && h.row()?.state === "checking",
       invalidate,
       () => h.row()?.revision,
+      sync,
     );
     const enabled = () => !!closeBot && connected() && bot.attached();
     const control = restrict(db, enabled);
@@ -152,8 +161,7 @@ export async function startB(args: string[], b: Boundary) {
       sync();
       const denied = () => new Response(null, { status: 503 });
       if (life.state() === "stop" || (side === "orca" && !enabled())) return denied();
-      let unsubscribe = false,
-        subscribe = false,
+      let subscribe = false,
         drainAllowed = false;
       const response = await handle(
         side,
@@ -164,7 +172,6 @@ export async function startB(args: string[], b: Boundary) {
           if (method === "events/unsubscribe") {
             check(h.row());
             const out = h.unsubscribe(args);
-            unsubscribe = true;
             drain();
             return out;
           }
@@ -182,20 +189,25 @@ export async function startB(args: string[], b: Boundary) {
           return active() || (life.state() === "drain" && drainAllowed);
         },
       );
-      if (side === "dot" && response.status === 200 && active()) {
-        const msg = await response.clone().json();
-        if (msg.result?.tools?.length === 5) tools = true;
-        if (msg.result?.events?.length === 1) events = true;
-      }
       const failed = subscribe && h.row()?.state === "off" && active();
       if (failed) finalReply = r;
       sync();
       if (failed) return response;
-      if (
-        life.state() === "stop" ||
-        (!unsubscribe && response.ok && life.state() === "drain" && !drainAllowed)
-      )
-        return denied();
+      function permitted() {
+        if (closing) return false;
+        sync();
+        return life.state() === "active" || (life.state() === "drain" && drainAllowed);
+      }
+      if (side === "dot" && response.status === 200 && active()) {
+        const msg = await response.clone().json();
+        if (!permitted()) return denied();
+        if (msg.result?.tools?.length === 5) tools = true;
+        if (msg.result?.events?.length === 1) events = true;
+      }
+      if (response.ok) {
+        if (!permitted()) return denied();
+        outgoing.set(response, permitted);
+      }
       return response;
     }
     async function admin(command: string, data?: unknown) {
@@ -269,7 +281,8 @@ export async function startB(args: string[], b: Boundary) {
           const id = String(job.id),
             m = db.delivery(id);
           if (!m) continue;
-          if (m.from === "orca") await deliver(h, id, (slot) => active(slot) && bot.attached());
+          if (m.from === "orca")
+            await deliver(h, id, (slot) => active(slot) && bot.attached(), sync);
           else await bot.dispatch(id);
         }
       } finally {
@@ -293,8 +306,11 @@ export async function startB(args: string[], b: Boundary) {
       close() {
         if (!closing) {
           closing = true;
-          stop();
-          if (!pending) db.close();
+          try {
+            stop();
+          } finally {
+            if (!pending) db.close();
+          }
         }
       },
     };

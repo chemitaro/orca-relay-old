@@ -24,6 +24,14 @@ export function asRequest(
     body: req.method === "POST" ? new Uint8Array(bytes) : undefined,
   });
 }
+export async function sendResponse(
+  response: Response,
+  write: (status: number, headers: Headers, body: Buffer) => void,
+) {
+  const body = Buffer.from(await response.arrayBuffer());
+  if (!mayReply(response)) return write(503, new Headers(), Buffer.alloc(0));
+  write(response.status, response.headers, body);
+}
 async function listen(port: number, handle: (request: Request) => Promise<Response>) {
   const host = [127, 0, 0, 1].join(".");
   const sockets = new Set<import("node:net").Socket>();
@@ -43,9 +51,9 @@ async function listen(port: number, handle: (request: Request) => Promise<Respon
       const request = asRequest(req, Buffer.concat(chunks));
       requests.set(request, res);
       const response = await handle(request);
-      res
-        .writeHead(response.status, Object.fromEntries(response.headers))
-        .end(Buffer.from(await response.arrayBuffer()));
+      await sendResponse(response, (status, headers, body) =>
+        res.writeHead(status, Object.fromEntries(headers)).end(body),
+      );
     } catch {
       res.writeHead(400).end();
     }
@@ -64,6 +72,42 @@ async function listen(port: number, handle: (request: Request) => Promise<Respon
   };
 }
 
+export function legacyRemoval(root: string) {
+  return removal(
+    root,
+    ["credentials", "formal.json", ...databaseFiles.slice(1), databaseFiles[0]],
+    false,
+  );
+}
+export function removal(root: string, names: string[], exact = true) {
+  function identity(name: string) {
+    const s = lstatSync(join(root, name), { bigint: true, throwIfNoEntry: false });
+    if (!s) return;
+    check(s.isFile() && s.nlink === 1n && Number(s.uid) === process.getuid?.());
+    check(exact ? (s.mode & 0o7777n) === 0o600n : (s.mode & 0o077n) === 0n);
+    return [s.dev, s.ino, s.birthtimeNs].join("/");
+  }
+  const original = new Map(names.map((name) => [name, identity(name)]));
+  function present(name: string) {
+    const current = identity(name);
+    if (!current) return false;
+    check(current === original.get(name));
+    return true;
+  }
+  return () => {
+    for (const name of names) present(name);
+    for (const name of names) {
+      if (!present(name)) continue;
+      try {
+        unlinkSync(join(root, name));
+        check(!identity(name));
+      } catch {
+        process.stderr.write(`remaining: ${name} and subsequent files\n`);
+        throw Error("denied");
+      }
+    }
+  };
+}
 async function main(path: string, offline = false) {
   // Tests only use launch with injected boundaries.
   check(!process.permission || (process.permission.has("net") && process.permission.has("child")));
@@ -71,7 +115,7 @@ async function main(path: string, offline = false) {
   check(resolve(path) === join(root, "trial.json"));
   const file = join(root, "ledger.sqlite3"),
     credentials = join(root, "credentials");
-  const files = databaseFiles.map((name) => join(root, name));
+  let remove: (() => void) | undefined;
   if (offline) check(existsSync(file));
   const boundary: Parameters<typeof launch>[0] = {
     read: () => privateRead(path),
@@ -80,17 +124,22 @@ async function main(path: string, offline = false) {
     database: (current, verify, raw) => {
       process.umask(0o077);
       check(offline === !!verify);
-      return new Ledger(file, current, Date.now, verify, { raw, exact: false });
+      const db = new Ledger(file, current, Date.now, verify, { raw, exact: false });
+      try {
+        remove = legacyRemoval(root);
+        return db;
+      } catch (error) {
+        db.close();
+        throw error;
+      }
     },
     network,
     listen,
     execute: runner,
     now: Date.now,
     withdraw: () => {
-      for (const f of [credentials, join(root, "formal.json"), ...files]) {
-        if (existsSync(f)) unlinkSync(f);
-        check(!existsSync(f));
-      }
+      check(remove);
+      remove();
     },
   };
   const app = offline
@@ -110,6 +159,7 @@ type App = {
   stop: () => void;
   admin: (command: string, data: unknown) => unknown;
   withdraw?: (confirmed: boolean) => void;
+  stopOnEnd?: boolean;
 };
 export async function manage(
   app: App,
@@ -120,15 +170,20 @@ export async function manage(
 ) {
   const timer = setInterval(() => void app.tick().catch(stop), 1000);
   const lines = createInterface({ input, terminal: false });
+  let stopped = false;
   function stop() {
+    if (stopped) return;
+    stopped = true;
     clearInterval(timer);
     app.stop();
     lines.close();
   }
+  if (app.stopOnEnd) input.once("end", stop);
   process.once("SIGINT", stop);
   process.once("SIGTERM", stop);
   try {
     for await (const line of lines) {
+      if (stopped) break;
       try {
         const { command, data } = JSON.parse(line);
         if (command === "withdraw" && app.withdraw) {
@@ -144,6 +199,7 @@ export async function manage(
       }
     }
   } finally {
+    input.off("end", stop);
     process.off("SIGINT", stop);
     process.off("SIGTERM", stop);
     stop();
@@ -152,7 +208,7 @@ export async function manage(
 
 import { localCli } from "./automation.ts";
 import { recover, verifyOwner } from "./drain.ts";
-import { registration, startB } from "./p0.ts";
+import { mayReply, registration, startB } from "./p0.ts";
 import { databaseFiles, preflight, privateFiles, schema } from "./trial.ts";
 
 async function trialMain(args: string[]) {
@@ -172,20 +228,9 @@ async function trialMain(args: string[]) {
       ...databaseFiles.slice(1),
       databaseFiles[0],
     ];
-    function safe(name: string) {
-      const s = lstatSync(join(root, name), { throwIfNoEntry: false });
-      if (s)
-        check(
-          s.isFile() &&
-            s.nlink === 1 &&
-            s.uid === process.getuid?.() &&
-            (s.mode & 0o7777) === 0o600,
-        );
-      return s;
-    }
-    const original = names.map(safe);
+    const remove = removal(root, names);
     const initial = new Map(databaseFiles.map((name) => [name, files.identity?.(name)]));
-    check(original.at(-1));
+    check(initial.get(databaseFiles[0]));
     const alive = (pid: number) => {
       try {
         process.kill(pid, 0);
@@ -215,19 +260,7 @@ async function trialMain(args: string[]) {
       alive,
       () => {
         check(privateFiles(args[1]).read("trial.json") === raw);
-        for (const [i, name] of names.entries()) {
-          try {
-            const current = safe(name);
-            if (current) {
-              check(current.ino === original[i]?.ino && current.dev === original[i]?.dev);
-              unlinkSync(join(root, name));
-              check(!safe(name));
-            }
-          } catch {
-            process.stderr.write(`remaining: ${name} and subsequent files\n`);
-            throw Error("denied");
-          }
-        }
+        remove();
       },
       (name) => {
         const id = files.identity?.(name);
@@ -262,7 +295,7 @@ async function trialMain(args: string[]) {
       return new Ledger(file, () => r, Date.now);
     },
   });
-  return manage({ ...app, stop: app.close });
+  return manage({ ...app, stop: app.close, stopOnEnd: true });
 }
 function closed(error?: unknown) {
   if (error instanceof Error && error.message === "remaining: inspection copy")

@@ -108,6 +108,7 @@ export async function run(
   read: () => unknown,
   execute: Runner,
   verify: () => unknown = () => null,
+  resume: () => void = () => {},
 ) {
   db.sql.exec(
     "CREATE TABLE IF NOT EXISTS effects(key TEXT PRIMARY KEY,id TEXT UNIQUE,at INTEGER,admission TEXT)",
@@ -137,7 +138,12 @@ export async function run(
   try {
     check(db.valid(m) && JSON.stringify(authorized(m, read())) === JSON.stringify(c));
     check(action(db, m, c, verify).key === command.key);
-    const admission = ref.parse(await execute(command.args, command.body));
+    let admission: string;
+    try {
+      admission = ref.parse(await execute(command.args, command.body));
+    } finally {
+      resume();
+    }
     db.tx(() => {
       db.sql.prepare("UPDATE effects SET admission=? WHERE id=?").run(admission, id);
       if (!db.sql.prepare("SELECT 1 FROM jobs WHERE id=? AND state='sending'").get(id)) return;

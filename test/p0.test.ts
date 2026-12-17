@@ -19,6 +19,7 @@ async function setup(t: TestContext, reads = 0) {
     JSON.stringify({ ...mapping, trial: sample.context, range: sample.range }),
   );
   let preserved: Request | undefined;
+  const handlers = new Map<number, (r: Request) => Promise<Response>>();
   const ports = new Map<number, (r: Request) => Promise<Response>>();
   const app = await startB(["--enable-b", "trial.json"], {
     files: () => f,
@@ -37,6 +38,7 @@ async function setup(t: TestContext, reads = 0) {
     },
     listen: async (port: number, handler: (r: Request) => Promise<Response>) => {
       if (port === sample.botPort) await raw.listening();
+      handlers.set(port, handler);
       ports.set(port, async (r) =>
         handler(
           asRequest(
@@ -77,6 +79,7 @@ async function setup(t: TestContext, reads = 0) {
     preserved: () => preserved,
     raw,
     ports,
+    handlers,
     dot,
     commands,
     calls,
@@ -360,7 +363,7 @@ test("T-12 revoked, expired and changed attach data close the trial", async (t) 
   }
 });
 
-import { asRequest } from "../src/main.ts";
+import { asRequest, sendResponse } from "../src/main.ts";
 
 test("T-12 HTTP conversion refuses duplicate credentials", () => {
   assert.throws(() =>
@@ -751,3 +754,248 @@ test("T-18 the last run starts once and stops before its reply", async (t) => {
   const jobs = await app.admin("jobs");
   assert.ok(Array.isArray(jobs) && "state" in jobs[1] && jobs[1].state === "held");
 });
+
+for (const phase of ["drain", "stop", "cutoff"])
+  for (const failed of [false, true]) {
+    test(`T-19 notification reply after ${phase} failed=${failed}`, async (t) => {
+      const { app, tool, net, advance, ports, dot } = await active(t);
+      await tool("orca", "post_message", {
+        context_ref,
+        kind: "request",
+        client_msg_id: "late",
+        text: "test",
+      });
+      let writes = 0;
+      net.send = async (_url, ip, p, before) => {
+        before(ip, () => writes++);
+        if (phase === "cutoff") advance(sample.end - now - 600000);
+        else await app.admin(phase);
+        if (failed) throw Error("late");
+        return { status: 200, body: p.body };
+      };
+      await app.tick();
+      await app.tick();
+      const jobs = await app.admin("jobs");
+      assert.ok(Array.isArray(jobs) && "state" in jobs[0]);
+      assert.equal(jobs[0].state, "held");
+      assert.equal(writes, 1);
+      assert.equal(ports.size, phase === "stop" ? 0 : 1);
+      if (phase !== "stop")
+        assert.deepEqual(
+          (await (await dot("events/unsubscribe", { ...unsub, arguments: { context_ref } })).json())
+            .result,
+          {},
+        );
+    });
+  }
+
+for (const failed of [false, true])
+  test(`T-19 run returns across cutoff failed=${failed}`, async (t) => {
+    const { app, tool, raw, advance, ports, commands } = await active(t);
+    const request = await tool("orca", "post_message", {
+      context_ref,
+      kind: "request",
+      client_msg_id: "first",
+      text: "test",
+    });
+    await app.tick();
+    const data = await tool("dot", "get_message", { message_id: request.message_id });
+    const work = { task_ref: data.task_ref, processing_generation: 1 };
+    const { claim_ref } = await tool("dot", "claim_task", {
+      ...work,
+      message_id: request.message_id,
+    });
+    await tool("dot", "post_message", {
+      ...work,
+      claim_ref,
+      context_ref,
+      kind: "progress",
+      client_msg_id: "second",
+      text: "start",
+      reply_ref: data.reply_via.reply_ref,
+    });
+    raw.execute = async (args) => {
+      if (args[1] === "run") {
+        await Promise.resolve();
+        advance(sample.end - now - 600000);
+        if (failed) throw Error("late");
+      }
+      return cli(args);
+    };
+    await app.tick();
+    await app.tick();
+    assert.deepEqual(commands, ["show", "show", "run"]);
+    const jobs = await app.admin("jobs");
+    assert.ok(Array.isArray(jobs) && "state" in jobs[1]);
+    assert.equal(jobs[1].state, "held");
+    assert.deepEqual([...ports.keys()], [sample.dotPort]);
+  });
+
+for (const phase of ["drain", "stop"]) {
+  test(`T-19 outgoing HTTP response checks ${phase} after reading bytes`, async (t) => {
+    const { app, dot } = await active(t);
+    const response = await dot("tools/list");
+    let status = 0,
+      size = 0;
+    const pending = sendResponse(response, (code, _headers, body) => {
+      status = code;
+      size = body.length;
+    });
+    await app.admin(phase);
+    await pending;
+    assert.equal(status, 503);
+    assert.equal(size, 0);
+    if (phase === "drain") {
+      const ping = await dot("ping");
+      await sendResponse(ping, (code) => assert.equal(code, 200));
+    }
+  });
+  for (const renewal of [false, true])
+    for (const failure of [false, true]) {
+      test(`T-19 challenge ${phase} renewal=${renewal} failure=${failure}`, async (t) => {
+        const { app, dot, net, ports } = renewal ? await active(t) : await setup(t);
+        if (!renewal) {
+          await dot("tools/list");
+          await dot("events/list");
+          await app.admin("arm");
+        }
+        net.send = async (_u, ip, p, before) => {
+          before(ip);
+          await app.admin(phase);
+          if (failure) throw Error("late");
+          return { status: 200, body: p.body };
+        };
+        const response = await dot("events/subscribe", { ...sub(25), arguments: { context_ref } });
+        assert.equal(response.status, 503);
+        const status = await app.admin("status");
+        assert.ok(status && typeof status === "object" && "subscription" in status);
+        assert.equal(status.subscription, "off");
+        assert.equal(ports.size, phase === "drain" ? 1 : 0);
+        if (phase === "drain")
+          assert.deepEqual(
+            (
+              await (
+                await dot("events/unsubscribe", { ...unsub, arguments: { context_ref } })
+              ).json()
+            ).result,
+            {},
+          );
+      });
+    }
+}
+
+for (const phase of ["drain", "stop"])
+  test(`T-19 pending request body cannot admit business after ${phase}`, async (t) => {
+    const { app, handlers, f } = await active(t);
+    const host = localHost(sample.dotPort);
+    const r = new Request(`http://${host}/mcp`, {
+      method: "POST",
+      headers: {
+        host,
+        "content-type": "application/json",
+        "x-relay-forwarder": f.read("forwarder"),
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+    });
+    const bytes = await r.arrayBuffer();
+    const gate = Promise.withResolvers<ArrayBuffer>();
+    r.arrayBuffer = () => gate.promise;
+    const pending = handlers.get(sample.dotPort)?.(r);
+    assert.ok(pending);
+    await app.admin(phase);
+    gate.resolve(bytes);
+    assert.equal((await pending).ok, false);
+  });
+
+test("T-19 first Dot listen crossing deadline closes exactly once", async () => {
+  let ms = now,
+    closes = 0;
+  const f = files();
+  const app = startB(["--enable-b", "trial.json"], {
+    files: () => f,
+    now: () => ms,
+    mono: () => ms - now,
+    network: transport().net,
+    database: (r) =>
+      new Ledger(
+        ":memory:",
+        () => r,
+        () => ms,
+      ),
+    execute: () => async (args) => cli(args),
+    listen: async () => {
+      ms = sample.end;
+      return () => {
+        closes++;
+      };
+    },
+  });
+  await assert.rejects(app);
+  assert.equal(closes, 1);
+});
+
+for (const phase of ["drain", "stop"])
+  for (const stage of ["dns", "tls"])
+    for (const renewal of [true, false]) {
+      test(`T-19 ${phase} during ${stage} prevents challenge write renewal=${renewal}`, async (t) => {
+        const { app, net, dot, ports, calls } = renewal ? await active(t) : await setup(t);
+        if (!renewal) {
+          await dot("tools/list");
+          await dot("events/list");
+          await app.admin("arm");
+        }
+        const count = calls.length;
+        const resolve = net.resolve,
+          send = net.send;
+        if (stage === "dns")
+          net.resolve = async (host) => {
+            await app.admin(phase);
+            return resolve(host);
+          };
+        else
+          net.send = async (...args) => {
+            await app.admin(phase);
+            return send(...args);
+          };
+        const res = await dot("events/subscribe", { ...sub(25), arguments: { context_ref } });
+        assert.equal(res.ok, false);
+        assert.equal(calls.length, count);
+        assert.equal(ports.size, phase === "drain" ? 1 : 0);
+      });
+    }
+
+for (const phase of ["drain", "stop"])
+  for (const stage of ["dns", "tls", "retry"]) {
+    test(`T-19 notification ${phase} during ${stage} prevents later writes`, async (t) => {
+      const { app, tool, net, calls, advance, ports } = await active(t);
+      await tool("orca", "post_message", {
+        context_ref,
+        kind: "request",
+        client_msg_id: "first",
+        text: "test",
+      });
+      const count = calls.length,
+        resolve = net.resolve,
+        send = net.send;
+      if (stage === "dns")
+        net.resolve = async (host) => {
+          await app.admin(phase);
+          return resolve(host);
+        };
+      if (stage === "tls")
+        net.send = async (...args) => {
+          await app.admin(phase);
+          return send(...args);
+        };
+      if (stage === "retry")
+        net.send = async (...args) => ({ ...(await send(...args)), status: 503 });
+      await app.tick();
+      if (stage === "retry") await app.admin(phase);
+      advance(5000);
+      await app.tick();
+      assert.equal(calls.length, count + Number(stage === "retry"));
+      const jobs = await app.admin("jobs");
+      assert.ok(Array.isArray(jobs) && "state" in jobs[0] && jobs[0].state === "held");
+      assert.equal(ports.size, phase === "drain" ? 1 : 0);
+    });
+  }

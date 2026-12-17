@@ -6,6 +6,7 @@ export async function deliver(
   h: Subscriptions,
   id: string,
   allow: (slot?: symbol) => boolean = () => true,
+  resume: () => void = () => {},
 ) {
   const { db } = h;
   const state = (value: string, reason: string | null = null) =>
@@ -66,6 +67,7 @@ export async function deliver(
         ? 408
         : 0;
   }
+  resume();
   db.tx(() => {
     db.sql.prepare("UPDATE attempts SET status=? WHERE id=? AND n=?").run(status, id, n);
     if (trial) {

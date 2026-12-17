@@ -472,3 +472,127 @@ for (const fault of [
     assert.deepEqual(snapshot(root), before);
   });
 }
+
+test("T-19 quarantine failure closes both ports permanently", (t) => {
+  const { db } = fixture(t);
+  let bot = 0,
+    dot = 0;
+  const life = lifecycle(
+    db,
+    "config",
+    () => bot++,
+    () => dot++,
+  );
+  db.sql.exec("DROP TABLE jobs");
+  assert.throws(() => life.drain());
+  assert.equal(life.state(), "stop");
+  life.stop();
+  assert.deepEqual([bot, dot], [1, 1]);
+});
+
+import { legacyRemoval } from "../src/main.ts";
+
+test("T-19 legacy withdrawal refuses replaced or newly appeared files before deletion", (t) => {
+  for (const changed of ["ledger.sqlite3", "credentials", "ledger.sqlite3-journal", "none"]) {
+    const root = mkdtempSync("../.workbench/tests/remove-");
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    for (const name of ["credentials", "ledger.sqlite3"])
+      writeFileSync(`${root}/${name}`, "original", { mode: 0o600 });
+    const remove = legacyRemoval(root);
+    if (changed === "none") {
+      remove();
+      assert.deepEqual(readdirSync(root), []);
+    } else {
+      const path = `${root}/${changed}`;
+      if (existsSync(path)) renameSync(path, path + ".old");
+      writeFileSync(path, "replacement", { mode: 0o600 });
+      const before = snapshot(root);
+      assert.throws(remove);
+      assert.deepEqual(snapshot(root), before);
+    }
+  }
+});
+
+import { removal } from "../src/main.ts";
+
+test("T-19 fresh launch rejects every sidecar alone and b removal rechecks the set", (t) => {
+  const { config } = fixture(t);
+  for (const name of databaseFiles.slice(1)) {
+    const root = mkdtempSync("../.workbench/tests/sidecar-");
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    writeFileSync(`${root}/${name}`, "foreign", { mode: 0o600 });
+    const before = snapshot(root);
+    assert.throws(() => new Ledger(`${root}/ledger.sqlite3`, () => config, Date.now));
+    assert.deepEqual(snapshot(root), before);
+    const remove = removal(root, databaseFiles);
+    writeFileSync(`${root}/ledger.sqlite3`, "later", { mode: 0o600 });
+    const after = snapshot(root);
+    assert.throws(remove);
+    assert.deepEqual(snapshot(root), after);
+  }
+});
+
+test("T-19 WAL without SHM is recoverable, missing owner WAL is rejected", (t) => {
+  for (const missing of ["-shm", "-wal"]) {
+    const { root, path, opened, config } = ownedFiles(t, true);
+    unlinkSync(path + missing);
+    const before = snapshot(root);
+    const ids = new Map(
+      databaseFiles.map((name) => {
+        const s = lstatSync(`${root}/${name}`, { bigint: true, throwIfNoEntry: false });
+        return [name, s ? [s.dev, s.ino, s.birthtimeNs].join("/") : undefined];
+      }),
+    );
+    const open = () =>
+      new Ledger(
+        path,
+        () => config,
+        Date.now,
+        (sql) =>
+          verifyOwner(
+            sql,
+            "config",
+            () => false,
+            (name) => ids.get(name),
+          ),
+        {
+          raw: "config",
+          open(name) {
+            opened.push(name);
+            return new DatabaseSync(name);
+          },
+        },
+      );
+    if (missing === "-wal") {
+      assert.throws(open);
+      assert.deepEqual(snapshot(root), before);
+      assert.ok(!opened.includes(path));
+    } else {
+      const db = open();
+      assert.equal(db.jobs().length, 1);
+      db.close();
+    }
+  }
+});
+test("T-19 failure on accepted connection closes it and leaves the ledger for inspection", (t) => {
+  const { path, config } = ownedFiles(t, false);
+  let accepted: DatabaseSync | undefined;
+  const open = () =>
+    new Ledger(
+      path,
+      () => config,
+      Date.now,
+      (sql) => verifyOwner(sql, "config", () => !!accepted),
+      {
+        raw: "config",
+        open(name) {
+          const sql = new DatabaseSync(name);
+          if (name === path) accepted = sql;
+          return sql;
+        },
+      },
+    );
+  assert.throws(open, /remaining/);
+  assert.equal(accepted?.isOpen, false);
+  assert.ok(existsSync(path));
+});

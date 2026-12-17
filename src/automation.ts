@@ -41,6 +41,7 @@ export function automation(
   renewing = () => false,
   invalidate: () => void = () => {},
   subscription: () => unknown = () => undefined,
+  resume: () => void = () => {},
 ) {
   const r = db.current();
   let bound: Mapping | undefined,
@@ -166,6 +167,8 @@ export function automation(
           return ref.parse(runId);
         });
       },
+      undefined,
+      resume,
     );
   }
   function display(input: unknown) {
