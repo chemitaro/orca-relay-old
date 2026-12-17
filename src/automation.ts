@@ -90,6 +90,7 @@ export function automation(
     try {
       const m = current();
       await show(m);
+      check(JSON.stringify(current()) === JSON.stringify(m));
       db.sql.exec("CREATE TABLE attachment(data TEXT)");
       db.sql.prepare("INSERT INTO attachment VALUES(?)").run(JSON.stringify(m));
       bound = m;

@@ -93,6 +93,10 @@ export async function startB(args: string[], b: Boundary) {
       busy = false,
       closing = false;
     const connected = () => active() && !!h.active();
+    function invalidate() {
+      sync();
+      if (life.state() === "active") stop();
+    }
     const bot = automation(
       db,
       () => JSON.parse(files.read("attach.json")),
@@ -100,12 +104,9 @@ export async function startB(args: string[], b: Boundary) {
       connected,
       (id, fn) => quota.reserve(id, "run", fn),
       () => active() && h.row()?.state === "checking",
-      () => {
-        sync();
-        if (life.state() === "active") stop();
-      },
+      invalidate,
     );
-    const enabled = () => connected() && bot.attached();
+    const enabled = () => !!closeBot && connected() && bot.attached();
     const control = restrict(db, enabled);
     function stop() {
       quota.stop();
@@ -201,7 +202,7 @@ export async function startB(args: string[], b: Boundary) {
           phase: life.state(),
           pending: pending - 1,
           subscription: h.row()?.state ?? "none",
-          attached: bot.attached(),
+          attached: enabled(),
         };
       if (command === "jobs") return db.jobs();
       if (command === "notices") return monitor(db);
@@ -224,15 +225,21 @@ export async function startB(args: string[], b: Boundary) {
         try {
           const attachment = files.identity?.("attach.json");
           await bot.attach();
+          sync();
+          check(connected());
           life.claimAttachment(attachment);
-          closeBot = await b.listen(c.botPort, (r) => track(() => http("orca", r)));
-          if (!enabled()) {
-            closeBot();
-            stop();
-            throw Error("denied");
+          sync();
+          check(connected());
+          const close = await b.listen(c.botPort, (r) => track(() => http("orca", r)));
+          try {
+            sync();
+            check(connected());
+            closeBot = close;
+          } finally {
+            if (!closeBot) close();
           }
         } catch (e) {
-          stop();
+          invalidate();
           throw e;
         }
         return;

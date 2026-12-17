@@ -12,7 +12,7 @@ async function setup(t: TestContext, reads = 0) {
   const { net, calls } = transport();
   let ms = now;
   const commands: string[] = [];
-  const raw = { execute: async (args: string[]) => cli(args) };
+  const raw = { listening: async () => {}, execute: async (args: string[]) => cli(args) };
   f.values.set(
     "attach.json",
     JSON.stringify({ ...mapping, trial: sample.context, range: sample.range }),
@@ -35,6 +35,7 @@ async function setup(t: TestContext, reads = 0) {
       return raw.execute(args);
     },
     listen: async (port: number, handler: (r: Request) => Promise<Response>) => {
+      if (port === sample.botPort) await raw.listening();
       ports.set(port, async (r) =>
         handler(
           asRequest(
@@ -658,3 +659,47 @@ test("T-12 the twentieth launch may write the authorized notification exactly on
   assert.equal(calls.length, 2);
   assert.equal(ports.size, 0);
 });
+
+for (const stage of ["show", "listen"]) {
+  for (const cause of ["drain", "cutoff", "unsubscribe", "stop", "deadline", "active"]) {
+    for (const fail of [false, true]) {
+      if (!fail && cause === "active") continue;
+      test(`T-16 attach during ${stage} ${cause} fail=${fail}`, async (t) => {
+        const { app, raw, dot, ports, commands, advance } = await setup(t);
+        await dot("tools/list");
+        await dot("events/list");
+        await app.admin("arm");
+        const args = { arguments: { context_ref } };
+        assert.ok((await (await dot("events/subscribe", { ...sub(), ...args })).json()).result);
+        const release = async () =>
+          (await (await dot("events/unsubscribe", { ...unsub, ...args })).json()).result;
+        async function interrupt() {
+          if (cause === "unsubscribe") assert.deepEqual(await release(), {});
+          if (cause === "cutoff") advance(sample.end - now - 600000);
+          if (cause === "deadline") advance(sample.end - now);
+          if (cause === "drain" || cause === "stop") await app.admin(cause);
+          if (fail) throw Error("interrupted");
+        }
+        if (stage === "show")
+          raw.execute = async (args) => {
+            await interrupt();
+            return cli(args);
+          };
+        else raw.listening = interrupt;
+        await assert.rejects(app.admin("attach", { saved: true }));
+        const normal = ["drain", "cutoff", "unsubscribe"].includes(cause);
+        const status = await app.admin("status");
+        assert.ok(status && typeof status === "object" && "phase" in status);
+        assert.equal(status.phase, normal ? "drain" : "stop");
+        assert.deepEqual(commands, ["show"]);
+        assert.deepEqual([...ports.keys()], normal ? [sample.dotPort] : []);
+        if (normal) {
+          assert.deepEqual(await release(), {});
+          assert.deepEqual(await release(), {});
+          assert.ok(!(await (await dot("events/unsubscribe", unsub)).json()).result);
+          assert.ok(!(await dot("tools/list")).ok);
+        }
+      });
+    }
+  }
+}
