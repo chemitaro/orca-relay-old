@@ -20,6 +20,7 @@ test("existing admin still accepts reconciliation and withdrawal after stop", as
       withdraw(ok) {
         assert.ok(ok);
         seen.push("withdraw");
+        return { result: "manual", remaining: [] };
       },
     },
     input,

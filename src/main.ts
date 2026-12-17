@@ -1,10 +1,10 @@
-import { existsSync, lstatSync, unlinkSync } from "node:fs";
+import { lstatSync, readdirSync, realpathSync, unlinkSync } from "node:fs";
 import { createServer } from "node:http";
 import { dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { check, Ledger } from "./ledger.ts";
 import { runner } from "./orca.ts";
-import { inspect, launch } from "./runtime.ts";
+import { type Inventory, inspect, launch } from "./runtime.ts";
 import { boot, privateRead } from "./start.ts";
 import { network } from "./webhook.ts";
 
@@ -72,13 +72,49 @@ async function listen(port: number, handle: (request: Request) => Promise<Respon
   };
 }
 
-export function legacyRemoval(root: string) {
-  return removal(
-    root,
-    ["credentials", "formal.json", ...databaseFiles.slice(1), databaseFiles[0]],
-    false,
+const known = new Set(["trial.json", "credentials", "formal.json", ...databaseFiles]);
+function safeRoot(root: string) {
+  const stat = lstatSync(root);
+  check(
+    stat.isDirectory() &&
+      realpathSync(root) === resolve(root) &&
+      stat.uid === process.getuid?.() &&
+      (stat.mode & 0o077) === 0,
   );
 }
+function safeFile(name: string | Buffer) {
+  const stat = lstatSync(name, { throwIfNoEntry: false });
+  return (
+    stat?.isFile() &&
+    stat.nlink === 1 &&
+    stat.uid === process.getuid?.() &&
+    (stat.mode & 0o077) === 0
+  );
+}
+export function inventory(root: string, failed = false): Inventory {
+  const result: Inventory = { result: failed ? "incomplete" : "manual", remaining: [] };
+  try {
+    safeRoot(root);
+    for (const name of readdirSync(root, { encoding: "buffer" }).sort(Buffer.compare)) {
+      const path = name
+        .toString("latin1")
+        .replace(/[^a-zA-Z0-9._-]/g, (c) => "%" + c.charCodeAt(0).toString(16).padStart(2, "0"));
+      let verified = false;
+      try {
+        const safe = safeFile(Buffer.concat([Buffer.from(root + "/"), name]));
+        if (safe === undefined) result.result = "incomplete";
+        verified = !!safe && known.has(path) && !failed;
+      } catch {
+        result.result = "incomplete";
+      }
+      result.remaining.push({ path, reason: verified ? "manual_only" : "unverified" });
+    }
+  } catch {
+    result.result = "incomplete";
+  }
+  return result;
+}
+
 export function removal(root: string, names: string[], exact = true) {
   function identity(name: string) {
     const s = lstatSync(join(root, name), { bigint: true, throwIfNoEntry: false });
@@ -108,57 +144,77 @@ export function removal(root: string, names: string[], exact = true) {
     }
   };
 }
+export function legacyFiles(root: string, now: () => number) {
+  const file = join(root, "ledger.sqlite3");
+  const files: Pick<
+    Parameters<typeof launch>[0],
+    "read" | "credentials" | "formal" | "database" | "inventory"
+  > = {
+    read: () => privateRead(join(root, "trial.json")),
+    credentials: () => privateRead(join(root, "credentials")),
+    formal: () => JSON.parse(privateRead(join(root, "formal.json"))),
+    database(current, verify, raw) {
+      safeRoot(root);
+      for (const name of ["credentials", "formal.json"])
+        check(safeFile(join(root, name)) !== false);
+      return new Ledger(file, current, now, verify, { raw, exact: false });
+    },
+    inventory: (failed) => inventory(root, failed),
+  };
+  return files;
+}
+function stderrReport(result: Inventory) {
+  process.stderr.write(JSON.stringify(result) + "\n");
+}
+export async function legacySession(
+  root: string,
+  boundary: Parameters<typeof launch>[0],
+  alive?: (pid: number) => boolean,
+  error = stderrReport,
+) {
+  try {
+    return alive ? inspect(boundary, alive) : await launch(boundary);
+  } catch (cause) {
+    error(inventory(root, true));
+    throw cause;
+  }
+}
 async function main(path: string, offline = false) {
-  // Tests only use launch with injected boundaries.
   check(!process.permission || (process.permission.has("net") && process.permission.has("child")));
   const root = dirname(resolve(path));
-  check(resolve(path) === join(root, "trial.json"));
-  const file = join(root, "ledger.sqlite3"),
-    credentials = join(root, "credentials");
-  let remove: (() => void) | undefined;
-  if (offline) check(existsSync(file));
-  const boundary: Parameters<typeof launch>[0] = {
-    read: () => privateRead(path),
-    credentials: () => privateRead(credentials),
-    formal: () => JSON.parse(privateRead(join(root, "formal.json"))),
-    database: (current, verify, raw) => {
-      process.umask(0o077);
-      check(offline === !!verify);
-      const db = new Ledger(file, current, Date.now, verify, { raw, exact: false });
-      try {
-        remove = legacyRemoval(root);
-        return db;
-      } catch (error) {
-        db.close();
-        throw error;
-      }
+  if (resolve(path) !== join(root, "trial.json")) {
+    stderrReport({ result: "incomplete", remaining: [] });
+    throw Error("denied");
+  }
+  process.umask(0o077);
+  const app = await legacySession(
+    root,
+    {
+      ...legacyFiles(root, Date.now),
+      network,
+      listen,
+      execute: runner,
+      now: Date.now,
     },
-    network,
-    listen,
-    execute: runner,
-    now: Date.now,
-    withdraw: () => {
-      check(remove);
-      remove();
-    },
-  };
-  const app = offline
-    ? inspect(boundary, (pid) => {
-        try {
-          process.kill(pid, 0);
-          return true;
-        } catch (e) {
-          return (e as NodeJS.ErrnoException).code !== "ESRCH";
+    offline
+      ? (pid) => {
+          try {
+            process.kill(pid, 0);
+            return true;
+          } catch (e) {
+            return (e as NodeJS.ErrnoException).code !== "ESRCH";
+          }
         }
-      })
-    : await launch(boundary);
+      : undefined,
+  );
   return manage(app);
 }
 type App = {
   tick: () => Promise<void>;
   stop: () => void;
   admin: (command: string, data: unknown) => unknown;
-  withdraw?: (confirmed: boolean) => void;
+  withdraw?: (confirmed: boolean) => Inventory;
+  finish?: () => Inventory;
   stopOnEnd?: boolean;
 };
 export async function manage(
@@ -167,7 +223,9 @@ export async function manage(
   write = (s: string) => {
     process.stdout.write(s);
   },
+  error = stderrReport,
 ) {
+  let reported = false;
   const timer = setInterval(() => void app.tick().catch(stop), 1000);
   const lines = createInterface({ input, terminal: false });
   let stopped = false;
@@ -187,8 +245,9 @@ export async function manage(
       try {
         const { command, data } = JSON.parse(line);
         if (command === "withdraw" && app.withdraw) {
-          app.withdraw(data === true);
-          write('{"result":"removed"}\n');
+          const result = app.withdraw(data === true);
+          write(JSON.stringify(result) + "\n");
+          reported = true;
           break;
         }
         const result = await app.admin(command, data);
@@ -203,6 +262,7 @@ export async function manage(
     process.off("SIGINT", stop);
     process.off("SIGTERM", stop);
     stop();
+    if (!reported && app.finish) error(app.finish());
   }
 }
 
@@ -315,6 +375,7 @@ if (import.meta.main && process.argv[2] === "--enable-b") {
       trialMain(process.argv.slice(2)).catch(closed);
     else main(process.argv[3], true).catch(closed);
   } catch {
+    stderrReport({ result: "incomplete", remaining: [] });
     closed();
   }
 } else if (import.meta.main)

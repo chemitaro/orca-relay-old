@@ -142,7 +142,10 @@ export async function startB(args: string[], b: Boundary) {
       if (h.expired() || h.row()?.state === "off") return stop();
       if (h.row()?.state === "active") {
         try {
-          bot.verify();
+          if (!bot.verify()) {
+            if (quota.state() === "drain") return drain();
+            stop();
+          }
         } catch {
           stop();
         }
@@ -271,8 +274,7 @@ export async function startB(args: string[], b: Boundary) {
     function permitNotification(slot?: symbol) {
       if (!active(slot) || !bot.attached()) return false;
       try {
-        bot.verify(slot);
-        return true;
+        return bot.verify(slot);
       } catch {
         // Remember a failed check even if the next read succeeds before sync.
         quota.stop();

@@ -46,6 +46,10 @@ const schema = z.strictObject({
   orca: route,
   dot: route,
 });
+export type Inventory = {
+  result: "manual" | "incomplete";
+  remaining: { path: string; reason: "manual_only" | "unverified" }[];
+};
 type Boundary = {
   read: () => string;
   credentials: () => string;
@@ -55,8 +59,17 @@ type Boundary = {
   execute: (path: string) => Runner;
   listen: (port: number, handler: (r: Request) => Promise<Response>) => Promise<() => void>;
   now: () => number;
-  withdraw: () => void;
+  inventory: (failed: boolean) => Inventory;
 };
+function report(db: Ledger, b: Boundary) {
+  let failed = false;
+  try {
+    db.close();
+  } catch {
+    failed = true;
+  }
+  return b.inventory(failed);
+}
 export function inspect(b: Boundary, alive: (pid: number) => boolean) {
   const raw = b.read();
   const cfg = schema.parse(JSON.parse(raw));
@@ -89,6 +102,8 @@ export function inspect(b: Boundary, alive: (pid: number) => boolean) {
     db.close();
     throw e;
   }
+  let reported: Inventory | undefined;
+  const finish = () => (reported ??= report(db, b));
   return {
     admin(command: string, _data?: unknown) {
       if (command === "jobs") return db.jobs();
@@ -96,11 +111,11 @@ export function inspect(b: Boundary, alive: (pid: number) => boolean) {
       throw Error("denied");
     },
     tick: async () => {},
-    stop: () => db.close(),
+    stop: finish,
+    finish,
     withdraw(confirmed: boolean) {
       check(confirmed === true);
-      db.close();
-      b.withdraw();
+      return finish();
     },
   };
 }
@@ -338,8 +353,7 @@ export async function launch(b: Boundary) {
     },
     withdraw(confirmed: boolean) {
       check(stopped && confirmed === true && !busy && !pending);
-      db.close();
-      b.withdraw();
+      return report(db, b);
     },
   };
 }

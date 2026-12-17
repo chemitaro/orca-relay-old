@@ -206,6 +206,7 @@ test("T-11 explicit trial, revocation, shutdown and withdrawal", async (t) => {
         closed++;
       };
     },
+    inventory: () => ({ result: "manual" as const, remaining: [] }),
     withdraw: () => {
       removed++;
     },
@@ -220,8 +221,8 @@ test("T-11 explicit trial, revocation, shutdown and withdrawal", async (t) => {
   settings.dot.approved = false;
   await runtime.tick();
   assert.equal(closed, 2);
-  runtime.withdraw(true);
-  assert.equal(removed, 1);
+  assert.equal(runtime.withdraw(true).result, "manual");
+  assert.equal(removed, 0);
 });
 test("T-11 revoked before write and unbound answer stay isolated", async (t) => {
   const { db, config } = fixture(t);
@@ -359,6 +360,7 @@ async function trial(t: import("node:test").TestContext) {
         listeners.delete(port);
       };
     },
+    inventory: () => ({ result: "manual" as const, remaining: [] }),
     withdraw: () => {
       removed = true;
     },
@@ -473,8 +475,8 @@ test("T-11 offline inspection and withdrawal after exit or crash", async (t) => 
     assert.equal(inspected.admin("notices").length, 1);
     assert.throws(() => inspected.admin("bind"));
     assert.throws(() => inspected.withdraw(false));
-    inspected.withdraw(true);
-    assert.equal(removed(), true);
+    assert.equal(inspected.withdraw(true).result, "manual");
+    assert.equal(removed(), false);
   }
 });
 test("T-01 stop during DNS prevents even starting the connection", async (t) => {
@@ -512,8 +514,8 @@ test("T-11 inspect interrupted initialization before subscription schema", async
   assert.equal(listeners.size, 0);
   assert.deepEqual(view.admin("jobs"), []);
   assert.deepEqual(view.admin("notices"), []);
-  view.withdraw(true);
-  assert.ok(removed());
+  assert.equal(view.withdraw(true).result, "manual");
+  assert.ok(!removed());
 });
 
 import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -595,4 +597,315 @@ test("T-19 legacy inspect cannot adopt a b ledger", async (t) => {
   assert.equal(opened.includes(path), false);
   assert.deepEqual(readFileSync(path), before);
   assert.deepEqual(readdirSync(root).sort(), ["ledger.sqlite3", "trial.json"]);
+});
+
+import fs from "node:fs";
+import promises from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
+import { join, resolve } from "node:path";
+import { Readable } from "node:stream";
+import { inventory, legacyFiles, legacySession, manage, removal } from "../src/main.ts";
+
+function watchDeletes(t: import("node:test").TestContext) {
+  const copies = new Set<string>();
+  const calls = Object.assign([] as { op: string; paths: string[] }[], { copies });
+  const make = fs.mkdtempSync;
+  t.mock.method(fs, "mkdtempSync", (prefix: string) => {
+    const path = make(prefix);
+    if (prefix.endsWith("/inspect-")) copies.add(path);
+    return path;
+  });
+  for (const api of [fs, promises]) {
+    for (const op of [
+      "unlink",
+      "rm",
+      "rmdir",
+      "rename",
+      "unlinkSync",
+      "rmSync",
+      "rmdirSync",
+      "renameSync",
+    ] as const) {
+      if (!(op in api)) continue;
+      const methods = api as unknown as Record<string, (...args: unknown[]) => unknown>;
+      const original = methods[op];
+      t.mock.method(methods, op, (...args: unknown[]) => {
+        calls.push({ op, paths: args.slice(0, op.startsWith("rename") ? 2 : 1).map(String) });
+        return Reflect.apply(original, api, args);
+      });
+    }
+  }
+  syncBuiltinESMExports();
+  t.after(() => {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  });
+  return calls;
+}
+
+function cleanCalls(calls: ReturnType<typeof watchDeletes>, root: string) {
+  for (const call of calls) {
+    assert.ok(["unlinkSync", "rmdirSync"].includes(call.op));
+    for (const path of call.paths) {
+      assert.ok(calls.copies.has(call.op === "rmdirSync" ? path : resolve(path, "..")));
+      const suffix = path.slice(root.length + 1);
+      assert.ok(path.startsWith(root + "/"));
+      assert.match(
+        suffix,
+        call.op === "rmdirSync"
+          ? /^inspect-[a-zA-Z0-9]{6}$/
+          : /^inspect-[a-zA-Z0-9]{6}\/ledger\.sqlite3(?:-wal|-shm|-journal)?$/,
+      );
+    }
+  }
+  assert.deepEqual(
+    calls.filter((c) =>
+      c.paths.some((path) => resolve(path, "..") === root && c.op !== "rmdirSync"),
+    ),
+    [],
+  );
+}
+for (const mode of [
+  "late",
+  "replace",
+  "credentials",
+  "update",
+  "absent",
+  "enable",
+  "automatic",
+  "refused",
+  "cleanup",
+  "partial",
+  "eof",
+  "signal",
+  "close-error",
+  "pending",
+  "exception",
+]) {
+  test(`T-22 ${mode} never deletes administrator files`, async (t) => {
+    const { boundary, listeners, clock, config } = await trial(t);
+    const root = resolve(mkdtempSync("../.workbench/tests/legacy-run-"));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    const put = (name: string, data: string) =>
+      writeFileSync(join(root, name), data, { mode: 0o600 });
+    put("trial.json", boundary.read());
+    put("credentials", boundary.credentials());
+    if (mode === "replace" || mode === "update") put("formal.json", "");
+    fs.mkdirSync(join(root, "inspect-older"));
+    put("inspect-older/ledger.sqlite3", "prior");
+    const calls = watchDeletes(t);
+    const build = () => ({ ...boundary, ...legacyFiles(root, boundary.now) });
+    const b = build();
+    let db!: Ledger;
+    const errors: runtime.Inventory[] = [];
+    const error = (r: runtime.Inventory) => {
+      errors.push(r);
+    };
+    if (mode === "exception") {
+      await assert.rejects(
+        legacySession(
+          root,
+          {
+            ...b,
+            listen: async () => {
+              throw Error("private");
+            },
+          },
+          undefined,
+          error,
+        ),
+      );
+      assert.equal(errors[0].result, "incomplete");
+      cleanCalls(calls, root);
+      return;
+    }
+    const live = await legacySession(root, {
+      ...b,
+      database: (...args) => (db = b.database(...args)),
+    });
+    assert.throws(() => live.withdraw(true));
+    const offline = !["enable", "automatic", "pending"].includes(mode);
+    if (offline) {
+      if (mode === "partial") db.sql.exec("DROP TABLE subscriptions");
+      db.close();
+      if (mode === "replace" || mode === "credentials") {
+        const path = join(root, mode === "replace" ? "formal.json" : "credentials");
+        const n = calls.length;
+        fs.renameSync(path, path + ".old");
+        assert.equal(calls.length, n + 1);
+        calls.pop(); // fixture change
+        put(mode === "replace" ? "formal.json" : "credentials", "other");
+      }
+      if (mode === "late" || mode === "update") put("formal.json", "late");
+    } else if (mode === "automatic") {
+      clock.ms = config.until + 1;
+      await live.tick();
+    } else if (mode === "pending") {
+      const handler = Array.from(listeners.values())[0];
+      const pending = handler(new Request("https://relay.invalid/mcp", { method: "POST" }));
+      live.stop();
+      assert.throws(() => live.withdraw(true));
+      await pending;
+    } else live.stop();
+    if (mode === "refused" || mode === "cleanup") {
+      if (mode === "cleanup") {
+        const unlink = fs.unlinkSync;
+        t.mock.method(fs, "unlinkSync", (path: fs.PathLike) => {
+          if (String(path).includes("/inspect-")) {
+            calls.push({ op: "unlinkSync", paths: [String(path)] });
+            throw Error("busy");
+          }
+          unlink(path);
+        });
+        syncBuiltinESMExports();
+      }
+      const snapshot = () =>
+        readdirSync(root)
+          .filter((n) => n.startsWith("ledger.sqlite3"))
+          .sort()
+          .map((name) => {
+            const path = join(root, name);
+            const { dev, ino, birthtimeNs, mode } = fs.lstatSync(path, { bigint: true });
+            return [name, dev, ino, birthtimeNs, mode, readFileSync(path)];
+          });
+      const before = snapshot();
+      await assert.rejects(legacySession(root, build(), () => mode === "refused", error));
+      assert.equal(readFileSync(join(root, "inspect-older/ledger.sqlite3"), "utf8"), "prior");
+      if (mode === "cleanup") assert.equal(calls[0].op, "unlinkSync");
+      assert.deepEqual(snapshot(), before);
+      assert.equal(errors.length, 1);
+      assert.equal(errors[0].result, "incomplete");
+      assert.deepEqual(
+        errors[0].remaining,
+        readdirSync(root)
+          .sort()
+          .map((path) => ({ path, reason: "unverified" })),
+      );
+      cleanCalls(calls, root);
+      return;
+    }
+    const reopened = build();
+    const app = offline
+      ? await legacySession(
+          root,
+          { ...reopened, database: (...args) => (db = reopened.database(...args)) },
+          () => false,
+          error,
+        )
+      : live;
+    if (mode === "close-error") {
+      const close = db.close.bind(db);
+      t.mock.method(db, "close", () => {
+        close();
+        throw Error("hidden");
+      });
+    }
+    assert.equal(db.sql.isOpen, true);
+    const output: string[] = [];
+    const noWithdraw = mode === "eof" || mode === "signal";
+    const input = noWithdraw
+      ? new Readable({ read() {} })
+      : Readable.from([
+          '{"command":"jobs"}\n',
+          '{"command":"notices"}\n',
+          '{"command":"withdraw","data":false}\n',
+          '{"command":"withdraw","data":true}\n',
+        ]);
+    const existing = new Set(process.listeners("SIGTERM"));
+    const managed = manage(app, input, (line) => output.push(line), error);
+    if (mode === "signal") {
+      const stop = process.listeners("SIGTERM").find((handler) => !existing.has(handler));
+      assert.ok(stop);
+      stop("SIGTERM");
+    }
+    if (mode === "eof") input.push(null);
+    await managed;
+    assert.equal(db.sql.isOpen, false);
+    if (noWithdraw) {
+      assert.equal(errors.length, 1);
+      assert.deepEqual(output, []);
+    } else {
+      assert.deepEqual(errors, []);
+      assert.deepEqual(
+        output.slice(0, 3).map((line) => JSON.parse(line)),
+        [[], [], { result: "denied" }],
+      );
+    }
+    const result = noWithdraw ? errors[0] : JSON.parse(output.at(-1) ?? "");
+    if (mode === "close-error") {
+      assert.equal(result.result, "incomplete");
+      assert.deepEqual(
+        result.remaining,
+        readdirSync(root)
+          .sort()
+          .map((path) => ({ path, reason: "unverified" })),
+      );
+      cleanCalls(calls, root);
+      return;
+    }
+    assert.equal(result.result, "manual");
+    assert.deepEqual(
+      result.remaining,
+      readdirSync(root)
+        .sort()
+        .map((path) => ({
+          path,
+          reason: path.endsWith(".old") || path === "inspect-older" ? "unverified" : "manual_only",
+        })),
+    );
+    if (offline) {
+      const again = await legacySession(root, build(), () => false, error);
+      assert.deepEqual(again.withdraw(true), result);
+    }
+    assert.equal(readFileSync(join(root, "inspect-older/ledger.sqlite3"), "utf8"), "prior");
+    cleanCalls(calls, root);
+  });
+}
+test("T-22 inventory escapes names and preserves unknown entries", (t) => {
+  const root = resolve(mkdtempSync("../.workbench/tests/inventory-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  for (const name of ["line\n", "line%0a", "credentials"])
+    writeFileSync(join(root, name), "hidden", { mode: 0o600 });
+  // Node's permission model forbids symlink creation. Supply only its lstat shape.
+  writeFileSync(join(root, "formal.json"), "", { mode: 0o600 });
+  const stat = fs.lstatSync;
+  let fault = false;
+  t.mock.method(fs, "lstatSync", (path: fs.PathLike, options: fs.StatOptions) => {
+    if (String(path) === join(root, "formal.json")) {
+      if (fault) throw Error("private");
+      return { isFile: (): boolean => false, isSymbolicLink: (): boolean => true };
+    }
+    return stat(path, options);
+  });
+  const calls = watchDeletes(t);
+  assert.deepEqual(inventory(root), {
+    result: "manual",
+    remaining: [
+      { path: "credentials", reason: "manual_only" },
+      { path: "formal.json", reason: "unverified" },
+      { path: "line%0a", reason: "unverified" },
+      { path: "line%250a", reason: "unverified" },
+    ],
+  });
+  fault = true;
+  const partial = inventory(root);
+  assert.equal(partial.result, "incomplete");
+  assert.equal(partial.remaining.length, 4);
+  assert.deepEqual(partial.remaining[1], { path: "formal.json", reason: "unverified" });
+  t.mock.method(fs, "readdirSync", () => {
+    throw Error("private");
+  });
+  syncBuiltinESMExports();
+  assert.deepEqual(inventory(root), { result: "incomplete", remaining: [] });
+  assert.deepEqual(inventory(join(root, "absent")), { result: "incomplete", remaining: [] });
+  assert.deepEqual([...calls], []);
+});
+test("T-22 deletion observer detects the real b removal", (t) => {
+  const root = resolve(mkdtempSync("../.workbench/tests/positive-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const path = join(root, "ledger.sqlite3");
+  writeFileSync(path, "fixture", { mode: 0o600 });
+  const calls = watchDeletes(t);
+  removal(root, ["ledger.sqlite3"])();
+  assert.deepEqual([...calls], [{ op: "unlinkSync", paths: [path] }]);
 });

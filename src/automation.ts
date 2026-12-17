@@ -48,6 +48,9 @@ export function automation(
     busy = false;
   function current(duringShow = false, slot?: symbol) {
     check(allowed(slot) || (duringShow && renewing()));
+    return checkedMapping();
+  }
+  function checkedMapping() {
     const m = mapping.parse(read());
     check(
       m.trial === r.id &&
@@ -203,7 +206,10 @@ export function automation(
     dispatch,
     display,
     verify: (slot?: symbol) => {
-      if (bound) current(true, slot);
+      if (!bound) return true;
+      if (!allowed(slot) && !renewing()) return false;
+      checkedMapping();
+      return true;
     },
     attached: () => !!bound,
   };

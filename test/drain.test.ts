@@ -490,7 +490,7 @@ test("T-19 quarantine failure closes both ports permanently", (t) => {
   assert.deepEqual([bot, dot], [1, 1]);
 });
 
-import { legacyRemoval } from "../src/main.ts";
+import { inventory } from "../src/main.ts";
 
 test("T-19 legacy withdrawal refuses replaced or newly appeared files before deletion", (t) => {
   for (const changed of ["ledger.sqlite3", "credentials", "ledger.sqlite3-journal", "none"]) {
@@ -498,18 +498,20 @@ test("T-19 legacy withdrawal refuses replaced or newly appeared files before del
     t.after(() => rmSync(root, { recursive: true, force: true }));
     for (const name of ["credentials", "ledger.sqlite3"])
       writeFileSync(`${root}/${name}`, "original", { mode: 0o600 });
-    const remove = legacyRemoval(root);
-    if (changed === "none") {
-      remove();
-      assert.deepEqual(readdirSync(root), []);
-    } else {
+    const report = () => inventory(root);
+    if (changed !== "none") {
       const path = `${root}/${changed}`;
       if (existsSync(path)) renameSync(path, path + ".old");
       writeFileSync(path, "replacement", { mode: 0o600 });
-      const before = snapshot(root);
-      assert.throws(remove);
-      assert.deepEqual(snapshot(root), before);
     }
+    const before = snapshot(root);
+    assert.deepEqual(
+      report()
+        .remaining.map((item) => item.path)
+        .sort(),
+      readdirSync(root).sort(),
+    );
+    assert.deepEqual(snapshot(root), before);
   }
 });
 
@@ -604,17 +606,16 @@ test("T-19 legacy formal state must be created before startup and updated in pla
     const path = `${root}/formal.json`;
     writeFileSync(`${root}/credentials`, "original", { mode: 0o600 });
     if (change !== "late") writeFileSync(path, "", { mode: 0o600 });
-    const remove = legacyRemoval(root);
+    const report = () => inventory(root);
     if (change === "replace") renameSync(path, path + ".old");
     writeFileSync(path, JSON.stringify({ pending: true }), { mode: 0o600 });
     const before = snapshot(root);
-    if (change === "update") {
-      remove();
-      assert.deepEqual(readdirSync(root), []);
-    } else {
-      assert.throws(remove, /denied/);
-      assert.deepEqual(snapshot(root), before);
-      assert.ok(existsSync(path));
-    }
+    assert.ok(
+      report().remaining.some(
+        (item) => item.path === "formal.json" && item.reason === "manual_only",
+      ),
+    );
+    assert.deepEqual(snapshot(root), before);
+    assert.ok(existsSync(path));
   }
 });

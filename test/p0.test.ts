@@ -12,6 +12,7 @@ async function setup(t: TestContext, reads = 0) {
   const f = files({ ...sample, reads });
   const { net, calls } = transport();
   let ms = now;
+  const offset = { wall: 0, mono: 0 };
   const commands: string[] = [];
   const raw = { listening: async () => {}, execute: async (args: string[]) => cli(args) };
   f.values.set(
@@ -23,8 +24,8 @@ async function setup(t: TestContext, reads = 0) {
   const ports = new Map<number, (r: Request) => Promise<Response>>();
   const app = await startB(["--enable-b", "trial.json"], {
     files: () => f,
-    now: () => ms,
-    mono: () => ms - now,
+    now: () => ms + offset.wall,
+    mono: () => ms - now + offset.mono,
     network: net,
     database: (r: Registration) =>
       new Ledger(
@@ -76,6 +77,7 @@ async function setup(t: TestContext, reads = 0) {
   };
   return {
     app,
+    offset,
     preserved: () => preserved,
     raw,
     ports,
@@ -1083,3 +1085,51 @@ test("T-11 emergency usage reports override drain", async (t) => {
     assert.equal(ports.size, 0);
   }
 });
+
+for (const clock of ["wall", "mono"] as const)
+  for (const stage of ["sync", "before", "reserved"]) {
+    test(`T-21 cutoff between checks during ${stage} on ${clock}`, async (t) => {
+      const { app, tool, dot, net, ports, f, offset } = await active(t);
+      await tool("orca", "post_message", {
+        context_ref,
+        kind: "request",
+        client_msg_id: "boundary",
+        text: "test",
+      });
+      let writes = 0;
+      function cross(after: number) {
+        const read = f.read;
+        f.read = (name) => {
+          const value = read(name);
+          if (name === "seal" && --after === 0) offset[clock] = sample.end - now - 600000;
+          return value;
+        };
+      }
+      if (stage === "sync") cross(1);
+      net.send = async (_url, ip, packet, before) => {
+        // The write guard checks twice, then reserve and its post-charge check precede the inner guard.
+        cross(stage === "reserved" ? 5 : 1);
+        before(ip, () => writes++);
+        return { status: 200, body: packet.body };
+      };
+      await app.tick();
+      await app.tick();
+      assert.equal(writes, 0);
+      assert.ok(offset[clock]);
+      const status = await app.admin("status");
+      assert.ok(status && typeof status === "object" && "phase" in status);
+      assert.equal(status.phase, "drain");
+      assert.equal(status.launches, stage === "reserved" ? 3 : 2);
+      assert.equal(ports.has(sample.botPort), false);
+      const jobs = await app.admin("jobs");
+      assert.ok(Array.isArray(jobs) && "state" in jobs[0] && jobs[0].state === "held");
+      for (let i = 0; i < 2; i++)
+        assert.deepEqual(
+          (await (await dot("events/unsubscribe", { ...unsub, arguments: { context_ref } })).json())
+            .result,
+          {},
+        );
+      assert.ok((await (await dot("events/unsubscribe", unsub)).json()).error);
+      assert.equal((await dot("tools/list")).status, 403);
+    });
+  }
