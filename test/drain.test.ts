@@ -47,7 +47,7 @@ test("T-11 drain during DNS, TLS or a delayed response never restores delivery",
   }
 });
 
-import { recover } from "../src/drain.ts";
+import { recover, verifyOwner } from "../src/drain.ts";
 
 test("T-11 crash recovery needs original fingerprint, dead owner, confirmed cleanup", async (t) => {
   const { db, open } = fixture(t);
@@ -192,4 +192,71 @@ test("T-11 recovery refuses replaced credentials and unclaimed attachments", (t)
     else assert.throws(withdraw);
     assert.equal(removed, changed === "none");
   }
+});
+
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
+import { Ledger } from "../src/ledger.ts";
+
+test("T-11 reject a foreign database before initialization writes", (t) => {
+  const root = mkdtempSync("../.workbench/tests/foreign-");
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const path = `${root}/other`;
+  const sql = new DatabaseSync(path);
+  sql.exec("CREATE TABLE unrelated(value TEXT)");
+  sql.close();
+  const original = readFileSync(path);
+  const { config } = fixture(t);
+  assert.throws(
+    () =>
+      new Ledger(
+        path,
+        () => config,
+        Date.now,
+        (db) =>
+          verifyOwner(
+            db,
+            "config",
+            () => false,
+            () => "other",
+          ),
+      ),
+  );
+  assert.deepEqual(readFileSync(path), original);
+  assert.equal(existsSync(`${path}-wal`), false);
+});
+test("T-11 verified inspection opens the original ledger only", (t) => {
+  const { config } = fixture(t);
+  const root = mkdtempSync("../.workbench/tests/owner-");
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const path = `${root}/ledger.sqlite3`;
+  const identity = (name: string) =>
+    ["bot", "forwarder", "seal", "ledger.sqlite3"].includes(name) ? name : undefined;
+  const db = new Ledger(path, () => config, Date.now);
+  lifecycle(
+    db,
+    "config",
+    () => {},
+    () => {},
+    identity,
+  );
+  db.close();
+  const open = (id: typeof identity) =>
+    new Ledger(
+      path,
+      () => config,
+      Date.now,
+      (sql) => verifyOwner(sql, "config", () => false, id),
+    );
+  assert.throws(() => open(() => "replacement"));
+  const owned = open(identity);
+  const inspection = recover(
+    owned,
+    "config",
+    () => false,
+    () => {},
+    identity,
+  );
+  assert.deepEqual(inspection.jobs(), []);
+  inspection.stop();
 });

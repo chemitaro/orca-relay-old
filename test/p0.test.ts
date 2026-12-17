@@ -12,6 +12,7 @@ async function setup(t: TestContext, reads = 0) {
   const { net, calls } = transport();
   let ms = now;
   const commands: string[] = [];
+  const raw = { execute: async (args: string[]) => cli(args) };
   f.values.set(
     "attach.json",
     JSON.stringify({ ...mapping, trial: sample.context, range: sample.range }),
@@ -31,7 +32,7 @@ async function setup(t: TestContext, reads = 0) {
       ),
     execute: (_file: string) => async (args: string[]) => {
       commands.push(args[1]);
-      return cli(args);
+      return raw.execute(args);
     },
     listen: async (port: number, handler: (r: Request) => Promise<Response>) => {
       ports.set(port, async (r) =>
@@ -72,6 +73,7 @@ async function setup(t: TestContext, reads = 0) {
   return {
     app,
     preserved: () => preserved,
+    raw,
     ports,
     dot,
     commands,
@@ -568,4 +570,91 @@ test("T-12 failed verification preserves only the error response while closing",
   assert.equal((await result.json()).error.code, -32015);
   assert.equal(ports.size, 0);
   assert.ok(preserved() instanceof Request);
+});
+test("T-11 drain during show still permits unsubscribe", async (t) => {
+  const { app, tool, dot, raw, ports, commands } = await active(t);
+  const request = await tool("orca", "post_message", {
+    context_ref,
+    kind: "request",
+    client_msg_id: "first",
+    text: "test",
+  });
+  await app.tick();
+  const data = await tool("dot", "get_message", { message_id: request.message_id });
+  const work = { task_ref: data.task_ref, processing_generation: 1 };
+  const { claim_ref } = await tool("dot", "claim_task", {
+    ...work,
+    message_id: request.message_id,
+  });
+  await tool("dot", "post_message", {
+    ...work,
+    claim_ref,
+    context_ref,
+    kind: "progress",
+    client_msg_id: "second",
+    text: "start",
+    reply_ref: data.reply_via.reply_ref,
+  });
+  raw.execute = async (args) => {
+    await app.admin("drain");
+    return cli(args);
+  };
+  await app.tick();
+  assert.equal(commands.includes("run"), false);
+  assert.ok(ports.has(sample.dotPort));
+  assert.deepEqual(
+    (await (await dot("events/unsubscribe", { ...unsub, arguments: { context_ref } })).json())
+      .result,
+    {},
+  );
+});
+test("T-12 launch refuses credentials replaced while opening the database", async (t) => {
+  const f = files();
+  let swapped = false;
+  const root = mkdtempSync("../.workbench/tests/changed-");
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const open = () =>
+    new Ledger(
+      `${root}/data`,
+      () => registration(schema.parse(sample)),
+      () => now,
+    );
+  const identity = (name: string) => (name === "bot" && swapped ? "other" : name);
+  await assert.rejects(
+    startB(["--enable-b", "trial.json"], {
+      files: () => ({ ...f, identity }),
+      now: () => now,
+      mono: () => 0,
+      network: transport().net,
+      database: () => {
+        swapped = true;
+        return open();
+      },
+      execute: () => async () => "",
+      listen: async () => () => {},
+    }),
+  );
+  assert.throws(() =>
+    recover(
+      open(),
+      f.read("trial.json"),
+      () => false,
+      () => {},
+      identity,
+    ),
+  );
+});
+test("T-12 the twentieth launch may write the authorized notification exactly once", async (t) => {
+  const { app, tool, calls, ports } = await active(t);
+  for (let i = 0; i < 17; i++) await app.admin("reserve", { kind: "manual", id: `slot-${i}` });
+  await tool("orca", "post_message", {
+    context_ref,
+    kind: "request",
+    client_msg_id: "last",
+    text: "test",
+  });
+  await app.tick();
+  await app.tick();
+  assert.equal(calls.length, 2);
+  assert.equal(ports.size, 0);
 });

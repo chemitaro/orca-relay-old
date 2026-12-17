@@ -255,6 +255,10 @@ export class Subscriptions {
         check(!signal.aborted && peer === addresses[0] && this.db.now() - start < 10000);
         guard();
         const startWrite = () => {
+          if (this instanceof TrialSubscriptions) {
+            guard();
+            check(!signal.aborted && this.db.now() - start < 10000);
+          }
           sent();
           write();
         };

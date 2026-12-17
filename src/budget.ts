@@ -52,7 +52,8 @@ export function budget(
     }
     return phase;
   }
-  const state = () => inspect();
+  let writing = false;
+  const state = () => inspect(writing);
   function usage(input: unknown) {
     try {
       const u = z
@@ -94,8 +95,10 @@ export function budget(
     });
     try {
       check(inspect(true) === "active");
+      writing = kind === "post";
       return action();
     } finally {
+      writing = false;
       if (totals().launches >= 20) stop();
     }
   }

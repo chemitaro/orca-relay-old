@@ -69,6 +69,33 @@ const cleared = z.strictObject({
   finished: z.literal(true),
   reconciled: z.literal(true),
 });
+export function verifyOwner(
+  sql: Ledger["sql"],
+  raw: string,
+  alive: (pid: number) => boolean,
+  identity?: Identity,
+) {
+  const owner = sql.prepare("SELECT config,pid FROM owner").get();
+  check(
+    owner &&
+      owner.config === hash(raw) &&
+      typeof owner.pid === "number" &&
+      owner.pid > 0 &&
+      !alive(owner.pid),
+  );
+
+  if (identity) {
+    for (const name of databaseFiles) {
+      const id = identity(name);
+      if (name === databaseFiles[0]) check(id);
+      if (id !== undefined)
+        check(
+          sql.prepare("SELECT fingerprint FROM originals WHERE name=?").get(name)?.fingerprint ===
+            hash(id),
+        );
+    }
+  }
+}
 export function recover(
   db: Ledger,
   raw: string,
@@ -77,14 +104,7 @@ export function recover(
   identity?: Identity,
 ) {
   try {
-    const owner = db.sql.prepare("SELECT config,pid FROM owner").get();
-    check(
-      owner &&
-        owner.config === hash(raw) &&
-        typeof owner.pid === "number" &&
-        owner.pid > 0 &&
-        !alive(owner.pid),
-    );
+    verifyOwner(db.sql, raw, alive);
     quarantine(db);
   } catch (e) {
     db.close();

@@ -47,10 +47,24 @@ export class Ledger {
   sql: DatabaseSync;
   current: () => Registration;
   now: () => number;
-  constructor(path: string, current: () => Registration, now: () => number) {
+  constructor(
+    path: string,
+    current: () => Registration,
+    now: () => number,
+    verifyExisting?: (sql: DatabaseSync) => void,
+  ) {
     this.sql = new DatabaseSync(path);
     this.current = current;
     this.now = now;
+    if (verifyExisting) {
+      try {
+        verifyExisting(this.sql);
+      } catch (error) {
+        this.sql.close();
+        throw error;
+      }
+      return;
+    }
     this.sql.exec(`PRAGMA journal_mode=WAL;PRAGMA synchronous=FULL;PRAGMA foreign_keys=ON;PRAGMA busy_timeout=3000;
  CREATE TABLE IF NOT EXISTS messages(id TEXT PRIMARY KEY,room TEXT,seq INTEGER,tenant TEXT,producer TEXT,key TEXT,intent TEXT,data TEXT,UNIQUE(room,seq),UNIQUE(tenant,producer,key));
  CREATE TABLE IF NOT EXISTS positions(token TEXT PRIMARY KEY,binding TEXT,seq INTEGER);

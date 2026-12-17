@@ -114,3 +114,27 @@ test("T-06 TLS write starts inside the reserved action", async (t) => {
   await deliver(h, db.post("orca", msg).message_id);
   assert.deepEqual(order, ["reserve", "write", "finish"]);
 });
+test("T-06 expiry during launch reservation blocks the TLS write", async (t) => {
+  const { db, clock } = fixture(t);
+  const { net } = transport();
+  let writes = 0;
+  const h = new TrialSubscriptions(
+    db,
+    Buffer.alloc(32),
+    net,
+    () => true,
+    (write) => {
+      clock.ms += 61000;
+      write();
+    },
+  );
+  h.arm();
+  await h.subscribe({ ...sub(), ttlMs: 61000 });
+  net.send = async (_url, ip, _packet, before) => {
+    before(ip, () => writes++);
+    return { status: 200, body: Buffer.alloc(0) };
+  };
+  await deliver(h, db.post("orca", msg).message_id);
+  assert.equal(writes, 0);
+  assert.equal(db.jobs()[0].state, "held");
+});

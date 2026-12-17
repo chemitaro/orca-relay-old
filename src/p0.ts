@@ -49,6 +49,9 @@ export function registration(c: Trial): Registration {
 export async function startB(args: string[], b: Boundary) {
   check(args.length === 2 && args[0] === "--enable-b" && args[1]);
   const files = b.files(args[1]),
+    credentials = new Map(
+      ["forwarder", "bot", "seal"].map((name) => [name, files.identity?.(name)]),
+    ),
     trial = prepare(files, b.now()),
     c = trial.config;
   const db = b.database(registration(c));
@@ -60,7 +63,13 @@ export async function startB(args: string[], b: Boundary) {
       trial.raw,
       () => closeBot?.(),
       () => closeDot?.(finalReply),
-      files.identity,
+      files.identity
+        ? (name) => {
+            const id = files.identity?.(name);
+            if (credentials.has(name)) check(id && id === credentials.get(name));
+            return id;
+          }
+        : undefined,
     );
     const quota = budget(db, trial, files, b.now, b.mono);
     const h = new TrialSubscriptions(
@@ -91,7 +100,10 @@ export async function startB(args: string[], b: Boundary) {
       connected,
       (id, fn) => quota.reserve(id, "run", fn),
       () => active() && h.row()?.state === "checking",
-      stop,
+      () => {
+        sync();
+        if (life.state() === "active") stop();
+      },
     );
     const enabled = () => connected() && bot.attached();
     const control = restrict(db, enabled);

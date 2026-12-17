@@ -162,7 +162,7 @@ export async function manage(
 import { closeSync, openSync } from "node:fs";
 
 import { localCli } from "./automation.ts";
-import { recover } from "./drain.ts";
+import { recover, verifyOwner } from "./drain.ts";
 import { registration, startB } from "./p0.ts";
 import { databaseFiles, preflight, privateFiles, schema } from "./trial.ts";
 
@@ -197,18 +197,27 @@ async function trialMain(args: string[]) {
     const original = names.map(safe);
     const initial = new Map(databaseFiles.map((name) => [name, files.identity?.(name)]));
     check(original.at(-1));
-    const db = new Ledger(file, () => registration(config), Date.now);
+    const alive = (pid: number) => {
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch (e) {
+        return (e as NodeJS.ErrnoException).code !== "ESRCH";
+      }
+    };
+    const db = new Ledger(
+      file,
+      () => registration(config),
+      Date.now,
+      (sql) => {
+        verifyOwner(sql, raw, alive, (name) => initial.get(name));
+        check(files.identity?.(databaseFiles[0]) === initial.get(databaseFiles[0]));
+      },
+    );
     const admin = recover(
       db,
       raw,
-      (pid) => {
-        try {
-          process.kill(pid, 0);
-          return true;
-        } catch (e) {
-          return (e as NodeJS.ErrnoException).code !== "ESRCH";
-        }
-      },
+      alive,
       () => {
         check(privateFiles(args[1]).read("trial.json") === raw);
         for (const [i, name] of names.entries()) {
