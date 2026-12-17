@@ -45,7 +45,7 @@ export function budget(
       tick = m;
       const effective = Math.max(w, start + m - origin);
       const u = totals();
-      if (effective >= c.end || u.launches >= 20 || u.reads >= 5) stop();
+      if (effective >= c.end || u.launches >= 20) stop();
       else if (effective >= c.end - 600000) drain();
     } catch {
       stop();
@@ -62,17 +62,18 @@ export function budget(
           orca: z.literal(0),
           confirmed: z.literal(true),
           extra: z.int().min(0).max(20),
-          extraReads: z.int().min(0).max(5),
+          extraReads: z.int().nonnegative(),
         })
         .parse(input);
       check(
         state() === "active" && u.at >= reported && u.at <= wall() && u.cents + u.forecast <= 3000,
       );
-      db.tx(() =>
+      db.tx(() => {
+        check(Number.isSafeInteger(totals().reads + u.extraReads));
         sql
           .prepare("UPDATE usage SET launches=launches+?,reads=reads+?,cents=?")
-          .run(u.extra, u.extraReads, u.cents),
-      );
+          .run(u.extra, u.extraReads, u.cents);
+      });
       reported = u.at;
     } catch {
       stop();
@@ -83,7 +84,8 @@ export function budget(
     db.tx(() => {
       check(state() === "active" && id.trim() && id.length <= 128);
       const before = totals();
-      check(before.launches < 20 && before.reads < 5);
+      check(before.launches < 20);
+      if (kind === "read") check(Number.isSafeInteger(before.reads + 1));
       sql.prepare("INSERT INTO reservations VALUES(?,?,?)").run(id, kind, wall());
       sql
         .prepare("UPDATE usage SET launches=launches+?,reads=reads+?")

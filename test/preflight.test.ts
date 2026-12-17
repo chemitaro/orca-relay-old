@@ -75,3 +75,12 @@ test("T-01 exact private modes", (t) => {
   chmodSync(root, 0o750);
   assert.throws(() => privateRead(path, true));
 });
+
+test("T-14 initial reads accept exactly nonnegative safe integers", () => {
+  for (const reads of [5, Number.MAX_SAFE_INTEGER, -1, 0.5, Number.MAX_SAFE_INTEGER + 1]) {
+    assert.equal(
+      preflight(["--preflight", "trial.json"], () => files({ ...sample, reads }), now),
+      reads === 5 || reads === Number.MAX_SAFE_INTEGER ? 0 : 1,
+    );
+  }
+});

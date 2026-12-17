@@ -31,7 +31,7 @@ test("T-02 manual, retry and concurrent final launch share irreversible slots", 
   assert.equal(out.filter((x) => x.status === "fulfilled").length, 1);
   assert.equal(calls, 3);
 });
-test("T-02 clocks, limits, revocation and irreversible read limit", (t) => {
+test("T-02 clocks, limits and revocation also block reads", (t) => {
   for (const patch of [
     { approved: sample.end - 14 * 86400000 - 1 },
     { end: sample.end + 1 },
@@ -47,7 +47,6 @@ test("T-02 clocks, limits, revocation and irreversible read limit", (t) => {
     "forecast",
     "orca",
     "changed",
-    "read",
     "unknown",
     "extra",
   ]) {
@@ -63,8 +62,7 @@ test("T-02 clocks, limits, revocation and irreversible read limit", (t) => {
       () => m,
     );
     b.reserve("four", "read", () => {});
-    if (reason === "read") b.reserve("five", "read", () => {});
-    else if (reason === "wall") w = sample.end - 600000;
+    if (reason === "wall") w = sample.end - 600000;
     else if (reason === "mono") m = 10200000;
     else if (reason === "back") w--;
     else if (reason === "changed") f.values.set("trial.json", "{}");
@@ -84,4 +82,48 @@ test("T-02 clocks, limits, revocation and irreversible read limit", (t) => {
     m = 0;
     assert.notEqual(b.state(), "active");
   }
+});
+
+test("T-14 invalid read increments stop usage without changing any totals", (t) => {
+  for (const extraReads of [-1, 0.5, Number.MAX_SAFE_INTEGER + 1, Number.MAX_SAFE_INTEGER]) {
+    const { db } = fixture(t);
+    const f = files({ ...sample, reads: 5 });
+    const b = budget(
+      db,
+      prepare(f, now),
+      f,
+      () => now,
+      () => 0,
+    );
+    assert.equal(b.state(), "active");
+    const before = b.totals();
+    assert.equal(
+      b.usage({ at: now, cents: 1, forecast: 0, orca: 0, confirmed: true, extra: 1, extraReads }),
+      "stop",
+    );
+    assert.deepEqual(b.totals(), before);
+    assert.throws(() => b.reserve("later", "read", () => {}));
+  }
+});
+
+test("T-14 a read overflow leaves its operation ID and launch capacity available", (t) => {
+  const { db } = fixture(t);
+  const f = files({ ...sample, reads: Number.MAX_SAFE_INTEGER - 1 });
+  const b = budget(
+    db,
+    prepare(f, now),
+    f,
+    () => now,
+    () => 0,
+  );
+  b.reserve("last", "read", () => {});
+  assert.equal(b.totals().reads, Number.MAX_SAFE_INTEGER);
+  let calls = 0;
+  assert.throws(() => b.reserve("next", "read", () => ++calls));
+  assert.equal(calls, 0);
+  b.reserve("next", "manual", () => ++calls);
+  assert.equal(calls, 1);
+  assert.equal(b.totals().reads, Number.MAX_SAFE_INTEGER);
+  assert.equal(b.totals().launches, 1);
+  assert.equal(b.state(), "active");
 });

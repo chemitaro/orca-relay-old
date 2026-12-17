@@ -7,8 +7,8 @@ import { sub, transport, unsub } from "./hooks.ts";
 import { cli, mapping } from "./raw.ts";
 import { files, now, sample } from "./trial.ts";
 
-async function setup(t: TestContext) {
-  const f = files();
+async function setup(t: TestContext, reads = 0) {
+  const f = files({ ...sample, reads });
   const { net, calls } = transport();
   let ms = now;
   const commands: string[] = [];
@@ -487,4 +487,37 @@ test("T-12 reject a stale attachment before opening the Bot endpoint", async (t)
   await assert.rejects(app.admin("attach", { saved: true }));
   assert.deepEqual(commands, []);
   assert.equal(ports.size, 0);
+});
+
+test("T-14 repeated reads of one request count independently of launches", async (t) => {
+  const { app } = await setup(t, 5);
+  const rows = [
+    { request: "A", id: "a-1", task: "ChatGPT" },
+    { request: "A", id: "a-2", task: "Codex" },
+    { request: "A", id: "a-3", task: "ChatGPT + Codex" },
+    { request: "A", id: "a-4", task: "none" },
+    { request: "A", id: "a-5", task: "unknown" },
+    { request: "A", id: "a-6", task: "Codex" },
+  ];
+  async function counts() {
+    const s = await app.admin("status");
+    assert.ok(s && typeof s === "object" && "launches" in s);
+    return [s.reads, s.launches, s.phase];
+  }
+  assert.deepEqual(await counts(), [5, 0, "active"]);
+  await assert.rejects(app.admin("reserve", { kind: "read", ...rows[0] }));
+  for (const id of ["a-1", "a-2", "a-3", "a-4", "a-5", "a-6"]) {
+    assert.ok(rows.some((row) => row.request === "A" && row.id === id));
+    await app.admin("reserve", { kind: "read", id });
+  }
+  await assert.rejects(app.admin("reserve", { kind: "read", id: rows[0].id }));
+  assert.deepEqual(await counts(), [11, 0, "active"]);
+  const usage = { at: now, cents: 0, forecast: 0, orca: 0, confirmed: true };
+  await app.admin("usage", { ...usage, extraReads: 6, extra: 0 });
+  assert.deepEqual(await counts(), [17, 0, "active"]);
+  await app.admin("usage", { ...usage, extraReads: 0, extra: 19 });
+  assert.deepEqual(await counts(), [17, 19, "active"]);
+  await app.admin("reserve", { kind: "manual", id: "additional" });
+  assert.deepEqual(await counts(), [17, 20, "stop"]);
+  await assert.rejects(app.admin("reserve", { kind: "read", id: "a-7" }));
 });

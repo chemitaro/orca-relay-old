@@ -14,7 +14,7 @@ export const schema = z.strictObject({
   cents: count.max(2000),
   forecast: count,
   launches: count.max(19),
-  reads: count.max(4),
+  reads: count,
   confirmed: z.literal(true),
   exclusive: z.literal(true),
   trial: id,
