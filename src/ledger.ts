@@ -31,6 +31,7 @@ export type Message = {
   from: Side;
   input: Post;
   created: number;
+  controlDue?: number;
   registration: Registration;
   reply: string;
   task_ref?: string;
@@ -115,7 +116,7 @@ export class Ledger {
       message_id: m.message_id,
       queued: m.created,
       arrival_due: m.created + (r.arrivalMs ?? 120000),
-      response_due: r.due,
+      response_due: m.controlDue ?? r.due,
       task: m.task_ref
         ? this.sql.prepare("SELECT state,generation,expires FROM tasks WHERE id=?").get(m.task_ref)
         : null,
@@ -126,9 +127,12 @@ export class Ledger {
             : "unanswered"
           : null,
       delivery: job?.state,
-      missing: ["callback_accepted", "target_admitted", "fetch", "display"].filter(
-        (k) => first(k) === null,
-      ),
+      missing: (this.validatePost
+        ? m.from === "orca"
+          ? ["callback_accepted", "fetch"]
+          : ["target_admitted", "fetch", "display"]
+        : ["callback_accepted", "target_admitted", "fetch", "display"]
+      ).filter((k) => first(k) === null),
       next: held_reason
         ? m.from === "orca"
           ? "check subscription and attempts"
@@ -230,9 +234,9 @@ export class Ledger {
         in_reply_to: m.in_reply_to,
         scope_ref: r.scope,
         range: r.range,
-        response_due_at: new Date(r.due).toISOString(),
+        response_due_at: new Date(m.controlDue ?? r.due).toISOString(),
         reply_via:
-          answered || slot?.state === "completed" || !r[side].write
+          m.controlDue || answered || slot?.state === "completed" || !r[side].write
             ? null
             : { tool: "post_message", context_ref: r.id, reply_ref: m.reply },
       };
@@ -290,7 +294,7 @@ export class Ledger {
         .run(task, generation).changes,
     );
   }
-  validatePost?: (side: Side, input: Post, parent?: Message) => void;
+  validatePost?: (side: Side, input: Post, parent?: Message) => number | undefined;
   reserve?: (m: Message) => void;
   jobs() {
     return this.sql.prepare("SELECT * FROM jobs").all();
@@ -347,8 +351,16 @@ export class Ledger {
             this.valid(parent) &&
             parent.task_ref === p.task_ref,
         );
-      this.validatePost?.(side, p, parent);
-      if (p.kind === "request") {
+      const controlDue = this.validatePost?.(side, p, parent);
+      if (controlDue) {
+        check(
+          slot?.state === "completed" &&
+            side === "orca" &&
+            p.kind === "question" &&
+            !p.task_ref &&
+            !parent,
+        );
+      } else if (p.kind === "request") {
         check(side === "orca" && !slot && !parent && !p.task_ref);
         check(
           !this.sql
@@ -402,13 +414,14 @@ export class Ledger {
         from: side,
         input: p,
         created: this.now(),
+        controlDue,
         registration: r,
         reply: opaque(),
         task_ref: p.kind === "request" ? opaque() : p.task_ref,
         in_reply_to: parent?.message_id,
-        generation: slot ? Number(slot.generation) : undefined,
+        generation: slot && !controlDue ? Number(slot.generation) : undefined,
       };
-      if (slot) {
+      if (slot && !controlDue) {
         if (p.kind === "progress" && slot.state === "queued")
           this.sql.prepare("UPDATE tasks SET state='started' WHERE id=?").run(slot.id);
         if (p.kind === "question")

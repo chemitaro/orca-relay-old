@@ -1,7 +1,27 @@
 import { check, type Ledger, type Message } from "./ledger.ts";
 export function restrict(db: Ledger, enabled: () => boolean) {
+  db.sql.exec(
+    "CREATE TABLE control(singleton INTEGER PRIMARY KEY CHECK(singleton=1),operation TEXT,due INTEGER)",
+  );
   db.validatePost = (side, p, parent) => {
-    check(enabled() && db.now() < db.current().due);
+    check(enabled());
+    const control = db.sql.prepare("SELECT * FROM control").get();
+    if (control) {
+      const due = db.now() + 120000;
+      check(
+        !control.due &&
+          control.operation === p.client_msg_id &&
+          side === "orca" &&
+          p.kind === "question" &&
+          !p.claim_ref &&
+          p.processing_generation === undefined &&
+          !p.response_due_at &&
+          due < db.current().until - 600000,
+      );
+      db.sql.prepare("UPDATE control SET due=?").run(due);
+      return due;
+    }
+    check(db.now() < db.current().due);
     check(!db.sql.prepare("SELECT 1 FROM messages WHERE key=?").get(p.client_msg_id));
     const history = db.sql
       .prepare("SELECT data FROM messages ORDER BY seq")
@@ -48,4 +68,22 @@ export function restrict(db: Ledger, enabled: () => boolean) {
         );
     }
   };
+  return (id: string) =>
+    db.tx(() => {
+      check(
+        enabled() &&
+          id.trim() &&
+          id.length <= 256 &&
+          db.now() + 120000 < db.current().until - 600000,
+      );
+      check(
+        db.sql
+          .prepare(
+            "SELECT 1 FROM tasks WHERE state='completed' AND EXISTS(SELECT 1 FROM evidence WHERE id=tasks.result AND kind='fetch') AND EXISTS(SELECT 1 FROM evidence WHERE id=tasks.result AND kind='display')",
+          )
+          .get(),
+      );
+      check(!db.sql.prepare("SELECT 1 FROM messages WHERE key=?").get(id));
+      db.sql.prepare("INSERT INTO control VALUES(1,?,NULL)").run(id);
+    });
 }
