@@ -1,0 +1,39 @@
+{
+  "schema": "specdock.todo/v1",
+  "id": "t-8te4",
+  "title": "orca-relay実証：あなたが手を動かす約2時間の枠の日時を決める",
+  "kind": "act",
+  "status": "open",
+  "created_at": "2026-12-17T14:46:22Z",
+  "updated_at": "2026-12-17T14:46:22Z",
+  "origin": {
+    "by": "human",
+    "role": null
+  },
+  "body": "実証（経路b）は準備が整いました。このMacの前で最大2時間（あなたの作業は合計約30分、残りは待ち）。当日はChatGPT Proにサインインしたままにし、OpenAI Platformに入れるようにしておいてください。都合のよい日時をCTOに伝えてください。手順の一覧はCTOのチャットにあります。",
+  "options": [],
+  "recommendation": null,
+  "reply_to": "CTO",
+  "effort": "1m",
+  "due": "2026-12-20T14:59:59Z",
+  "snooze_until": null,
+  "scopes": {
+    "related": [],
+    "blocks": []
+  },
+  "links": [],
+  "tags": [],
+  "subtasks": [],
+  "resolution": null,
+  "history": [
+    {
+      "at": "2026-12-17T14:46:22Z",
+      "by": "human",
+      "role": null,
+      "action": "added",
+      "target": null,
+      "note": null,
+      "fields": []
+    }
+  ]
+}
