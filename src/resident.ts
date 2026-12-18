@@ -343,8 +343,8 @@ export function residentState(db: Ledger, c: Config, control: Control, init = fa
     };
   }
   function lookup(attempt?: string) {
-    if (!attempt) return "unknown";
     const row = management(sql);
+    if (!attempt) return "unknown";
     return row?.digest === hash(attempt) ? row.result : "unknown";
   }
   function safeIdle() {

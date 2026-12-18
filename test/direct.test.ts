@@ -1744,6 +1744,18 @@ test("T-20 status cannot keep business open with a missing management table", as
   assert.equal(counts().permit, false);
 });
 
+test("T-20 plain status stops business when the management table is missing", async (t) => {
+  const { app, attach, boundary, counts } = await managed(t);
+  await attach();
+  const { DatabaseSync } = await import("node:sqlite");
+  using sql = new DatabaseSync(boundary.file);
+  sql.exec("DROP TABLE management");
+  const result = (await app.admin("status")) as { attach_result: string; business: boolean };
+  assert.equal(result.attach_result, "unknown");
+  assert.equal(result.business, false);
+  assert.equal(counts().permit, false);
+});
+
 for (const [field, value, outcome] of [
   ["enabled", true, "mismatch"],
   ["prompt", "different instruction", "mismatch"],
