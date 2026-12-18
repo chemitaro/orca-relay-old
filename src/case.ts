@@ -87,3 +87,85 @@ export function restrict(db: Ledger, enabled: () => boolean) {
       db.sql.prepare("INSERT INTO control VALUES(1,?,NULL)").run(id);
     });
 }
+
+export function directCases(db: Ledger, profile: "daily" | "trial", enabled: () => boolean) {
+  check(db.profile === profile);
+  const { sql } = db;
+  function proof(id: string, kind: string) {
+    return !!sql.prepare("SELECT 1 FROM evidence WHERE id=? AND kind=?").get(id, kind);
+  }
+  db.validatePost = (side, p, parent) => {
+    const r = db.current();
+    check(enabled() && db.now() < r.due);
+    const history = sql
+      .prepare("SELECT data FROM messages WHERE room=? ORDER BY seq")
+      .all(r.conversation)
+      .map((row) => JSON.parse(String(row.data)) as Message);
+    const previous = history.findLast((x) => x.from === "dot");
+    if (previous) check(proof(previous.message_id, "display"));
+    if (p.kind === "request") {
+      check(side === "orca" && !p.task_ref && !parent && !p.claim_ref && !p.processing_generation);
+      if (history.length)
+        check(
+          profile === "daily" &&
+            history.at(-1)?.input.kind === "result" &&
+            !sql.prepare("SELECT 1 FROM jobs WHERE state!='accepted'").get(),
+        );
+      return;
+    }
+    const a = history.findLast((x) => x.input.kind === "request");
+    check(a?.task_ref && p.task_ref === a.task_ref && parent);
+    const task = sql.prepare("SELECT * FROM tasks WHERE id=? AND context=?").get(a.task_ref, r.id);
+    check(
+      task &&
+        task.state !== "completed" &&
+        task.generation === p.processing_generation &&
+        db.now() < Number(task.expires),
+    );
+    const messages = history.filter((x) => x.task_ref === a.task_ref);
+    const { unanswered } = db.questions(a.task_ref);
+    if (side === "orca") {
+      check(
+        !p.claim_ref &&
+          ["message", "answer"].includes(p.kind) &&
+          unanswered.length === 1 &&
+          parent.message_id === unanswered[0] &&
+          parent.input.kind === "question" &&
+          proof(parent.message_id, "display"),
+      );
+    } else {
+      check(
+        parent.message_id === a.message_id && ["progress", "question", "result"].includes(p.kind),
+      );
+      if (messages.length === 1) check(p.kind === "progress");
+      if (p.kind === "question") check(task.state === "started" && !unanswered.length);
+      if (task.state === "waiting_input") check(unanswered.length === 1 && p.kind === "progress");
+    }
+    if (profile === "daily") return;
+    const order = [
+      "request",
+      "progress",
+      "question",
+      "message",
+      "progress",
+      "progress",
+      "answer",
+      "result",
+    ];
+    check(order[messages.length] === p.kind && p.processing_generation === 1);
+    const [, start, , note, , , answer] = messages;
+    if (note) check(proof(note.message_id, "fetch"));
+    if (start) {
+      const elapsed = db.now() - start.created;
+      check(elapsed >= 0 && elapsed <= 600000);
+      if (messages.length === 4) check(elapsed < 300000);
+      if (messages.length === 5) check(elapsed >= 300000 && elapsed < 600000);
+    }
+    if (answer)
+      check(
+        proof(answer.message_id, "fetch") &&
+          db.now() > a.created + 300000 &&
+          task.state === "started",
+      );
+  };
+}

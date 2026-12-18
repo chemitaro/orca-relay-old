@@ -48,13 +48,16 @@ export class Ledger {
   sql: DatabaseSync;
   current: () => Registration;
   now: () => number;
+  readonly profile?: "daily" | "trial";
   constructor(
     path: string,
     current: () => Registration,
     now: () => number,
     verifyExisting?: Verify,
     options?: Parameters<typeof openStorage>[2],
+    profile?: "daily" | "trial",
   ) {
+    this.profile = profile;
     this.current = current;
     this.now = now;
     if (path === ":memory:") {
@@ -68,7 +71,8 @@ export class Ledger {
       this.sql.exec(`PRAGMA journal_mode=WAL;PRAGMA synchronous=FULL;PRAGMA foreign_keys=ON;PRAGMA busy_timeout=3000;
  CREATE TABLE IF NOT EXISTS messages(id TEXT PRIMARY KEY,room TEXT,seq INTEGER,tenant TEXT,producer TEXT,key TEXT,intent TEXT,data TEXT,UNIQUE(room,seq),UNIQUE(tenant,producer,key));
  CREATE TABLE IF NOT EXISTS positions(token TEXT PRIMARY KEY,binding TEXT,seq INTEGER);
- CREATE TABLE IF NOT EXISTS tasks(id TEXT PRIMARY KEY,context TEXT UNIQUE,request TEXT,state TEXT DEFAULT 'queued',generation INTEGER DEFAULT 1,claim TEXT,expires INTEGER,result TEXT);
+ CREATE TABLE IF NOT EXISTS tasks(id TEXT PRIMARY KEY,context TEXT ${profile === "daily" ? "" : "UNIQUE"},request TEXT,state TEXT DEFAULT 'queued',generation INTEGER DEFAULT 1,claim TEXT,expires INTEGER,result TEXT);
+ ${profile === "daily" ? "CREATE UNIQUE INDEX open_task ON tasks(context) WHERE state!='completed';" : ""}
  CREATE TABLE IF NOT EXISTS answers(parent TEXT PRIMARY KEY,answer TEXT UNIQUE);
  CREATE TABLE IF NOT EXISTS evidence(id TEXT,kind TEXT,at INTEGER,actor TEXT,generation INTEGER);
  CREATE TABLE IF NOT EXISTS sender(key TEXT PRIMARY KEY,data TEXT); CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY REFERENCES messages(id),state TEXT DEFAULT 'queued',reason TEXT);`);
@@ -359,7 +363,16 @@ export class Ledger {
           (!p.response_due_at || Date.parse(p.response_due_at) === r.due),
       );
       check(p.context_ref === r.id && r[opposite(side)].read);
-      const slot = this.sql.prepare("SELECT * FROM tasks WHERE context=?").get(r.id);
+      const slot =
+        this.profile === "daily"
+          ? p.kind === "request"
+            ? this.sql
+                .prepare("SELECT * FROM tasks WHERE context=? AND state!='completed'")
+                .get(r.id)
+            : this.sql
+                .prepare("SELECT * FROM tasks WHERE context=? AND id=?")
+                .get(r.id, p.task_ref ?? null)
+          : this.sql.prepare("SELECT * FROM tasks WHERE context=?").get(r.id);
       const parent = p.reply_ref
         ? this.find("json_extract(data,'$.reply')=?", p.reply_ref)
         : undefined;

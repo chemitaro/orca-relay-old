@@ -9,7 +9,7 @@ export function fixtureCheck(path: string) {
     return () => {};
   };
 }
-export function fixture(t: TestContext) {
+export function fixture(t: TestContext, profile?: "daily" | "trial") {
   const dir = mkdtempSync("../.workbench/tests/db-");
   const clock = { ms: 1000 };
   const config = {
@@ -31,6 +31,8 @@ export function fixture(t: TestContext) {
       () => config,
       () => clock.ms,
       fixtureCheck(`${dir}/data`),
+      undefined,
+      profile,
     );
     t.after(() => db.close());
     return db;
