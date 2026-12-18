@@ -3,14 +3,14 @@ import { lstatSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import test, { type TestContext } from "node:test";
 import { localHost } from "../src/bridge.ts";
 import { startDirect } from "../src/direct.ts";
-import { sub, transport } from "./hooks.ts";
+import { sub, transport, unsub } from "./hooks.ts";
 import { compatible } from "./preflight.test.ts";
 import { directFiles, now, sample } from "./trial.ts";
 
-function setup(t: TestContext, profile = "trial") {
+function setup(t: TestContext, profile = "trial", patch = {}) {
   const root = mkdtempSync("../.workbench/tests/direct-");
   t.after(() => rmSync(root, { recursive: true, force: true }));
-  const f = directFiles({ profile });
+  const f = directFiles({ profile, ...patch });
   writeFileSync(root + "/trial.json", f.read("trial.json"), { mode: 0o600 });
   const file = root + "/ledger.sqlite3";
   const files = {
@@ -290,7 +290,13 @@ test("T-11 trial reconciles the same question despite lost receipt and clock dri
 });
 
 test("T-11 daily reopens idle SQLite, discovers the same subscription and stops before shutting down its client", async (t) => {
-  const env = setup(t, "daily");
+  const deadline = now + 6600000;
+  const env = setup(t, "daily", {
+    keyUntil: deadline,
+    approvalUntil: deadline,
+    end: deadline,
+    reconciliation: { approved: true, from: now, until: deadline },
+  });
   const { b, ports, dot, advance } = env;
   let permit = false,
     children = 0,
@@ -332,6 +338,17 @@ test("T-11 daily reopens idle SQLite, discovers the same subscription and stops 
     return app;
   };
   const first = await open();
+  const warnings = async (app: App) => {
+    const status = (await app.admin("status")) as { warnings: unknown[] };
+    const notices = (await app.admin("notices")) as { lead?: number }[];
+    assert.deepEqual(
+      status.warnings,
+      notices.filter((n) => n.lead),
+    );
+    return structuredClone(status.warnings);
+  };
+  const early = ["key", "approval"].map((kind) => ({ kind, deadline, lead: 86400000 }));
+  assert.deepEqual(await warnings(first), early);
   await first.admin("arm");
   await dot("events/subscribe", { ...sub(), arguments: { context_ref: sample.context } });
   await first.admin("attach", { saved: true });
@@ -359,6 +376,25 @@ test("T-11 daily reopens idle SQLite, discovers the same subscription and stops 
     text: "成果",
   });
   assert.equal(result.in_reply_to, request.message_id);
+  advance(now + 3000000 - b.now());
+  await app.tick();
+  const expected = [
+    ...early,
+    ...early.map((w) => ({ ...w, lead: 3600000 })),
+    { kind: "subscription", deadline: now + 3600000, lead: 600000 },
+  ];
+  assert.deepEqual(await warnings(app), expected);
+  assert.deepEqual(await warnings(app), expected);
+  await app.admin("drain");
+  assert.equal(permit, false);
+  advance(6000);
+  await app.tick();
+  assert.equal(((await app.admin("status")) as { phase: string }).phase, "drain");
+  assert.deepEqual([...ports.keys()], [sample.dotPort]);
+  assert.equal(stops, 1);
+  const cancel = { ...unsub, arguments: { context_ref: sample.context } };
+  assert.deepEqual(await dot("events/unsubscribe", cancel), {});
+  assert.deepEqual(await dot("events/unsubscribe", cancel), {});
   await app.admin("stop");
   assert.equal(permit, false);
   assert.equal(stops, 2);

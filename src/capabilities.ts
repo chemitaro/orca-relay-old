@@ -76,39 +76,65 @@ export async function latestRun(m: Attachment, execute: Raw) {
   check(!row || row.automationId === m.automation);
   return row;
 }
+export class CapabilityFailure extends Error {
+  readonly report;
+  constructor(name: string, reason: string, unavailable = false) {
+    super(unavailable ? "unknown" : "incompatible");
+    this.report = { check: name, reason };
+  }
+}
 export async function checkCapabilities(
   input: unknown,
   execute: Raw,
   valid: () => boolean = () => true,
 ) {
-  const m = attachment.parse(input);
-  const run: Raw = async (args) => {
-    check(valid());
-    const raw = await execute(args);
-    check(valid() && raw.isWellFormed() && Buffer.byteLength(raw) <= 65536);
-    return raw;
-  };
-  for (const [group, op, usage] of commands) {
-    const help = await run([group, op, "--help"]);
-    const lines = help.split(/\r?\n/).filter((l) => l.startsWith("Usage:"));
-    check(lines.length === 1 && lines[0] === `Usage: orca ${group} ${op} ${usage}`);
+  let name = "preflight";
+  try {
+    const m = attachment.parse(input);
+    const run: Raw = async (args) => {
+      check(valid());
+      name = args.slice(0, 2).join(" ") + (args.at(-1) === "--help" ? " --help" : "");
+      const raw = await execute(args).catch((error: unknown) => {
+        throw new CapabilityFailure(
+          name,
+          "execution",
+          error instanceof Error && error.message === "unknown",
+        );
+      });
+      if (!raw.trim()) throw new CapabilityFailure(name, "missing");
+      check(valid() && raw.isWellFormed() && Buffer.byteLength(raw) <= 65536);
+      return raw;
+    };
+    for (const [group, op, usage] of commands) {
+      const help = await run([group, op, "--help"]);
+      const lines = help.split(/\r?\n/).filter((l) => l.startsWith("Usage:"));
+      check(lines.length === 1 && lines[0] === `Usage: orca ${group} ${op} ${usage}`);
+    }
+    return await directTarget(() => m, run, valid).perform(async (guard) => {
+      const row = await latestRun(m, run);
+      guard();
+      check(
+        !row ||
+          [
+            "completed",
+            "dispatch_failed",
+            "skipped_precheck",
+            "skipped_missed",
+            "skipped_unavailable",
+            "skipped_needs_interactive_auth",
+          ].includes(row.status),
+      );
+      await readChat(m, run);
+      guard();
+      return { history: row ? "observed" : "empty" };
+    });
+  } catch (error) {
+    if (error instanceof CapabilityFailure) throw error;
+    const runtime =
+      error instanceof z.ZodError &&
+      error.issues.some(
+        (issue) => issue.path.join(".") === "_meta.runtimeId" && issue.code === "invalid_value",
+      );
+    throw new CapabilityFailure(name, runtime ? "runtime" : "shape");
   }
-  return directTarget(() => m, run, valid).perform(async (guard) => {
-    const row = await latestRun(m, run);
-    guard();
-    check(
-      !row ||
-        [
-          "completed",
-          "dispatch_failed",
-          "skipped_precheck",
-          "skipped_missed",
-          "skipped_unavailable",
-          "skipped_needs_interactive_auth",
-        ].includes(row.status),
-    );
-    await readChat(m, run);
-    guard();
-    return { history: row ? "observed" : "empty" };
-  });
 }

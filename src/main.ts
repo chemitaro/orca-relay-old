@@ -270,7 +270,7 @@ export async function manage(
 }
 
 import { localCli } from "./automation.ts";
-import { checkCapabilities } from "./capabilities.ts";
+import { CapabilityFailure, checkCapabilities } from "./capabilities.ts";
 import {
   adminClient,
   adminServer,
@@ -503,6 +503,13 @@ async function trialMain(args: string[]) {
   }
 }
 function closed(error?: unknown) {
+  if (process.argv[2] === "--check-b") {
+    const report =
+      error instanceof CapabilityFailure ? error.report : { check: "preflight", reason: "invalid" };
+    process.stderr.write(JSON.stringify(report) + "\n");
+    process.exitCode = 1;
+    return;
+  }
   if (error instanceof Error && error.message === "remaining: inspection copy")
     process.stderr.write("remaining: inspection copy\n");
   else process.stderr.write("check remaining ledger files\n");

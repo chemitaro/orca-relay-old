@@ -107,7 +107,7 @@ export async function startDirect(mode: string, b: Boundary) {
       db,
       c,
       b.mono,
-      () => unchanged() && (!state || !!state.own()),
+      () => unchanged() && (!state || !!state.monitorOwner()),
       resume,
     );
     const daily = resume ? dailyTools(db, Buffer.from(trial.seal, "base64")) : undefined;
@@ -297,9 +297,9 @@ export async function startDirect(mode: string, b: Boundary) {
     }
     let disabled = false,
       shutdown: Promise<void> | undefined;
-    function disable() {
+    function disable(draining = false) {
       if (!disabled && state) {
-        state.stop();
+        state.stop(draining);
         disabled = true;
       }
     }
@@ -319,7 +319,7 @@ export async function startDirect(mode: string, b: Boundary) {
     }
     function drain() {
       try {
-        disable();
+        disable(true);
       } finally {
         quota.drain();
         life.drain();
@@ -495,10 +495,7 @@ export async function startDirect(mode: string, b: Boundary) {
       }
       if (command === "drain") {
         drain();
-        if (supervisor) {
-          stop();
-          await shutdown;
-        }
+        if (life.state() === "stop") stop();
         return;
       }
       if (command === "receipt") {
@@ -531,6 +528,7 @@ export async function startDirect(mode: string, b: Boundary) {
           remaining: c.launchLimit - u.launches,
           tools,
           events,
+          warnings: quota.notices(),
           key_until: c.keyUntil,
           approval_until: c.approvalUntil,
           phase: life.state(),

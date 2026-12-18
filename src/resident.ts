@@ -93,14 +93,22 @@ export function residentState(db: Ledger, c: Config, control: Control, init = fa
         sql.exec("DELETE FROM permissions WHERE used=0");
     });
   }
-  function own() {
+  let draining = false;
+  function owner(stopped: boolean) {
     const row = sql
-      .prepare("SELECT * FROM resident WHERE epoch=? AND owner=? AND stopped=0")
-      .get(epoch, process.pid);
-    check(row && control.allowed() && db.now() >= Number(row.last) && db.now() < c.due);
+      .prepare("SELECT * FROM resident WHERE epoch=? AND owner=? AND stopped=?")
+      .get(epoch, process.pid, Number(stopped));
+    check(
+      row && control.allowed() === !stopped && db.now() >= Number(row.last) && db.now() < c.due,
+    );
     return row;
   }
-  function stop() {
+  const own = () => owner(false);
+  function monitorOwner() {
+    if (draining && control.resources) verifyOriginal(sql, control.resources, "operation.json");
+    return owner(draining);
+  }
+  function stop(drain = false) {
     try {
       if (control.resources) verifyOriginal(sql, control.resources, "operation.json");
       control.disable();
@@ -112,6 +120,7 @@ export function residentState(db: Ledger, c: Config, control: Control, init = fa
     } finally {
       check(sql.prepare("UPDATE resident SET stopped=1 WHERE epoch=?").run(epoch).changes === 1);
     }
+    draining = drain;
   }
   function attempt() {
     const row = own(),
@@ -134,7 +143,7 @@ export function residentState(db: Ledger, c: Config, control: Control, init = fa
       .prepare("UPDATE resident SET attempts=0,attempted=NULL,last=? WHERE epoch=?")
       .run(db.now(), epoch);
   }
-  return { acquire, own, stop, attempt, child, available, idle: () => idle(sql) };
+  return { acquire, own, monitorOwner, stop, attempt, child, available, idle: () => idle(sql) };
 }
 type Child = {
   pid: number;
@@ -189,10 +198,10 @@ export function supervise(
     if (stopped || checking || !child) return;
     checking = true;
     try {
-      state.own();
+      state.monitorOwner();
       const ok = child.alive() && (await child.ready());
       if (stopped) return;
-      state.own();
+      state.monitorOwner();
       if (ok && child.alive()) {
         ready = true;
         last = now();

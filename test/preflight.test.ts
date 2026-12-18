@@ -145,19 +145,36 @@ test("T-04 check capabilities using only help and four reads, without a version 
     ["chats", "read", "runs", "show"],
   );
   for (let i = 0; i < calls.length; i++) {
-    for (const failure of ["missing", "oversize", "throw", "duplicate", "runtime"]) {
+    for (const failure of ["empty", "missing", "oversize", "throw", "duplicate", "runtime"]) {
       if (calls[i].at(-1) === "--help" && ["duplicate", "runtime"].includes(failure)) continue;
       let n = 0;
       await assert.rejects(
         checkCapabilities(directMapping, async (args) => {
           const raw = compatible(args);
           if (n++ !== i) return raw;
+          if (failure === "empty") return "";
           if (failure === "throw") throw Error("timeout");
           if (failure === "oversize") return raw + " ".repeat(65537);
           if (failure === "duplicate") return raw.replace("{", '{ "o\\u006b": false,');
           if (failure === "runtime") return raw.replace('"runtime"', '"other"');
           return raw.includes("Usage:") ? raw.replace("--json", "--other") : "{}";
         }),
+        (error) => {
+          const [group, op] = calls[i];
+          const help = calls[i].at(-1) === "--help";
+          assert.deepEqual((error as { report: unknown }).report, {
+            check: `${group} ${op}${help ? " --help" : ""}`,
+            reason:
+              failure === "throw"
+                ? "execution"
+                : failure === "runtime"
+                  ? "runtime"
+                  : failure === "empty"
+                    ? "missing"
+                    : "shape",
+          });
+          return true;
+        },
       );
       assert.equal(n, i + 1);
     }
