@@ -24,7 +24,10 @@
   "botPort": 5502,
   "origin": "",
   "executable": "",
-  "version": "1.4.313",
+  "contract": 1,
+  "profile": "trial",
+  "executableHash": "",
+  "reconciliation": { "approved": false, "from": 0, "until": 0 },
   "forwarder": "forwarder",
   "bot": "bot",
   "seal": "seal"

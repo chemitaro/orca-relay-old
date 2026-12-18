@@ -10,7 +10,7 @@ import { handle, type Side } from "./mcp.ts";
 import { monitor } from "./monitor.ts";
 import { readReceipt, receiptJournal } from "./receipt.ts";
 import { invokeTool } from "./service.ts";
-import { type Files, prepare, type Trial } from "./trial.ts";
+import { type directSchema, type Files, prepare, type Trial } from "./trial.ts";
 import { type Network, TrialSubscriptions } from "./webhook.ts";
 
 const outgoing = new WeakMap<Response, () => boolean>();
@@ -29,7 +29,7 @@ type Boundary = {
     handle: (r: Request) => Promise<Response>,
   ) => Promise<(reply?: Request) => void>;
 };
-export function registration(c: Trial): Registration {
+export function registration(c: Trial | z.infer<typeof directSchema>): Registration {
   const party = (s: string, connection: string) => ({
     connection,
     producer: `${c.trial}-${s}`,

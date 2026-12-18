@@ -48,3 +48,21 @@ export function files(config: unknown = sample) {
     fresh: () => !Array.from(values.keys()).some((k) => k.startsWith("ledger.sqlite3")),
   };
 }
+
+import { directMapping } from "./raw.ts";
+export function directFiles(patch: Record<string, unknown> = {}) {
+  const { version, ...base } = sample;
+  const f = files({
+    ...base,
+    profile: "trial",
+    contract: 1,
+    executableHash: "b".repeat(64),
+    reconciliation: { approved: true, from: now, until: sample.end },
+    ...patch,
+  });
+  f.values.set(
+    "attach.json",
+    JSON.stringify({ ...directMapping, trial: sample.context, range: sample.range }),
+  );
+  return { ...f, executableHash: () => "b".repeat(64) };
+}

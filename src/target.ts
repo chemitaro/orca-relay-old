@@ -106,6 +106,29 @@ export function checkChats(m: Attachment, value: unknown, self = false) {
   );
   if (self) check(rows[0].self && chats.filter((c) => c.self).length === 1);
 }
+// JSON.parse validates syntax first. Scan complete quoted tokens so escaped duplicate names
+// are rejected before a last-value-wins interpretation can reach any permission check.
+export function uniqueJson(raw: string): unknown {
+  check(raw.isWellFormed() && Buffer.byteLength(raw) <= 65536);
+  const value: unknown = JSON.parse(raw);
+  const objects: Set<string>[] = [];
+  for (const match of raw.matchAll(/"(?:[^"\\]|\\.)*"\s*:?|[{}]/g)) {
+    const token = match[0];
+    if (token === "{") objects.push(new Set());
+    else if (token === "}") objects.pop();
+    else {
+      const key = token.endsWith(":");
+      const text: string = JSON.parse(key ? token.slice(0, -1) : token);
+      check(text.isWellFormed());
+      if (key) {
+        const names = objects.at(-1);
+        check(names && !names.has(text));
+        names.add(text);
+      }
+    }
+  }
+  return value;
+}
 export function resultOf(raw: string, m: Attachment) {
   check(Buffer.byteLength(raw) <= 65536);
   return z
@@ -115,7 +138,7 @@ export function resultOf(raw: string, m: Attachment) {
       _meta: z.object({ runtimeId: z.literal(m.runtimeId) }),
       result: z.record(z.string(), z.unknown()),
     })
-    .parse(JSON.parse(raw)).result;
+    .parse(uniqueJson(raw)).result;
 }
 export function directTarget(read: () => unknown, execute: Raw, epoch: () => unknown) {
   const m = attachment.parse(read());

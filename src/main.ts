@@ -270,9 +270,17 @@ export async function manage(
 }
 
 import { localCli } from "./automation.ts";
+import { checkCapabilities } from "./capabilities.ts";
 import { recover, verifyOwner } from "./drain.ts";
-import { mayReply, registration, startB } from "./p0.ts";
-import { databaseFiles, preflight, privateFiles, schema } from "./trial.ts";
+import { mayReply, registration } from "./p0.ts";
+import {
+  databaseFiles,
+  directSchema,
+  preflight,
+  prepareDirect,
+  privateFiles,
+  schema,
+} from "./trial.ts";
 
 async function trialMain(args: string[]) {
   check(args.length === 2 && args[1]);
@@ -282,7 +290,7 @@ async function trialMain(args: string[]) {
   process.umask(0o077);
   if (args[0] === "--inspect") {
     const raw = files.read("trial.json");
-    const config = schema.parse(JSON.parse(raw));
+    const config = schema.or(directSchema).parse(JSON.parse(raw));
     const names = [
       "forwarder",
       "bot",
@@ -350,19 +358,21 @@ async function trialMain(args: string[]) {
       },
     });
   }
-  const app = await startB(args, {
-    files: () => files,
-    listen,
-    network,
-    now: Date.now,
-    mono: () => performance.now(),
-    execute: localCli,
-    database: (r) => {
-      check(files.fresh());
-      return new Ledger(file, () => r, Date.now);
+  const initial = prepareDirect(files, Date.now());
+  const report = await checkCapabilities(
+    initial.mapping,
+    localCli(initial.config.executable),
+    () => {
+      const current = prepareDirect(files, Date.now());
+      return JSON.stringify(initial) === JSON.stringify(current);
     },
-  });
-  return manage({ ...app, stop: app.close, stopOnEnd: true });
+  );
+  if (args[0] === "--check-b") {
+    process.stdout.write(`${JSON.stringify(report)}\n`);
+    return;
+  }
+  // New business entry stays closed until direct delivery is wired.
+  throw Error("disabled");
 }
 function closed(error?: unknown) {
   if (error instanceof Error && error.message === "remaining: inspection copy")
@@ -371,7 +381,7 @@ function closed(error?: unknown) {
   process.stderr.write("closed\n");
   process.exitCode = 1;
 }
-if (import.meta.main && process.argv[2] === "--enable-b") {
+if (import.meta.main && ["--enable-b", "--check-b"].includes(process.argv[2])) {
   trialMain(process.argv.slice(2)).catch(closed);
 } else if (import.meta.main && process.argv[2] === "--preflight") {
   process.exitCode = preflight(process.argv.slice(2), privateFiles, Date.now());

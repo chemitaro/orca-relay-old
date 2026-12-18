@@ -1,4 +1,7 @@
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { z } from "zod";
+import { attachment, uniqueJson } from "./target.ts";
 
 const id = z.string().regex(/^[a-zA-Z0-9_-]{1,128}$/);
 const count = z.int().nonnegative();
@@ -36,6 +39,7 @@ export const schema = z.strictObject({
 });
 export type Trial = z.infer<typeof schema>;
 export type Files = {
+  executableHash?: (file: string) => string;
   identity?: (name: string) => string | undefined;
   read: (name: string) => string;
   fresh: () => boolean;
@@ -61,6 +65,10 @@ export function privateFiles(path: string): Files {
     if (dirname(dir) === dir) break;
   }
   return {
+    executableHash(file) {
+      check(realpathSync(file) === file && lstatSync(file).isFile());
+      return createHash("sha256").update(readFileSync(file)).digest("hex");
+    },
     identity(name) {
       const stat = lstatSync(join(root, name), { throwIfNoEntry: false, bigint: true });
       if (!stat) return;
@@ -109,9 +117,44 @@ export function prepare(files: Files, now: number) {
 export function preflight(args: string[], open: (path: string) => Files, now: number) {
   try {
     if (args.length !== 2 || args[0] !== "--preflight" || !args[1]) return 1;
-    prepare(open(args[1]), now);
+    prepareDirect(open(args[1]), now);
     return 0;
   } catch {
     return 1;
   }
+}
+
+export const directSchema = schema.omit({ version: true }).extend({
+  contract: z.literal(1),
+  profile: z.enum(["trial", "daily"]),
+  executableHash: z.string().regex(/^[a-f0-9]{64}$/),
+  reconciliation: z.strictObject({
+    approved: z.literal(true),
+    from: z.int().positive(),
+    until: z.int().positive(),
+  }),
+});
+export function prepareDirect(files: Files, now: number) {
+  const raw = files.read("trial.json"),
+    config = directSchema.parse(uniqueJson(raw)),
+    c = config;
+  const mapping = attachment.parse(uniqueJson(files.read("attach.json")));
+  check(
+    mapping.trial === c.context && mapping.generation === c.generation && mapping.range === c.range,
+  );
+  check(files.executableHash?.(c.executable) === c.executableHash);
+  const forwarder = key(files.read(c.forwarder)),
+    bot = key(files.read(c.bot)),
+    seal = key(files.read(c.seal));
+  check(new Set([forwarder, bot, seal]).size === 3);
+  check(files.fresh() && c.dotPort !== c.botPort && c.cents + c.forecast <= 3000);
+  check(c.approved <= c.start && c.start <= now && now < c.due && c.due < c.end - 600000);
+  check(
+    c.reconciliation.from >= c.approved &&
+      c.reconciliation.from < c.reconciliation.until &&
+      c.reconciliation.until <= c.end,
+  );
+  if (c.profile === "trial")
+    check(c.end <= c.start + 10800000 && c.end <= c.approved + 14 * 86400000);
+  return { raw, config, mapping, forwarder, bot, seal };
 }
