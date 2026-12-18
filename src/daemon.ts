@@ -113,6 +113,7 @@ export function controlFile(root: string, stamp: string) {
   return {
     init: () => store(true, true),
     disable: () => store(false),
+    disabled: () => privateRead(file, true) === JSON.stringify({ stamp, allowed: false }),
     allowed: () => privateRead(file, true) === JSON.stringify({ stamp, allowed: true }),
   };
 }

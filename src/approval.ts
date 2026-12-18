@@ -17,7 +17,7 @@ import { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import { managementFiles, verifyOwner } from "./drain.ts";
 import { check, opaque } from "./ledger.ts";
-import { idle } from "./resident.ts";
+import { idle, verifyHistory } from "./resident.ts";
 import { privateRead } from "./start.ts";
 import { inspectStorage } from "./storage.ts";
 import { attachment, uniqueJson } from "./target.ts";
@@ -143,20 +143,8 @@ function stopped(e: Entry, alive: (pid: number) => boolean, transfer: boolean) {
             hash(id),
         );
       }
+      verifyHistory(sql);
       if (transfer) {
-        for (const table of [
-          "jobs",
-          "tasks",
-          "messages",
-          "evidence",
-          "sender",
-          "answers",
-          "positions",
-        ]) {
-          check(
-            sql.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(table),
-          );
-        }
         check(idle(sql, true));
         const u = sql
           .prepare(
@@ -448,6 +436,13 @@ export function approvalLock(
     ) {
       inspect(root);
       check(!state.permit);
+      function noCopies() {
+        for (const e of history) {
+          check(location(e.root) === e.directory);
+          check(!readdirSync(e.root).some((name) => name.startsWith("inspect-")));
+        }
+      }
+      noCopies();
       function empty(e: Entry) {
         check(location(e.root) === e.directory);
         for (const name of [
@@ -474,6 +469,7 @@ export function approvalLock(
       const closing = { phase: "withdrawing", history, removed };
       save(closing);
       inspect(root);
+      noCopies();
       remove();
       removed.push(root);
       for (const h of history) if (removed.includes(h.root)) empty(h);
@@ -481,6 +477,7 @@ export function approvalLock(
       if (history.every((h) => removed.includes(h.root))) {
         verify();
         check(readdirSync(area).sort().join(",") === "lock,record.json");
+        noCopies();
         unlinkSync(file);
         check(stamp() === fixed);
         unlinkSync(lock);

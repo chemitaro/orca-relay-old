@@ -184,6 +184,17 @@ export class Ledger {
         m.generation
     )
       return false;
+    if (this.profile === "daily" && m.from === "orca" && m.task_ref && m.input.kind !== "request") {
+      const task = this.sql
+        .prepare("SELECT generation,expires FROM tasks WHERE id=?")
+        .get(m.task_ref);
+      if (
+        !task ||
+        task.generation !== m.input.processing_generation ||
+        !(this.now() < Number(task.expires))
+      )
+        return false;
+    }
     if (m.task_ref && m.from === "dot") {
       const slot = this.sql.prepare("SELECT * FROM tasks WHERE id=?").get(m.task_ref);
       if (

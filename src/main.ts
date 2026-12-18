@@ -6,6 +6,7 @@ import { approvalLock } from "./approval.ts";
 import { check, Ledger } from "./ledger.ts";
 import { runner } from "./orca.ts";
 import { disconnected, written } from "./receipt.ts";
+import { stopResident } from "./resident.ts";
 import { type Inventory, inspect, launch } from "./runtime.ts";
 import { boot, privateRead } from "./start.ts";
 import { network } from "./webhook.ts";
@@ -451,6 +452,40 @@ async function trialMain(args: string[]) {
     }
     return;
   }
+  if (mode === "--stop-b") {
+    check(c.profile === "daily");
+    const approval = approvalLock(c.approval);
+    try {
+      const daemon = () => daemonFiles(root, c.dotPort, c.botPort);
+      const d = daemon();
+      const release = await exclusive(d.lock);
+      try {
+        const control = controlFile(root, d.stamp);
+        const result = stopResident(
+          file,
+          c,
+          files,
+          {
+            approval,
+            allowed: () => daemon().stamp === d.stamp && control.allowed(),
+            disabled: () => {
+              check(daemon().stamp === d.stamp);
+              return control.disabled();
+            },
+            disable: control.disable,
+          },
+          processAlive,
+          Date.now,
+        );
+        process.stdout.write(JSON.stringify({ result }) + "\n");
+      } finally {
+        release();
+      }
+    } finally {
+      approval.close();
+    }
+    return;
+  }
   const execute = localCli(c.executable);
   if (mode === "--check-b") {
     const initial = prepareDirect(files, Date.now());
@@ -537,7 +572,9 @@ function closed(error?: unknown) {
 }
 if (
   import.meta.main &&
-  ["--enable-b", "--check-b", "--init-b", "--serve-b", "--admin-b"].includes(process.argv[2])
+  ["--enable-b", "--check-b", "--init-b", "--serve-b", "--stop-b", "--admin-b"].includes(
+    process.argv[2],
+  )
 ) {
   trialMain(process.argv.slice(2)).catch(closed);
 } else if (import.meta.main && process.argv[2] === "--preflight") {

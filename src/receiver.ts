@@ -44,10 +44,15 @@ export function receiverPort(
   now: () => number,
   valid: () => boolean,
   pending: () => unknown,
-  invoke: (op: Operation, key?: string, messageId?: string) => Promise<unknown>,
+  invoke: (
+    op: Operation,
+    key: string | undefined,
+    messageId: string | undefined,
+    bind: (guard: () => boolean) => void,
+  ) => Promise<unknown>,
 ) {
   const tokens = new Map<string, number>();
-  return async (r: Request) => {
+  return async (r: Request, bind: (guard: () => boolean) => void = () => {}) => {
     try {
       const url = new URL(r.url);
       check(
@@ -93,6 +98,7 @@ export function receiverPort(
         op,
         query && "client_msg_id" in query ? query.client_msg_id : undefined,
         query && "message_id" in query ? query.message_id : undefined,
+        bind,
       );
       check(valid());
       return Response.json(result);

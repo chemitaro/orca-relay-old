@@ -219,7 +219,7 @@ export function recover(
 ) {
   try {
     verifyOwner(db.sql, raw, alive);
-    quarantine(db);
+    if (db.profile !== "daily") quarantine(db);
   } catch (e) {
     db.close();
     throw e;

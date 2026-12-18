@@ -163,6 +163,7 @@ test("T-10 only one local forwarder and file-based credentials are accepted", ()
 
 import { lstatSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { registration } from "../src/p0.ts";
+import * as resident from "../src/resident.ts";
 import { openResident } from "../src/resident.ts";
 
 test("T-10 init and two clean SQLite reopens verify copies and preserve the same owner", (t) => {
@@ -260,7 +261,7 @@ function generations(t: import("node:test").TestContext) {
     };
     for (const name of ["admin", "client-key", "client.json", "daemon.json"])
       write(join(root, name), "mock");
-    const open = (init: boolean) => {
+    const open = (init: boolean, at = now) => {
       const approval = approvalLock("trial", { home, sync: () => {} });
       try {
         return openResident(
@@ -270,7 +271,7 @@ function generations(t: import("node:test").TestContext) {
           registration(trial.config),
           { ...control, approval },
           () => false,
-          () => now,
+          () => at,
           init,
         );
       } finally {
@@ -280,6 +281,29 @@ function generations(t: import("node:test").TestContext) {
     return {
       root,
       open,
+      stop(at = now, alive = (_pid: number) => false, interrupt = false) {
+        const approval = approvalLock("trial", { home, sync: () => {} });
+        try {
+          return resident.stopResident(
+            path,
+            trial.config,
+            files,
+            {
+              ...control,
+              approval,
+              disabled: () => !control.allowed(),
+              disable() {
+                control.disable();
+                if (interrupt) throw Error("interrupted");
+              },
+            },
+            alive,
+            () => at,
+          );
+        } finally {
+          approval.close();
+        }
+      },
       c: trial.config,
       permit: { root, config: sha(trial.raw), attachment: sha(f.read("attach.json")) },
     };
@@ -397,8 +421,8 @@ test("T-10 final withdrawal preserves the approval on partial failure and remove
       g.open(true);
       const app = g.open(false);
       assert.ok(app);
-      app.state.stop();
       app.db.close();
+      assert.equal(g.stop(g === first ? now : now + 10800000), "stopped");
     }
     const remove = (root: string) => {
       const lock = approvalLock("trial", { home, sync: () => {} });
@@ -408,11 +432,18 @@ test("T-10 final withdrawal preserves the approval on partial failure and remove
           () => false,
           now + 10800000,
           () => {
-            for (const name of readdirSync(root))
-              if (name !== "trial.json") {
-                rmSync(join(root, name));
-                if (fail) throw Error("partial");
-              }
+            const names = [
+              "forwarder",
+              "bot",
+              "seal",
+              "attach.json",
+              "receiver",
+              ...managementFiles,
+              ...databaseFiles.slice(1),
+              databaseFiles[0],
+            ];
+            removal(root, fail ? names.slice(0, 1) : names)();
+            if (fail) throw Error("partial");
           },
         );
       } finally {
@@ -426,6 +457,12 @@ test("T-10 final withdrawal preserves the approval on partial failure and remove
     } else {
       remove(first.root);
       assert.ok(lstatSync(area).isDirectory());
+      const copy = join(first.root, "inspect-abandoned");
+      mkdirSync(copy);
+      assert.throws(() => remove(next.root));
+      assert.ok(lstatSync(record).isFile());
+      assert.ok(lstatSync(copy).isDirectory());
+      rmSync(copy, { recursive: true });
       remove(next.root);
       assert.equal(lstatSync(area, { throwIfNoEntry: false }), undefined);
     }
@@ -489,4 +526,104 @@ test("T-10 a missing work ledger cannot prove that handover is idle", (t) => {
   old.db.close();
   authorize();
   assert.throws(() => next.open(true));
+});
+
+import { DatabaseSync } from "node:sqlite";
+import { managementFiles, recover } from "../src/drain.ts";
+import { removal } from "../src/main.ts";
+
+test("daily inspection preserves queued work and the running permit", (t) => {
+  const { first } = generations(t);
+  first.open(true);
+  const app = first.open(false);
+  assert.ok(app);
+  app.db.sql.exec("PRAGMA foreign_keys=OFF; INSERT INTO jobs(id) VALUES('pending')");
+  const inspection = recover(
+    app.db,
+    readFileSync(join(first.root, "trial.json"), "utf8"),
+    () => false,
+    () => {},
+  );
+  try {
+    assert.equal(inspection.jobs()[0].state, "queued");
+    assert.equal(app.state.own().stopped, 0);
+  } finally {
+    inspection.stop();
+  }
+});
+
+test("offline stop checks absence and time, then prevents restart even for unused registrations", (t) => {
+  for (const late of [false, true]) {
+    const { first, next, authorize } = generations(t);
+    first.open(true);
+    assert.throws(() => first.stop(now, () => true));
+    assert.throws(() => first.stop(now - 1));
+    const at = late ? Math.max(first.c.keyUntil, first.c.approvalUntil, first.c.end) + 1 : now;
+    assert.equal(first.stop(at), "stopped");
+    assert.equal(first.stop(at), "stopped");
+    assert.throws(() => first.open(false));
+    authorize();
+    if (late) assert.throws(() => next.open(true));
+    else next.open(true);
+  }
+});
+
+test("offline stop preserves an interrupted revocation and rejects a prior transfer permit", (t) => {
+  const { first, next, authorize } = generations(t);
+  first.open(true);
+  assert.throws(() => first.stop(now, () => false, true), /interrupted/);
+  assert.throws(() => first.open(false));
+  assert.throws(() => first.stop());
+  authorize();
+  assert.throws(() => next.open(true));
+  const other = generations(t);
+  other.first.open(true);
+  other.authorize();
+  assert.throws(() => other.first.stop());
+});
+
+test("expired subscription and pending jobs are isolated without deleting the history", (t) => {
+  const { first, next, authorize } = generations(t);
+  first.open(true);
+  const app = first.open(false);
+  assert.ok(app);
+  const sql = app.db.sql;
+  sql.prepare("INSERT INTO reservations VALUES('check','challenge',?)").run(now);
+  sql
+    .prepare("INSERT INTO subscriptions VALUES('sub',1,'life',?,?, 'sealed','active')")
+    .run(now + 10, JSON.stringify(app.db.current()));
+  const saved = app.db.post("orca", { ...msg, context_ref: first.c.context, kind: "request" });
+  app.db.close();
+  assert.equal(first.stop(now + 10), "stopped");
+  const db = new DatabaseSync(join(first.root, databaseFiles[0]));
+  try {
+    assert.equal(db.prepare("SELECT state FROM subscriptions").get()?.state, "off");
+    assert.equal(
+      db.prepare("SELECT state FROM jobs WHERE id=?").get(saved.message_id)?.state,
+      "held",
+    );
+    assert.equal(db.prepare("SELECT count(*) n FROM reservations").get()?.n, 1);
+  } finally {
+    db.close();
+  }
+  assert.throws(() => first.open(false));
+  authorize();
+  assert.throws(() => next.open(true));
+});
+
+test("idle subscription expiry refuses recovery, then offline stop permits approved replacement", (t) => {
+  const { first, next, authorize } = generations(t);
+  first.open(true);
+  const app = first.open(false);
+  assert.ok(app);
+  const sql = app.db.sql;
+  sql.prepare("INSERT INTO reservations VALUES('check','challenge',?)").run(now);
+  sql
+    .prepare("INSERT INTO subscriptions VALUES('sub',1,'life',?,?, 'sealed','active')")
+    .run(now + 10, JSON.stringify(app.db.current()));
+  app.db.close();
+  assert.throws(() => first.open(false, now + 10));
+  assert.equal(first.stop(now + 10), "stopped");
+  authorize();
+  next.open(true, now + 10);
 });

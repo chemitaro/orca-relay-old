@@ -116,9 +116,7 @@ export class Subscriptions {
     this.key = key;
     this.destination = destination;
     this.net = net;
-    db.sql.exec(
-      "CREATE TABLE IF NOT EXISTS events(id TEXT PRIMARY KEY,life TEXT,body BLOB,n INTEGER DEFAULT 0,due INTEGER); CREATE TABLE IF NOT EXISTS attempts(id TEXT,n INTEGER,at INTEGER,status INTEGER,PRIMARY KEY(id,n));CREATE TABLE IF NOT EXISTS inbox(subscription TEXT,event TEXT,PRIMARY KEY(subscription,event));CREATE TABLE IF NOT EXISTS scans(subscription TEXT PRIMARY KEY,cursor TEXT)",
-    );
+    ensureEvents(db);
     db.reserve = (m) => {
       if (m.from !== "orca") return;
       const current = this.active();
@@ -440,4 +438,10 @@ export class TrialSubscriptions extends Subscriptions {
       );
     }
   }
+}
+
+export function ensureEvents(db: Ledger) {
+  db.sql.exec(
+    "CREATE TABLE IF NOT EXISTS events(id TEXT PRIMARY KEY,life TEXT,body BLOB,n INTEGER DEFAULT 0,due INTEGER); CREATE TABLE IF NOT EXISTS attempts(id TEXT,n INTEGER,at INTEGER,status INTEGER,PRIMARY KEY(id,n));CREATE TABLE IF NOT EXISTS inbox(subscription TEXT,event TEXT,PRIMARY KEY(subscription,event));CREATE TABLE IF NOT EXISTS scans(subscription TEXT PRIMARY KEY,cursor TEXT)",
+  );
 }

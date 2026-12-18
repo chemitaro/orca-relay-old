@@ -26,9 +26,8 @@ export function sender(
   enabled: () => boolean,
 ) {
   const { sql } = db;
-  sql.exec(
-    "CREATE TABLE IF NOT EXISTS permissions(intent TEXT PRIMARY KEY,key TEXT UNIQUE,data TEXT,used INTEGER);CREATE UNIQUE INDEX IF NOT EXISTS unused ON permissions(used) WHERE used=0;DELETE FROM permissions WHERE used=0",
-  );
+  ensurePermissions(db);
+  sql.exec("DELETE FROM permissions WHERE used=0");
   function resolve(value: unknown) {
     const p = input.parse(value),
       r = db.current();
@@ -151,4 +150,11 @@ export function sender(
     return saved;
   }
   return { authorize, send, pendingKey: () => pending()?.key };
+}
+
+export function ensurePermissions(db: Ledger) {
+  const { sql } = db;
+  sql.exec(
+    "CREATE TABLE IF NOT EXISTS permissions(intent TEXT PRIMARY KEY,key TEXT UNIQUE,data TEXT,used INTEGER);CREATE UNIQUE INDEX IF NOT EXISTS unused ON permissions(used) WHERE used=0;",
+  );
 }

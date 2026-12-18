@@ -144,3 +144,39 @@ test("saved result cannot launch after the processing lease expires", async (t) 
   assert.equal(launches, 0);
   assert.equal(db.receipt("dot", { message_id: saved.message_id }).delivery, "held");
 });
+
+test("daily task expiry excludes supplements and answers but keeps the request readable", (t) => {
+  const { db, clock } = fixture(t, "daily");
+  directCases(db, "daily", () => true);
+  const { message_id, task_ref } = db.post("orca", { ...msg, kind: "request" });
+  const reply_ref = db.get("dot", message_id).reply_via?.reply_ref;
+  const processing_generation = 1;
+  const { claim_ref, expires } = db.claim("dot", { message_id, task_ref, processing_generation });
+  const work = { ...msg, reply_ref, claim_ref, processing_generation, task_ref };
+  for (const kind of ["progress", "question"]) {
+    const post = db.post("dot", { ...work, kind, client_msg_id: kind });
+    const m = db.find("id=?", post.message_id);
+    assert.ok(m);
+    db.record(m, "display", "bot");
+  }
+  const question = db.find("key=?", "question");
+  assert.ok(question);
+  const reply = db.get("orca", question.message_id).reply_via?.reply_ref;
+  const ids = ["message", "answer"].map(
+    (kind) =>
+      db.post("orca", {
+        ...msg,
+        task_ref,
+        processing_generation,
+        reply_ref: reply,
+        kind,
+        client_msg_id: kind,
+      }).message_id,
+  );
+  clock.ms = expires;
+  for (const id of ids) {
+    assert.ok(!db.delivery(id));
+    assert.throws(() => db.get("dot", id));
+  }
+  assert.equal(db.get("dot", message_id).message_id, message_id);
+});

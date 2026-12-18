@@ -3,7 +3,7 @@ import { lstatSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import test, { type TestContext } from "node:test";
 import { localHost } from "../src/bridge.ts";
 import { startDirect } from "../src/direct.ts";
-import { asRequest } from "../src/main.ts";
+import { asRequest, sendResponse } from "../src/main.ts";
 import { sub, transport, unsub } from "./hooks.ts";
 import { compatible } from "./preflight.test.ts";
 import { directFiles, now, sample } from "./trial.ts";
@@ -317,7 +317,21 @@ for (const automatic of [false, true])
   test(`T-11 daily reopens idle SQLite and drains before client shutdown (automatic=${automatic})`, (t) =>
     dailyRoundTrip(t, automatic));
 
-async function dailyRoundTrip(t: TestContext, automatic: boolean) {
+test("daily receive with expired claim writes no block at the HTTP boundary", (t) =>
+  dailyRoundTrip(t, false, true));
+
+import { DatabaseSync } from "node:sqlite";
+
+for (const damage of [
+  "DROP TABLE subscriptions",
+  "DELETE FROM subscriptions",
+  "DROP TABLE displays",
+])
+  test("daily refuses missing history before launch: " + damage, (t) =>
+    dailyRoundTrip(t, false, false, damage),
+  );
+
+async function dailyRoundTrip(t: TestContext, automatic: boolean, expire = false, damage = "") {
   const deadline = now + 6600000;
   const env = setup(t, "daily", {
     due: now + 3300000,
@@ -386,6 +400,15 @@ async function dailyRoundTrip(t: TestContext, automatic: boolean) {
   assert.equal(stops, 1);
   assert.equal(permit, true);
   advance(61000);
+  if (damage) {
+    const sql = new DatabaseSync(b.file);
+    sql.exec(damage);
+    sql.close();
+    await assert.rejects(open());
+    assert.equal(children, 1);
+    assert.equal(ports.size, 0);
+    return;
+  }
   const app = await open();
   await app.tick();
   assert.equal(ports.size, 2);
@@ -394,6 +417,35 @@ async function dailyRoundTrip(t: TestContext, automatic: boolean) {
   const chat = conversation({ ...env, b: daily });
   const request = await chat.send(app, "Dot 依頼", "計算", "daily", true);
   const claim = await chat.tool("claim_task", { request_ref: request.reply_via.request_ref });
+  if (expire) {
+    advance(1799999);
+    await app.tick();
+    await chat.tool("post_message", {
+      request_ref: claim.request_ref,
+      kind: "progress",
+      text: "開始",
+    });
+    await app.tick();
+    const handle = ports.get(sample.botPort);
+    assert.ok(handle);
+    let output: number[] = [];
+    ports.set(sample.botPort, async (req) => {
+      const response = await handle(req);
+      if (req.url.endsWith("/receive")) {
+        assert.equal(response.status, 200);
+        const writing = sendResponse(response, (status, _, bytes) => {
+          output = [status, bytes.length];
+        });
+        advance(1);
+        await writing;
+        return new Response(null, { status: 503 });
+      }
+      return response;
+    });
+    await assert.rejects(chat.receiver("receive"));
+    assert.deepEqual(output, [503, 0]);
+    return;
+  }
   const start = await chat.display(app, {
     request_ref: claim.request_ref,
     kind: "progress",
@@ -410,7 +462,16 @@ async function dailyRoundTrip(t: TestContext, automatic: boolean) {
     assert.equal(note.in_reply_to, question.message_id);
     const answer = await chat.send(app, "Dot 回答", "回答" + n, "answer-" + n, true);
     assert.equal(answer.in_reply_to, question.message_id);
-    next = question.request_ref;
+    env.lose();
+    const receipt = () => chat.tool("get_receipt", { request_ref: next });
+    await assert.rejects(receipt(), /lost response/);
+    advance(8000);
+    await app.tick();
+    const recovered = await receipt();
+    assert.equal(recovered.message_id, question.message_id);
+    assert.ok(recovered.request_ref);
+    next = recovered.request_ref;
+    assert.equal(chat.runs(), n + 1);
     assert.equal((await chat.tool("claim_task", { request_ref: next })).state, "started");
   }
   const result = await chat.display(app, {
@@ -419,6 +480,7 @@ async function dailyRoundTrip(t: TestContext, automatic: boolean) {
     text: "成果",
   });
   assert.equal(result.in_reply_to, request.message_id);
+  assert.equal(chat.runs(), 4);
   advance(now + 3000000 - b.now());
   await app.tick();
   const expected = [
@@ -637,4 +699,28 @@ for (const pause of [false, true])
     await app.tick();
     assert.equal(calls.length, 3);
     assert.equal(JSON.parse(calls[2].body.toString()).data.message_id, sent.message_id);
+  });
+
+for (const lost of [true, false])
+  test(`renewal after notification write never repeats it (lost=${lost})`, async (t) => {
+    const env = await attached(t);
+    const { app, b, dot, calls, advance } = env;
+    await app.admin("authorize", { kind: "request", text: "計算", client_msg_id: "a" });
+    await conversation(env).receiver("send", "a");
+    const send = b.network.send;
+    b.network.send = async (...args) => {
+      b.network.send = send;
+      const response = await send(...args);
+      await dot("events/subscribe", { ...sub(25), arguments: { context_ref: sample.context } });
+      if (lost) throw Error("timeout");
+      return response;
+    };
+    await app.tick();
+    assert.equal(
+      ((await app.admin("jobs")) as { state: string }[])[0].state,
+      lost ? "held" : "accepted",
+    );
+    advance(2000);
+    await app.tick();
+    assert.equal(calls.length, 3);
   });

@@ -2,9 +2,7 @@ import type { Ledger, Message } from "./ledger.ts";
 export function monitor(db: Ledger) {
   return db.tx(() => {
     const now = db.now();
-    db.sql.exec(
-      "CREATE TABLE IF NOT EXISTS notices(id TEXT,kind TEXT,due INTEGER,detected INTEGER,action TEXT,PRIMARY KEY(id,kind,due))",
-    );
+    ensureNotices(db);
     const add = db.sql.prepare("INSERT OR IGNORE INTO notices VALUES(?,?,?,?,?)");
     if (db.sql.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='displays'").get())
       db.sql
@@ -83,4 +81,10 @@ export function monitor(db: Ledger) {
         };
       });
   });
+}
+
+export function ensureNotices(db: Ledger) {
+  db.sql.exec(
+    "CREATE TABLE IF NOT EXISTS notices(id TEXT,kind TEXT,due INTEGER,detected INTEGER,action TEXT,PRIMARY KEY(id,kind,due))",
+  );
 }

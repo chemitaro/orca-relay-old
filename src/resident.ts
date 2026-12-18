@@ -2,8 +2,14 @@ import { createHash } from "node:crypto";
 import { dirname, resolve } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import type { approvalLock } from "./approval.ts";
+import { ensureDisplays } from "./display.ts";
 import { check, type Ledger } from "./ledger.ts";
 import type { Config } from "./limits.ts";
+import { ensureNotices } from "./monitor.ts";
+import { ensureTransitions } from "./receipt.ts";
+import { ensureReferences } from "./references.ts";
+import { ensurePermissions } from "./sender.ts";
+import { ensureEvents, ensureSubscriptions } from "./webhook.ts";
 
 type Control = {
   approval?: ReturnType<typeof approvalLock>;
@@ -32,6 +38,52 @@ export function idle(sql: DatabaseSync, transfer = false) {
     )
   );
 }
+export function verifyHistory(sql: DatabaseSync) {
+  for (const name of [
+    "tasks",
+    "jobs",
+    "messages",
+    "positions",
+    "answers",
+    "sender",
+    "evidence",
+    "subscriptions",
+    "events",
+    "attempts",
+    "inbox",
+    "scans",
+    "refs",
+    "modes",
+    "effects",
+    "displays",
+    "permissions",
+    "notices",
+    "transitions",
+    "warnings",
+    "reservations",
+    "charges",
+  ]) {
+    check(sql.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(name));
+  }
+  const rows = sql.prepare("SELECT * FROM subscriptions LIMIT 2").all();
+  const challenged = sql.prepare("SELECT 1 FROM reservations WHERE kind='challenge'").get();
+  check(rows.length <= 1);
+  if (!rows.length) {
+    check(
+      !challenged &&
+        !sql.prepare("SELECT 1 FROM events UNION ALL SELECT 1 FROM messages LIMIT 1").get(),
+    );
+  } else {
+    const row = rows[0];
+    check(
+      ["active", "checking", "off"].includes(String(row.state)) &&
+        typeof row.revision === "number" &&
+        row.revision >= 1 &&
+        typeof row.until === "number",
+    );
+    if (row.state === "active") check(challenged && row.box);
+  }
+}
 export function verifyResident(
   sql: DatabaseSync,
   c: Config,
@@ -39,6 +91,8 @@ export function verifyResident(
   now: number,
   alive: Alive,
 ) {
+  verifyHistory(sql);
+  check(!sql.prepare("SELECT 1 FROM subscriptions WHERE until<=?").get(now));
   const row = sql.prepare("SELECT * FROM resident WHERE singleton=1").get();
   const usage = sql.prepare("SELECT * FROM usage WHERE approval=?").get(c.approval);
   check(
@@ -73,6 +127,16 @@ export function residentState(db: Ledger, c: Config, control: Control, init = fa
   check(c.profile === "daily" && db.profile === "daily");
   if (init)
     db.tx(() => {
+      for (const setup of [
+        ensureSubscriptions,
+        ensureEvents,
+        ensureDisplays,
+        ensureReferences,
+        ensurePermissions,
+        ensureNotices,
+        ensureTransitions,
+      ])
+        setup(db);
       sql.exec(
         "CREATE TABLE resident(singleton INTEGER PRIMARY KEY CHECK(singleton=1),config TEXT,epoch INTEGER,owner INTEGER,child INTEGER,stopped INTEGER,attempts INTEGER,attempted INTEGER,last INTEGER)",
       );
@@ -345,4 +409,155 @@ export function openResident(
     db.close();
     throw error;
   }
+}
+
+import { inspectStorage, openStorage } from "./storage.ts";
+
+export function stopResident(
+  path: string,
+  c: Config,
+  files: Files,
+  control: Control & { approval: ReturnType<typeof approvalLock>; disabled: () => boolean },
+  alive: Alive,
+  now: () => number,
+) {
+  check(c.profile === "daily" && files.identity);
+  const identity = files.identity,
+    raw = files.read("trial.json"),
+    root = dirname(resolve(path));
+  let last = now(),
+    epoch: number | undefined;
+  const initial = new Map(databaseFiles.map((name) => [name, identity(name)]));
+  function validate(sql: DatabaseSync, stopped: boolean) {
+    control.approval.current(root, sql);
+    const absent = verifyOwner(sql, raw, alive, (name) => initial.get(name));
+    verifyHistory(sql);
+    check(
+      sql.prepare("PRAGMA quick_check").get()?.quick_check === "ok" &&
+        !sql.prepare("PRAGMA foreign_key_check").get(),
+    );
+    const row = sql.prepare("SELECT * FROM resident WHERE singleton=1").get();
+    const usage = sql.prepare("SELECT last FROM usage WHERE approval=?").get(c.approval);
+    check(
+      row &&
+        usage &&
+        row.config === fingerprint(c) &&
+        row.stopped === Number(stopped) &&
+        typeof row.epoch === "number" &&
+        Number.isSafeInteger(row.epoch) &&
+        row.epoch >= 0 &&
+        typeof row.owner === "number" &&
+        Number.isSafeInteger(row.owner) &&
+        (row.epoch === 0
+          ? row.owner === 0
+          : row.owner > 0 && row.owner === sql.prepare("SELECT pid FROM owner").get()?.pid) &&
+        typeof row.last === "number" &&
+        typeof usage.last === "number",
+    );
+    epoch ??= row.epoch;
+    check(row.epoch === epoch);
+    if (stopped)
+      check(
+        !sql
+          .prepare(
+            "SELECT 1 FROM jobs WHERE state IN ('queued','sending') UNION ALL SELECT 1 FROM subscriptions WHERE state!='off'",
+          )
+          .get(),
+      );
+    const filesToCheck = [
+      "receiver",
+      "forwarder",
+      "bot",
+      "seal",
+      "attach.json",
+      ...managementFiles,
+    ];
+    const original = new Map(filesToCheck.map((name) => [name, identity(name)]));
+    for (const name of filesToCheck) verifyOriginal(sql, identity, name);
+    const recheck = () => {
+      control.approval.verify();
+      check(files.read("trial.json") === raw && (stopped ? control.disabled() : control.allowed()));
+      for (const [name, id] of original) check(id && identity(name) === id);
+      absent();
+      check(
+        (!row.owner || !alive(Number(row.owner))) &&
+          (row.child === null ||
+            (typeof row.child === "number" &&
+              Number.isSafeInteger(row.child) &&
+              row.child > 0 &&
+              !alive(row.child))),
+      );
+      const at = now();
+      check(
+        Number.isSafeInteger(at) &&
+          at >= last &&
+          at >= Number(usage.last) &&
+          at >= Number(row.last),
+      );
+      last = at;
+    };
+    recheck();
+    return recheck;
+  }
+  function verify(stopped: boolean) {
+    return (sql: DatabaseSync) => {
+      const absent = validate(sql, stopped);
+      return () => {
+        absent();
+        control.approval.verify();
+        for (const [name, id] of initial) check(identity(name) === id);
+        check(stopped ? control.disabled() : control.allowed());
+      };
+    };
+  }
+  if (!control.disabled()) {
+    const sql = openStorage(path, verify(false), { raw });
+    try {
+      sql.exec("PRAGMA synchronous=FULL; BEGIN IMMEDIATE");
+      const ids = databaseFiles.map(identity);
+      function same() {
+        for (const [i, name] of databaseFiles.entries()) {
+          check(ids[i] === identity(name));
+          if (initial.get(name)) check(ids[i] === initial.get(name));
+          else if (ids[i]) check(i === 1 || i === 2);
+        }
+      }
+      same();
+      validate(sql, false);
+      same();
+      control.disable();
+      check(control.disabled());
+      const id = identity("operation.json");
+      check(
+        id &&
+          sql
+            .prepare("UPDATE originals SET fingerprint=? WHERE name='operation.json'")
+            .run(hash(id)).changes === 1,
+      );
+      check(
+        epoch !== undefined &&
+          sql
+            .prepare("UPDATE resident SET stopped=1,last=? WHERE epoch=? AND stopped=0")
+            .run(last, epoch).changes === 1,
+      );
+      sql.prepare("UPDATE usage SET last=? WHERE approval=?").run(last, c.approval);
+      sql.exec(
+        "UPDATE jobs SET state='held',reason='stopped' WHERE state IN ('queued','sending');UPDATE subscriptions SET state='off',box='',revision=revision+1 WHERE state!='off'",
+      );
+      validate(sql, true);
+      same();
+      sql.prepare("UPDATE resident SET last=?").run(last);
+      sql.prepare("UPDATE usage SET last=? WHERE approval=?").run(last, c.approval);
+      sql.exec("COMMIT");
+    } finally {
+      sql.close();
+    }
+    for (const name of databaseFiles.slice(1)) {
+      const id = identity(name);
+      check(!id || id === initial.get(name));
+      initial.set(name, id);
+    }
+  }
+  inspectStorage(path, verify(true), { raw });
+  return "stopped";
 }

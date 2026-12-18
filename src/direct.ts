@@ -248,7 +248,7 @@ export async function startDirect(mode: string, b: Boundary) {
         now,
         valid,
         source.pendingKey,
-        async (op, key, messageId) => {
+        async (op, key, messageId, bind) => {
           if (op === "receipt" && messageId) {
             const msg = db.find("id=?", messageId);
             const latest = db.find("room=? ORDER BY seq DESC LIMIT 1", db.current().conversation);
@@ -262,14 +262,21 @@ export async function startDirect(mode: string, b: Boundary) {
             );
             return readReceipt(db, "orca", { message_id: messageId });
           }
-          if (op === "receive") return delivery.receive();
+          if (op === "receive") return delivery.receive(bind);
           check(key);
           if (op === "receipt") return readReceipt(db, "orca", { client_msg_id: key });
           check(!delivery.busy());
           return business((guard) => source.send(key, guard));
         },
       );
-      return (req: Request) => track(async () => guardReply(await port(req), valid));
+      return (req: Request) =>
+        track(async () => {
+          let permitted = () => true;
+          const response = await port(req, (guard) => {
+            permitted = guard;
+          });
+          return guardReply(response, () => valid() && permitted());
+        });
     }
     let busy = false;
     async function tick() {

@@ -18,9 +18,7 @@ export function directDelivery(
   halt: (reason: Reason, id: string) => void,
 ) {
   const { sql } = db;
-  sql.exec(`CREATE TABLE IF NOT EXISTS effects(key TEXT PRIMARY KEY,id TEXT UNIQUE,at INTEGER,admission TEXT UNIQUE);
- CREATE TABLE IF NOT EXISTS displays(id TEXT PRIMARY KEY,run TEXT UNIQUE,registration TEXT,generation INTEGER,task TEXT,chat TEXT,actor TEXT,admitted INTEGER,number TEXT UNIQUE,fetched INTEGER,expected TEXT,shown INTEGER,reason TEXT);
- CREATE UNIQUE INDEX IF NOT EXISTS one_display ON displays((1)) WHERE shown IS NULL;`);
+  ensureDisplays(db);
   let running = false,
     polling = false,
     receiving = false,
@@ -143,7 +141,9 @@ export function directDelivery(
     );
     return { row, x };
   }
-  async function receive(): Promise<{ preparing?: true; block?: string }> {
+  async function receive(
+    bind: (guard: () => boolean) => void = () => {},
+  ): Promise<{ preparing?: true; block?: string }> {
     check(!failed && !receiving);
     if (running) return { preparing: true };
     const row = pending();
@@ -173,6 +173,24 @@ export function directDelivery(
           );
           db.record(x, "fetch", m.bot, at);
           valid();
+          bind(() => {
+            try {
+              const latest = current(id, run);
+              return (
+                latest.row.number === number &&
+                latest.row.fetched === at &&
+                latest.row.expected === digest(block) &&
+                latest.x.generation === x.generation &&
+                !!sql
+                  .prepare(
+                    "SELECT 1 FROM evidence WHERE id=? AND kind='fetch' AND actor=? AND at=? AND generation=?",
+                  )
+                  .get(id, m.bot, at, m.generation)
+              );
+            } catch {
+              return false;
+            }
+          });
           return { block };
         });
       });
@@ -261,4 +279,11 @@ export function directDelivery(
     }
   }
   return { dispatch, receive, tick, busy: () => running || !!pending() };
+}
+
+export function ensureDisplays(db: Ledger) {
+  const { sql } = db;
+  sql.exec(`CREATE TABLE IF NOT EXISTS effects(key TEXT PRIMARY KEY,id TEXT UNIQUE,at INTEGER,admission TEXT UNIQUE);
+ CREATE TABLE IF NOT EXISTS displays(id TEXT PRIMARY KEY,run TEXT UNIQUE,registration TEXT,generation INTEGER,task TEXT,chat TEXT,actor TEXT,admitted INTEGER,number TEXT UNIQUE,fetched INTEGER,expected TEXT,shown INTEGER,reason TEXT);
+ CREATE UNIQUE INDEX IF NOT EXISTS one_display ON displays((1)) WHERE shown IS NULL;`);
 }

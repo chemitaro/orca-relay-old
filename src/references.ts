@@ -6,8 +6,7 @@ const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(va
 export function dailyTools(db: Ledger, seal: Buffer) {
   check(db.profile === "daily" && seal.length === 32);
   const { sql } = db;
-  sql.exec(`CREATE TABLE IF NOT EXISTS refs(hash TEXT PRIMARY KEY,task TEXT,n INTEGER,binding TEXT,box BLOB,message TEXT,intent TEXT,UNIQUE(task,n));
- CREATE TABLE IF NOT EXISTS modes(task TEXT PRIMARY KEY,mode TEXT);`);
+  ensureReferences(db);
   function slot(task: string) {
     const r = db.current();
     const row = sql.prepare("SELECT * FROM tasks WHERE id=? AND context=?").get(task, r.id);
@@ -183,4 +182,10 @@ export function dailyTools(db: Ledger, seal: Buffer) {
     });
   }
   return { get, claim, post, receipt };
+}
+
+export function ensureReferences(db: Ledger) {
+  const { sql } = db;
+  sql.exec(`CREATE TABLE IF NOT EXISTS refs(hash TEXT PRIMARY KEY,task TEXT,n INTEGER,binding TEXT,box BLOB,message TEXT,intent TEXT,UNIQUE(task,n));
+ CREATE TABLE IF NOT EXISTS modes(task TEXT PRIMARY KEY,mode TEXT);`);
 }

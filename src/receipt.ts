@@ -33,9 +33,7 @@ export function disconnected(request: Request) {
 
 type Reason = "denied" | "unavailable" | "ok";
 export function receiptJournal(db: Ledger) {
-  db.sql.exec(
-    "CREATE TABLE IF NOT EXISTS transitions(seq INTEGER PRIMARY KEY,operation INTEGER,kind TEXT,stage TEXT,reason TEXT)",
-  );
+  ensureTransitions(db);
   const insert = db.sql.prepare(
     "INSERT INTO transitions(operation,kind,stage,reason) VALUES(?,?,?,?)",
   );
@@ -67,4 +65,10 @@ export function receiptJournal(db: Ledger) {
       },
     };
   };
+}
+
+export function ensureTransitions(db: Ledger) {
+  db.sql.exec(
+    "CREATE TABLE IF NOT EXISTS transitions(seq INTEGER PRIMARY KEY,operation INTEGER,kind TEXT,stage TEXT,reason TEXT)",
+  );
 }
