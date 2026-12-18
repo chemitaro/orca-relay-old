@@ -252,3 +252,47 @@ A0 は「各投稿のあと get_receipt」と書いているが、Dot は投稿�
 | 旧 Automation（固定文が違う） | 無効のまま | 同上 | 撤収のときに削除 |
 | 今回の専用ディレクトリと台帳 | stop 済み、残件なし、withdraw していない | trial | 保全。撤収は六欄がそろってから |
 | 旧の専用ディレクトリ2つ | 前回の台帳。照合と保全だけ | trial | 保全。新しい中継では開かない |
+
+## レビュー記録（2026-12-18、受信した依頼への照会の誤用）
+
+S-14 の記録と CTO 決定（案A）に基づき、R-08 の AC20、D-08・10〜12、S-16・T-16 と再実証の計画を改訂。両 A0 と5ツールを突合し、送信者限定のまま同形の拒否に固定一行を添える。誤用と確定できるときは購読を保ち、期限、権限、重複、順序・表示等の停止は維持する。
+
+統括指定の仕様担当は GPT-6.3 Astra / xhigh。既存の契約と実機記録を根拠に sdd を継続。既存の割当は維持し、S-16 を codex / gpt-6.3-astra / medium に割り当てた。実装後は Phase C を再実行し、合格・再予行・個別承認の後だけ S-14 を再試行する。新しい20枠のうち残り16、追加費用0。S-15 は doing のまま保全し withdraw なし。
+
+strict の spec-review 第2回で合格。HEAD は 9e5635fed6d4faade9c4afc34f51be4a8ea35147、正本自動保存先は d931cd13bfc5e735835b701c8fecdc523a06e913。spec_set_sha256 は 64e35db4d0210aa78c588eb93ccb0eeef1d0a59fc177d93f67e0c54d3745f945。固定した手順書・ツール定義・MCP 処理と正本三文書だけを同じ対象とした。spec-dock scope check iss-00017 は errors=0 warnings=0、未保存・未共有とも0件。
+
+| 合格文書 | SHA-256 |
+|---|---|
+| requirement.cue | 9bbbee31279a4e55d6e7a1f30c141f3df8e38f4fa8f9b54fe8e8b072e154f291 |
+| design.cue | 7a8a99245a9e2aa88d47df14fd255fa20b0d808c48639fcc2235ade32c0d6374 |
+| plan.cue | 473b8f4b74822d2ace10ca13291ab3e245cccccc660f412c7e282c950cae9c59 |
+
+| 回・担当 | 結果 | P0 / P1 / P2 / P3 | 記録 |
+|---|---|---|---|
+| 1 合否 Opus 5.5 high | pass | 0 / 0 / 2 / 0 | .workbench/spec-review/iss-00017-receipt/round-1.json |
+| 1 追加 GPT-6.3 Astra high | fail | 0 / 1 / 1 / 0 | .workbench/spec-review/iss-00017-receipt/secondary/round-1.json |
+| 2 合否 Opus 5.5 high | pass | 0 / 0 / 2 / 0 | .workbench/spec-review/iss-00017-receipt/round-2.json |
+| 2 追加 GPT-6.3 Astra high | pass | 0 / 0 / 1 / 0 | .workbench/spec-review/iss-00017-receipt/secondary/round-2.json |
+| 追加 Gemini 4 Neon | 未取得。送信前の診断で BROWSER_UNAVAILABLE。未送信、予約取消、1回で終了 | 判定なし | .workbench/spec-review/iss-00017-receipt/review-response.md |
+
+第1回の P1 は、購読成立前に期限 E を取得できない点。D-08 で購読前の見積と成立直後の実測値による attach 前の再判定を分け、S-16 の手順書 §4-1・4-3 と T-13 に反映。第2回で解消を確認した。P2 は未使用 request_ref の誤照会後の区分、再試行の状態追跡、最終照会と停止の競合の3件。記録のみ。今回の仕様審査に実装、試験実行、手順書の編集、最終品質ゲート、実機の再実証は含まない。
+
+### S-16 受信分の誤照会（計画の receipt、依頼上の impl、GPT-6.3 Astra medium）
+
+- commit 2fc15e8。新経路 b の Dot だけに5説明と照会専用の説明、get_receipt の denied に固定一行を追加。拒否と停止処理は維持。A-1・A-6・4-4 は手元で誤照会を確定し他の停止条件なしの場合だけ購読を保って正しい段から続行。4-1・4-3 は購読前の見積と成立直後の実測を分離。
+- npm run focus -- test/direct.test.ts で説明 undefined → 31/31、固定案内なし → 31/31。固定時計・実 SQLite で受信分、未知キー、普段の着手用・未使用参照を拒否。匿名通信以外の状態・両口・外部作用不変、同じ処理権で開始と表示、使用済み参照の成功を確認。照会専用の取得は403。型検査の profile 絞り込みと全件試験で検出した旧経路の照会専用一覧の回帰を修正。
+- T-12・13 机上照合。付録 A の合成置換で受信確認の明示なし → 6文とも未置換なし、A0 は試験3605・普段3318バイト。購読優先、受信照合、着手・再開、投稿キー、応答喪失時の照会、誤用と安全停止を説明・固定案内と照合。承認七行欠落・縮小逆転・方式不明・先行9回＋14回・期限不明・鍵や撤収枠不足は実施不可。購読前8+2+5+47+1=63分は上限64分なら可、63以下不可。成立後15+47+1=63分は E=73分なら可、欠落・63以下は attach 不可（他条件成立時）。
+- npm run focus -- test/mcp.test.ts test/direct.test.ts test/receipt-b.test.ts test/daily.test.ts は41/41、旧経路修正後 test/p0.test.ts も加えて133/133。Node 26.15.0 で npm ci --ignore-scripts、npm run lint（情報63）、npm run typecheck、npm test（333/333）、git diff --check、spec-dock scope check iss-00017（errors 0 warnings 0）すべて成功。実機・再実証、最終品質ゲート、公開は対象外。
+
+## S-16 最終品質ゲート（2026-12-18）
+
+9e5635f から 2fc15e8ab9a5471dbe70c1d85939cbd9e9a6a55a までの差分が第1回で合格。合否の Opus 5.5 と追加の GPT-6.3 Astra は全観点を確認し、ともに pass。P0・P1 は0件。追加の P2 は daily の説明文にも request_ref が含まれ、入力スキーマの欠落を検査が見逃し得る点。合否の P3 は他ツール・旧経路の拒否に案内が付かないことを完全一致で検査していない点。いずれも現行動作の不具合はなく、参考記録のみで修正なし。Gemini 4 Neon は事前検査で unsafe_input（終了20）となり未送信、予約取消済み。
+
+同一 SHA で合成試験333件成功、スキップなし。抑制コメントの増減なし。実機の再予行と再試行は別途実施する。
+
+- `npm ci --ignore-scripts` は終了コード 0
+- `npm run lint` は終了コード 0
+- `npm run typecheck` は終了コード 0
+- `npm test` は終了コード 0
+- `git diff --check` は終了コード 0
+- `spec-dock scope check iss-00017` は終了コード 0
