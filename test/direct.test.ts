@@ -5,7 +5,7 @@ import { localHost } from "../src/bridge.ts";
 import { startDirect } from "../src/direct.ts";
 import { recover, verifyOwner } from "../src/drain.ts";
 import { Ledger } from "../src/ledger.ts";
-import { asRequest, sendResponse } from "../src/main.ts";
+import { asRequest, receive, sendResponse } from "../src/main.ts";
 import { registration } from "../src/p0.ts";
 import { databaseFiles } from "../src/trial.ts";
 import { sub, transport, unsub } from "./hooks.ts";
@@ -504,6 +504,21 @@ async function startup(env: ReturnType<typeof setup>, app: App) {
   assert.deepEqual(await app.admin("jobs"), jobs);
   assert.equal(env.ports.size, 1);
   // Delay the request body until the same child is ready, before MCP admission.
+  const incoming = request("tools/list");
+  const delayed = Promise.withResolvers<Buffer>();
+  const accepted = receive(
+    {
+      method: "POST",
+      url: "/mcp",
+      headersDistinct: Object.fromEntries([...incoming.headers].map(([k, v]) => [k, [v]])),
+      async *[Symbol.asyncIterator]() {
+        yield await delayed.promise;
+      },
+    },
+    sample.dotPort,
+    handle,
+    () => {},
+  );
   const list = request("tools/list");
   const stream = new TransformStream<Uint8Array, Uint8Array>();
   const options = { body: stream.readable, duplex: "half" };
@@ -511,13 +526,24 @@ async function startup(env: ReturnType<typeof setup>, app: App) {
   return async () => {
     await list.body?.pipeTo(stream.writable);
     await output(await pending, 503);
+    delayed.resolve(Buffer.from(await incoming.arrayBuffer()));
+    await output(await accepted, 503);
     assert.partialDeepStrictEqual(await status(), { ready: true, tools: false, events: false });
   };
 }
 
-for (const boundary of ["stop", "revoked", "timeout", "stale", "late ready"]) {
+for (const boundary of [
+  "stop",
+  "revoked",
+  "timeout",
+  "stale",
+  "late ready",
+  "slow ownership",
+  "slow child",
+]) {
   test(`T-17 startup closes at ${boundary}`, async (t) => {
     const env = setup(t, "daily");
+    let slow = false;
     let permitted = false;
     const daily = {
       ...env.b,
@@ -525,7 +551,10 @@ for (const boundary of ["stop", "revoked", "timeout", "stale", "late ready"]) {
         init: () => {
           permitted = true;
         },
-        allowed: () => permitted,
+        allowed: () => {
+          if (slow && boundary === "slow ownership") env.advance(1);
+          return permitted;
+        },
         disable: () => {
           permitted = false;
         },
@@ -533,7 +562,10 @@ for (const boundary of ["stop", "revoked", "timeout", "stale", "late ready"]) {
       alive: () => false,
       launch: async () => ({
         pid: 123,
-        alive: () => true,
+        alive: () => {
+          if (slow && boundary === "slow child") env.advance(1);
+          return true;
+        },
         stop: async () => {},
         ready: async () => {
           if (boundary === "late ready") env.advance(1);
@@ -550,6 +582,10 @@ for (const boundary of ["stop", "revoked", "timeout", "stale", "late ready"]) {
     assert.equal(ping.status, 200);
     if (boundary === "stop") await app.admin("stop");
     if (boundary === "revoked") permitted = false;
+    if (boundary.startsWith("slow")) {
+      env.advance(boundary === "slow ownership" ? 59998 : 59999);
+      slow = true;
+    }
     if (boundary === "timeout") env.advance(60000);
     if (boundary === "late ready") {
       env.advance(59999);

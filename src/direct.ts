@@ -418,16 +418,15 @@ export async function startDirect(mode: string, b: Boundary) {
         attaching = false;
       }
     }
-    async function http(req: Request) {
+    async function http(req: Request, startup: boolean) {
       const record = trace(req);
-      const startup = supervisor?.starting() && authorized(),
-        initial = only(),
+      const initial = only(),
         prior = h.row(),
         draining = life.state() === "drain";
       const startupAllowed = () =>
-        (supervisor?.starting() || ready()) &&
         authorized() &&
-        prior?.revision === h.row()?.revision;
+        prior?.revision === h.row()?.revision &&
+        (supervisor?.starting() || ready());
       let startupReply = false;
       let receiptId: string | undefined,
         fetchedId: string | undefined,
@@ -620,7 +619,18 @@ export async function startDirect(mode: string, b: Boundary) {
       throw Error("denied");
     }
     check(unchanged() && quota.state() === "active");
-    closeDot = await b.listen(c.dotPort, (req) => track(() => http(req)));
+    function accept() {
+      const startup = !!supervisor?.starting();
+      const admitted = startup ? authorized() : ready();
+      return (req: Request) =>
+        admitted
+          ? track(() => http(req, startup))
+          : Promise.resolve(new Response(null, { status: 503 }));
+    }
+    closeDot = await b.listen(
+      c.dotPort,
+      Object.assign((req: Request) => accept()(req), { accept }),
+    );
     check(unchanged() && quota.state() === "active");
     if (supervisor) await supervisor.start(true);
     sync();

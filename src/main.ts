@@ -37,26 +37,38 @@ export async function sendResponse(
   write(response.status, response.headers, body);
   written(response);
 }
+export async function receive(
+  req: Parameters<typeof asRequest>[0] & AsyncIterable<Buffer>,
+  port: number,
+  handle: ((request: Request) => Promise<Response>) & {
+    accept?: () => (request: Request) => Promise<Response>;
+  },
+  register: (request: Request) => void,
+) {
+  const dispatch = handle.accept?.() ?? handle;
+  const chunks: Buffer[] = [];
+  let size = 0;
+  for await (const chunk of req) {
+    size += chunk.length;
+    if (size > 131072) {
+      return new Response(null, { status: 413 });
+    }
+    chunks.push(chunk);
+  }
+  const request = asRequest(req, Buffer.concat(chunks), port);
+  register(request);
+  return dispatch(request);
+}
 async function listen(port: number, handle: (request: Request) => Promise<Response>) {
   const host = [127, 0, 0, 1].join(".");
   const sockets = new Set<import("node:net").Socket>();
   const requests = new WeakMap<Request, import("node:http").ServerResponse>();
   const server = createServer(async (req, res) => {
     try {
-      const chunks: Buffer[] = [];
-      let size = 0;
-      for await (const chunk of req) {
-        size += chunk.length;
-        if (size > 131072) {
-          res.writeHead(413).end();
-          return;
-        }
-        chunks.push(chunk);
-      }
-      const request = asRequest(req, Buffer.concat(chunks), port);
-      requests.set(request, res);
-      res.once("close", () => disconnected(request));
-      const response = await handle(request);
+      const response = await receive(req, port, handle, (request) => {
+        requests.set(request, res);
+        res.once("close", () => disconnected(request));
+      });
       await sendResponse(response, (status, headers, body) =>
         res.writeHead(status, Object.fromEntries(headers)).end(body),
       );

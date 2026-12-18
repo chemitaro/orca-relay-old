@@ -315,8 +315,8 @@ export function supervise(
       !stopped &&
       !ready &&
       startTime !== undefined &&
-      now() - startTime < 60000 &&
-      (!child || child.alive())
+      (!child || child.alive()) &&
+      now() - startTime < 60000
     );
   }
   async function tick() {
