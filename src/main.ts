@@ -4,6 +4,7 @@ import { dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { check, Ledger } from "./ledger.ts";
 import { runner } from "./orca.ts";
+import { disconnected, written } from "./receipt.ts";
 import { type Inventory, inspect, launch } from "./runtime.ts";
 import { boot, privateRead } from "./start.ts";
 import { network } from "./webhook.ts";
@@ -31,6 +32,7 @@ export async function sendResponse(
   const body = Buffer.from(await response.arrayBuffer());
   if (!mayReply(response)) return write(503, new Headers(), Buffer.alloc(0));
   write(response.status, response.headers, body);
+  written(response);
 }
 async function listen(port: number, handle: (request: Request) => Promise<Response>) {
   const host = [127, 0, 0, 1].join(".");
@@ -50,6 +52,7 @@ async function listen(port: number, handle: (request: Request) => Promise<Respon
       }
       const request = asRequest(req, Buffer.concat(chunks));
       requests.set(request, res);
+      res.once("close", () => disconnected(request));
       const response = await handle(request);
       await sendResponse(response, (status, headers, body) =>
         res.writeHead(status, Object.fromEntries(headers)).end(body),

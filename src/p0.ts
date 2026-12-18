@@ -8,6 +8,7 @@ import { deliver } from "./event.ts";
 import { check, type Ledger, opaque, type Registration } from "./ledger.ts";
 import { handle, type Side } from "./mcp.ts";
 import { monitor } from "./monitor.ts";
+import { readReceipt, receiptJournal } from "./receipt.ts";
 import { invokeTool } from "./service.ts";
 import { type Files, prepare, type Trial } from "./trial.ts";
 import { type Network, TrialSubscriptions } from "./webhook.ts";
@@ -62,6 +63,7 @@ export async function startB(args: string[], b: Boundary) {
   let closeBot: (() => void) | undefined, closeDot: ((reply?: Request) => void) | undefined;
   let finalReply: Request | undefined;
   try {
+    const trace = receiptJournal(db);
     const life = lifecycle(
       db,
       trial.raw,
@@ -162,7 +164,8 @@ export async function startB(args: string[], b: Boundary) {
     }
     async function http(side: Side, r: Request) {
       sync();
-      const denied = () => new Response(null, { status: 503 });
+      const record = trace(r);
+      const denied = () => record.reply(new Response(null, { status: 503 }));
       if (life.state() === "stop" || (side === "orca" && !enabled())) return denied();
       let subscribe = false,
         drainAllowed = false;
@@ -180,7 +183,19 @@ export async function startB(args: string[], b: Boundary) {
           }
           if (method === "events/subscribe") subscribe = true;
           check(method.startsWith("events/") ? active() : enabled());
-          return invokeTool(h, side, method, args);
+          try {
+            if (method === "get_receipt") {
+              const receipt = readReceipt(db, side, args);
+              record.checked(method, "code" in receipt ? receipt.code : "ok");
+              return receipt;
+            }
+            const value = invokeTool(h, side, method, args);
+            record.checked(method, "ok");
+            return value;
+          } catch (error) {
+            record.checked(method, "denied");
+            throw error;
+          }
         },
         (method) => {
           sync();
@@ -195,7 +210,7 @@ export async function startB(args: string[], b: Boundary) {
       const failed = subscribe && h.row()?.state === "off" && active();
       if (failed) finalReply = r;
       sync();
-      if (failed) return response;
+      if (failed) return record.reply(response);
       function permitted() {
         if (closing) return false;
         sync();
@@ -211,7 +226,7 @@ export async function startB(args: string[], b: Boundary) {
         if (!permitted()) return denied();
         outgoing.set(response, permitted);
       }
-      return response;
+      return record.reply(response);
     }
     async function admin(command: string, data?: unknown) {
       sync();
