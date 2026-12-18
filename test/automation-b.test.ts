@@ -361,3 +361,132 @@ test("T-03 a completed or superseded operation cannot lend its permission", asyn
     }),
   );
 });
+
+import { directDelivery } from "../src/display.ts";
+import { attachment } from "../src/target.ts";
+
+for (const mode of [
+  "pass",
+  "other",
+  "truncated",
+  "repeated",
+  "missing",
+  "old",
+  "expired",
+  "working",
+  "shared",
+  "early",
+]) {
+  test(`T-06 display requires the exact fetched turn and run: ${mode}`, async (t) => {
+    const { db, clock } = fixture(t);
+    const m = attachment.parse(directMapping);
+    const { message_id } = db.post("dot", { ...msg, kind: "question" });
+    const run = {
+      id: "run",
+      automationId: m.automation,
+      trigger: "manual",
+      status: "dispatched",
+      sessionKind: "chat",
+      chatSessionId: m.chat,
+      error: null,
+      outputSnapshot: null,
+    };
+    let block = "",
+      stopped = "",
+      runs = 0;
+    const execute = async (args: string[]) => {
+      const reply = directCli(args);
+      const complete = {
+        ...run,
+        status: "completed",
+        outputSnapshot:
+          mode === "shared"
+            ? null
+            : {
+                format: "plain_text",
+                content: block,
+                capturedAt: mode === "old" ? 0 : clock.ms,
+                truncated: mode === "truncated",
+              },
+      };
+      if (args[1] === "run") {
+        runs++;
+        Object.assign(reply, { result: { runId: run.id, run } });
+      }
+      if (args[1] === "runs")
+        Object.assign(reply, {
+          result: {
+            runs: [
+              block
+                ? complete
+                : {
+                    ...run,
+                    id: mode === "other" ? "wrong" : "run",
+                    status: mode === "early" ? "pending" : "dispatched",
+                  },
+            ],
+            nextCursor: null,
+          },
+        });
+      if (args[1] === "read")
+        Object.assign(reply, {
+          result: {
+            orcaSessionId: m.chat,
+            agent: m.agent,
+            kind: "chat",
+            source: "chat",
+            state: mode === "working" ? "working" : "done",
+            limited: true,
+            entries: [
+              { kind: "message", role: "user", text: mode === "missing" ? "other" : directPrompt },
+              { kind: "tool", name: "shell", state: "completed" },
+              {
+                kind: "message",
+                role: "assistant",
+                text: mode === "repeated" ? block + block : block,
+              },
+            ],
+          },
+        });
+      return JSON.stringify(reply);
+    };
+    const delivery = directDelivery(
+      db,
+      m,
+      "shell",
+      execute,
+      directTarget(
+        () => m,
+        execute,
+        () => !stopped,
+      ),
+      (_id, launch) => launch(),
+      (reason) => {
+        stopped = reason;
+      },
+    );
+    await delivery.dispatch(message_id);
+    if (mode === "other") {
+      await assert.rejects(delivery.receive());
+      assert.ok(stopped);
+      return;
+    }
+    const result = await delivery.receive();
+    if (mode === "early") {
+      assert.deepEqual(result, { preparing: true });
+      assert.equal(db.receipt("dot", { message_id }).fetch, null);
+      return;
+    }
+    assert.ok(result.block);
+    block = result.block;
+    clock.ms += mode === "expired" ? 120000 : 5000;
+    await Promise.all([delivery.tick(), delivery.tick()]);
+    clock.ms += 120000;
+    await delivery.tick();
+    const state = db.receipt("dot", { message_id });
+    assert.equal(state.display, mode === "pass" ? 6000 : null);
+    assert.equal(state.fetch, 1000);
+    assert.equal(!!stopped, mode !== "pass");
+    assert.equal(runs, 1);
+  });
+}
