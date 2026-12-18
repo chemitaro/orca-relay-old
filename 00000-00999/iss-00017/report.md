@@ -335,3 +335,39 @@ strict の spec-review 第2回で合格。HEAD は 9e5635fed6d4faade9c4afc34f51b
 
 ### 残した資源（案B）
 前回の表に加えて、今回の専用ディレクトリと台帳（stop 済み、残件なし、withdraw していない、保全）。試験の会話には、今回の使い方の設定が残っている。それ以外の資源の状態は前回の表と同じ（Tunnel、鍵は 2026-12-19 05:35 UTC に失効、プラグイン、r3trial-bot と会話、無効の Automation、旧台帳）。
+
+
+## レビュー記録（2026-12-18、普段用の起動確認）
+
+統括の案aで R-05 AC21、D-05〜07・09、S/T-17・18 と Phase C を改訂。tunnel-client v0.0.23 と Go SDK v1.7.0 の公開実装で、server/discover の400から initialize、SSE 用 GET の405、notifications/initialized に進む順を確認。起動中に成功を許すのは認証済みの初期化、初期化通知、ping だけ。業務の遮断、停止優先、試験用の動作を維持する。
+
+統括指定の仕様担当は GPT-6.3 Astra / xhigh。既存の観測、受付・応答直前の判定と公開実装から sdd を継続。既存割当は維持し、S-16 は実施記録に合わせて done。S-17 は GPT-6.3 Astra / medium、Phase C 後の S-18 は Opus 5.5 / medium。後者は承認5の範囲で担当だけが実施する。実装、試験実行、手順書変更、Phase C、実機での起動確認は今回の仕様審査に含めない。
+
+strict の spec-review 第1回で合格。HEAD は 01ccc57e0e0547b6565023e95392c9a3af27c4fe。自動保存先 1cca1dfb0a7bc1a6bc7a4d0b2ca2a9bd9673c719 の3文書と手元の一致を確認。追跡8件と正本3件の spec_set_sha256 は c60210ff5fd78446ce765587da80b96b51013b769da3c44b21c192a7e153c670。spec-dock scope check iss-00017 は errors=0 warnings=0。
+
+| 合格文書 | SHA-256 |
+|---|---|
+| requirement.cue | 5eb7a89974e5376f7fde66721fbe3007ceb8dc9fceb6d767830b666ab6f40dbc |
+| design.cue | 66e2e2eb6aaa6d79112c9860584f7a6bd964b67273af90028aac8bb618ff4d95 |
+| plan.cue | b424379b7d321f5ef8a40a12953b5c362a369b1caad8f89b4a2bacf0a3ddd045 |
+
+| 担当 | 結果 | P0 / P1 / P2 / P3 | 記録 |
+|---|---|---|---|
+| 合否 Opus 5.5 high | pass | 0 / 0 / 1 / 0 | .workbench/spec-review/iss-00017-resident/round-1.json |
+| 追加 GPT-6.3 Astra high | pass | 0 / 0 / 1 / 0 | .workbench/spec-review/iss-00017-resident/secondary/round-1.json |
+| 追加 Gemini 4 Neon | 未取得。事前診断 BROWSER_UNAVAILABLE、未送信、予約取消済み、1回で終了 | 判定なし | .workbench/spec-review/iss-00017-resident/review-response.md |
+
+P2 は、起動時に401をそのまま返すと監督が ready と誤認し得る点と、60秒をまたいだ最初の ready 成功を既存の監督が受理し得る点。いずれも記録のみ。
+
+### S-17 常駐の起動確認
+
+- commit 0af67fc0daa62f080208ee1b66175f06bf9a0ad8（開始 01ccc57、計画 startup、依頼名 impl、GPT-6.3 Astra / medium）。正本3件と審査記録の開始時ハッシュ一致。src/resident.ts で初回 ready 前の60秒未満を区別し、src/direct.ts で受付・認証後・出力直前の許可を確認。test/direct.test.ts と手順書 §5-3・5-4 を更新。
+- 開始時は npm ci --ignore-scripts、npm run lint、npm run typecheck、npm test（333件）、git diff --check 成功。当作業ツリーの spec-dock scope check iss-00017 は CANONICAL_NOT_LINKED。同じ正本にリンク済みの隣接 iss-00017 作業ツリーで開始時・終了時とも errors=0 warnings=0。リンク・正本の変更なし。
+- npm run focus -- test/direct.test.ts test/resident.test.ts test/mcp.test.ts で server/discover が期待400に対して503（72成功・1失敗）→修正後73成功。npm run focus -- test/direct.test.ts で59,999msから60,000msにまたがる初回成功で閉鎖されない失敗を再現し修正、37成功。最終の上記3ファイルは78成功。初回・待機復帰、認証失敗時に401を返さず空の503、readyをまたぐ業務拒否、停止・撤回・鮮度切れを確認。
+- 最終 npm ci --ignore-scripts、npm run lint（73ファイル、情報63件）、npm run typecheck、npm test（339成功、失敗・skipなし）、git diff --check、git diff --cached --check 成功。実機未操作。専用 client の ready 本文と polling の照合は実証担当に残る。
+
+### S-17 最終品質ゲート
+
+合格版 d3eef200c249ac46bfa0238c6ecd4e1b746fdca0。基点 01ccc57 からの全差分を審査。初回の追加 P1 三件に対し、205a2ef で HTTP 本文受信前の受付段の保持、所有・生存確認後の起動猶予の再判定、登録版と実行版の照合手順を修正。第2回の追加 P1 FQG-004 は外部分析とコード照合を経て、起動時の業務期限と購読期限も監督の最終採時で判定するよう修正した。所有確認中の業務期限到達と復帰後の子の生存確認中の購読期限到達で、それぞれ期待503に対する200を再現。修正後は焦点試験41件成功。
+
+回復審査では Opus 5.5 high、GPT-6.3 Astra high とも全範囲合格、P0〜P3 各0件。Gemini 4 Neon は初回の事前確認で unsafe_input、外部分析は UI_CONTRACT_MISMATCH で未送信。Claude Opus 5.5 xhigh の読取専用分析を取得。検査6件は同一 SHA ですべて成功。抑制コメントの増減なし。記録は .workbench/final-quality-gate/iss-00017-s17/closure.md。実機操作なし。S-18 は取込後に担当が個別承認と前提を確認して行う。
