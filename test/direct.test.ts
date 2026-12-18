@@ -58,7 +58,7 @@ function setup(t: TestContext, profile = "trial", patch = {}) {
     },
   };
   let drop = false;
-  async function dot(method: string, params: unknown = {}, delay?: number) {
+  async function dot(method: string, params: unknown = {}, delay?: number | "forbidden") {
     const host = localHost(sample.dotPort),
       handle = ports.get(sample.dotPort);
     assert.ok(handle);
@@ -72,6 +72,10 @@ function setup(t: TestContext, profile = "trial", patch = {}) {
       body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
     });
     const response = await handle(req);
+    if (delay === "forbidden") {
+      assert.equal(response.status, 403);
+      return;
+    }
     if (delay !== undefined) {
       assert.equal(response.status, 200);
       let output: number[] = [];
@@ -105,6 +109,21 @@ function setup(t: TestContext, profile = "trial", patch = {}) {
     },
   };
 }
+function checkDescriptions(tools: { name: string; description: string }[], daily: boolean) {
+  const descriptions = Object.fromEntries(
+    tools.map(({ name, description }) => [name, description]),
+  );
+  assert.equal(tools.length, 5);
+  assert.match(descriptions.list_messages, /購読.*message_id.*get_message/);
+  assert.match(descriptions.get_message, /受信.*claim_task/);
+  assert.match(descriptions.claim_task, /一度.*progress/);
+  assert.match(descriptions.post_message, /get_receipt.*display/);
+  assert.match(descriptions.get_receipt, /自分の投稿.*get_message/);
+  for (const name of ["post_message", "get_receipt"])
+    assert.ok(descriptions[name].includes(daily ? "request_ref" : "client_msg_id"));
+  if (!daily) assert.doesNotMatch(JSON.stringify(descriptions), /request_ref/);
+}
+
 async function attached(t: TestContext) {
   const env = setup(t);
   const { b, dot, ports } = env;
@@ -113,7 +132,7 @@ async function attached(t: TestContext) {
   t.after(() => app.close());
   assert.equal(ports.size, 1);
   await assert.rejects(app.admin("arm"));
-  assert.equal((await dot("tools/list")).tools.length, 5);
+  checkDescriptions((await dot("tools/list")).tools, false);
   assert.equal((await dot("events/list")).events.length, 1);
   await app.admin("arm");
   assert.ok(
@@ -272,6 +291,55 @@ function conversation(env: ReturnType<typeof setup>) {
   }
   return { tool, send, display, runs: () => runs, receiver };
 }
+// T-16: only anonymous transport records may change on a rejected lookup.
+async function rejectedReceipts(
+  env: ReturnType<typeof setup>,
+  app: App,
+  runs: () => number,
+  keys: object[],
+) {
+  const sql = new DatabaseSync(env.b.file, { readOnly: true });
+  async function snapshot() {
+    const status = await app.admin("status");
+    const tables = sql.prepare("SELECT name FROM sqlite_schema WHERE type='table'").all();
+    return {
+      status,
+      ports: [...env.ports],
+      calls: env.calls.length,
+      runs: runs(),
+      ledger: tables.map(({ name }) =>
+        sql
+          .prepare(
+            'SELECT * FROM "' +
+              name +
+              '"' +
+              (name === "transitions" ? " WHERE kind NOT IN ('http','get_receipt')" : ""),
+          )
+          .all(),
+      ),
+    };
+  }
+  try {
+    const before = await snapshot();
+    for (const args of keys) {
+      const result = await env.dot("tools/call", { name: "get_receipt", arguments: args });
+      assert.equal(result.isError, true);
+      assert.deepEqual(result.content, [
+        {
+          type: "text",
+          text: JSON.stringify({
+            code: "denied",
+            hint: "get_receipt は自分の投稿の控えにだけ使えます。受け取った依頼は get_message で確かめてください。",
+          }),
+        },
+      ]);
+      assert.deepEqual(await snapshot(), before);
+    }
+  } finally {
+    sql.close();
+  }
+}
+
 test("T-11 trial reconciles the same question despite lost receipt and clock drift, then delivers one result", async (t) => {
   const env = await attached(t);
   const { app, advance, b } = env;
@@ -280,6 +348,7 @@ test("T-11 trial reconciles the same question despite lost receipt and clock dri
   const { message_id, task_ref } = request;
   const claim = { message_id, task_ref, processing_generation: 1 };
   const { claim_ref } = await tool("claim_task", claim);
+  await rejectedReceipts(env, app, runs, [{ message_id }, { message_id: "unknown" }]);
   const work = {
     context_ref: sample.context,
     task_ref,
@@ -401,7 +470,7 @@ async function dailyRoundTrip(
     assert.ok(app);
     t.after(() => app.close());
     await app.tick();
-    await dot("tools/list");
+    checkDescriptions((await dot("tools/list")).tools, true);
     await dot("events/list");
     return app;
   };
@@ -499,11 +568,21 @@ async function dailyRoundTrip(
     assert.deepEqual(output, [503, 0]);
     return;
   }
+  await rejectedReceipts(env, app, chat.runs, [
+    { message_id: request.message_id },
+    { message_id: "unknown" },
+    { request_ref: request.reply_via.request_ref },
+    { request_ref: claim.request_ref },
+  ]);
   const start = await chat.display(app, {
     request_ref: claim.request_ref,
     kind: "progress",
     text: "開始",
   });
+  assert.equal(
+    (await chat.tool("get_receipt", { request_ref: claim.request_ref })).message_id,
+    start.message_id,
+  );
   let next = start.request_ref;
   for (const n of [1, 2]) {
     const question = await chat.display(app, {
@@ -623,8 +702,10 @@ test("T-11 unknown run admission leaves only bounded receipts, never a second la
     (await dot("tools/list")).tools.map((x: { name: string }) => x.name),
     ["get_receipt"],
   );
+  assert.match((await dot("tools/list")).tools[0].description, /自分の投稿.*取得.*業務再開.*不可/);
   const receipt = await tool("get_receipt", { message_id: saved.message_id });
   assert.equal(receipt.phase, "receipt_only");
+  await dot("tools/call", { name: "get_message", arguments: { message_id } }, "forbidden");
   assert.equal(receipt.delivery, "held");
   advance(120000);
   await app.tick();

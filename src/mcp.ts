@@ -35,12 +35,9 @@ export async function handle(
 ) {
   const fail = (status: number) => new Response(null, { status });
   const dedicated = "trial" in a;
-  const daily =
-    dedicated &&
-    side === "dot" &&
-    "profile" in a.trial.config &&
-    a.trial.config.profile === "daily";
-  const advertised = daily ? dailyDefinitions : definitions;
+  const profile =
+    dedicated && side === "dot" && "profile" in a.trial.config ? a.trial.config.profile : undefined;
+  const daily = profile === "daily";
   const schemas = daily ? dailySchemas : tools;
   const url = new URL(r.url),
     resource = dedicated ? new URL("/mcp", url) : new URL(a.resource),
@@ -150,18 +147,15 @@ export async function handle(
           capabilities: { tools: {}, ...(side === "dot" ? { events: {} } : {}) },
         })
       : error();
-  if (method === "ping" || method === "tools/list")
-    return empty.safeParse(params).success
-      ? ok(
-          method === "ping"
-            ? {}
-            : {
-                tools: receiptOnly()
-                  ? advertised.filter((tool) => tool.name === "get_receipt")
-                  : advertised,
-              },
-        )
-      : error();
+  if (method === "ping" || method === "tools/list") {
+    if (!empty.safeParse(params).success) return error();
+    if (method === "ping") return ok({});
+    const only = receiptOnly();
+    const advertised = profile ? dotTools(daily, only) : definitions;
+    return ok({
+      tools: only ? advertised.filter((tool) => tool.name === "get_receipt") : advertised,
+    });
+  }
   if (
     side === "dot" &&
     ["events/list", "events/subscribe", "events/unsubscribe"].includes(method)
@@ -195,15 +189,22 @@ export async function handle(
   try {
     return result(await invoke(input.name, args.data));
   } catch (e) {
-    return result(
-      { code: e instanceof Error && e.message === "id_conflict" ? "id_conflict" : "denied" },
-      true,
-    );
+    if (e instanceof Error && e.message === "id_conflict")
+      return result({ code: "id_conflict" }, true);
+    if (profile && input.name === "get_receipt")
+      return result(
+        {
+          code: "denied",
+          hint: "get_receipt は自分の投稿の控えにだけ使えます。受け取った依頼は get_message で確かめてください。",
+        },
+        true,
+      );
+    return result({ code: "denied" }, true);
   }
 }
 
 import { z } from "zod";
-import { dailyDefinitions, dailySchemas, definitions, tools } from "./schema.ts";
+import { dailySchemas, definitions, dotTools, tools } from "./schema.ts";
 import { ref } from "./start.ts";
 
 const version = "2025-11-25";
