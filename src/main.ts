@@ -2,6 +2,7 @@ import { lstatSync, readdirSync, realpathSync, unlinkSync } from "node:fs";
 import { createServer } from "node:http";
 import { dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
+import { approvalLock } from "./approval.ts";
 import { check, Ledger } from "./ledger.ts";
 import { runner } from "./orca.ts";
 import { disconnected, written } from "./receipt.ts";
@@ -344,88 +345,96 @@ async function trialMain(args: string[]) {
   if (args[0] === "--inspect") {
     const raw = files.read("trial.json");
     const config = inspectionSchema.parse(uniqueJson(raw));
-    const names = [
-      "forwarder",
-      "bot",
-      "seal",
-      "attach.json",
-      ...("profile" in config
-        ? ["receiver", ...(config.profile === "daily" ? managementFiles : [])]
-        : []),
-      ...databaseFiles.slice(1),
-      databaseFiles[0],
-    ];
-    const remove = removal(root, names);
-    const initial = new Map(databaseFiles.map((name) => [name, files.identity?.(name)]));
-    check(initial.get(databaseFiles[0]));
-    const alive = (pid: number) => {
-      try {
-        process.kill(pid, 0);
-        return true;
-      } catch (e) {
-        return (e as NodeJS.ErrnoException).code !== "ESRCH";
-      }
-    };
-    const db = new Ledger(
-      file,
-      () => registration(config),
-      Date.now,
-      (sql) => {
-        const recheck = verifyOwner(sql, raw, alive, (name) => initial.get(name));
-        if ("profile" in config && config.profile === "daily") {
-          const row = sql.prepare("SELECT child FROM resident WHERE singleton=1").get();
+    const approval =
+      "profile" in config && config.profile === "daily" ? approvalLock(config.approval) : undefined;
+    try {
+      approval?.inspect(root);
+      const names = [
+        "forwarder",
+        "bot",
+        "seal",
+        "attach.json",
+        ...("profile" in config
+          ? ["receiver", ...(config.profile === "daily" ? managementFiles : [])]
+          : []),
+        ...databaseFiles.slice(1),
+        databaseFiles[0],
+      ];
+      const remove = removal(root, names);
+      const initial = new Map(databaseFiles.map((name) => [name, files.identity?.(name)]));
+      check(initial.get(databaseFiles[0]));
+      const alive = (pid: number) => {
+        try {
+          process.kill(pid, 0);
+          return true;
+        } catch (e) {
+          return (e as NodeJS.ErrnoException).code !== "ESRCH";
+        }
+      };
+      const db = new Ledger(
+        file,
+        () => registration(config),
+        Date.now,
+        (sql) => {
+          const recheck = verifyOwner(sql, raw, alive, (name) => initial.get(name));
+          if ("profile" in config && config.profile === "daily") {
+            const row = sql.prepare("SELECT child FROM resident WHERE singleton=1").get();
+            check(
+              row &&
+                (row.child === null ||
+                  (typeof row.child === "number" && row.child > 0 && !alive(row.child))),
+            );
+          }
+          for (const name of databaseFiles)
+            if (initial.get(name)) check(files.identity?.(name) === initial.get(name));
+          return () => {
+            for (const name of databaseFiles) check(files.identity?.(name) === initial.get(name));
+            recheck();
+          };
+        },
+        { raw },
+        "profile" in config ? config.profile : undefined,
+      );
+      const admin = recover(
+        db,
+        raw,
+        alive,
+        () => {
+          check(privateFiles(args[1]).read("trial.json") === raw);
           check(
-            row &&
-              (row.child === null ||
-                (typeof row.child === "number" && row.child > 0 && !alive(row.child))),
+            !("profile" in config) ||
+              !lstatSync(join(root, "pending.json"), { throwIfNoEntry: false }),
           );
-        }
-        for (const name of databaseFiles)
-          if (initial.get(name)) check(files.identity?.(name) === initial.get(name));
-        return () => {
-          for (const name of databaseFiles) check(files.identity?.(name) === initial.get(name));
-          recheck();
-        };
-      },
-      { raw },
-      "profile" in config ? config.profile : undefined,
-    );
-    const admin = recover(
-      db,
-      raw,
-      alive,
-      () => {
-        check(privateFiles(args[1]).read("trial.json") === raw);
-        check(
-          !("profile" in config) ||
-            !lstatSync(join(root, "pending.json"), { throwIfNoEntry: false }),
-        );
-        remove();
-      },
-      (name) => {
-        const id = files.identity?.(name);
-        if (!initial.has(name)) return id;
-        if (initial.get(name)) check(id === initial.get(name));
-        return initial.get(name);
-      },
-    );
-    return manage({
-      tick: async () => {},
-      stop: admin.stop,
-      admin(command, data) {
-        if (command === "receipt") {
-          check(files.read("trial.json") === raw);
-          return admin.receipt(data);
-        }
-        if (command === "jobs") return admin.jobs();
-        if (command === "notices") return admin.notices();
-        if (command === "withdraw") {
-          admin.withdraw(data);
-          return { result: "removed" };
-        }
-        throw Error("denied");
-      },
-    });
+          if (approval) approval.withdraw(root, alive, Date.now(), remove);
+          else remove();
+        },
+        (name) => {
+          const id = files.identity?.(name);
+          if (!initial.has(name)) return id;
+          if (initial.get(name)) check(id === initial.get(name));
+          return initial.get(name);
+        },
+      );
+      return await manage({
+        tick: async () => {},
+        stop: admin.stop,
+        admin(command, data) {
+          if (command === "receipt") {
+            check(files.read("trial.json") === raw);
+            return admin.receipt(data);
+          }
+          if (command === "jobs") return admin.jobs();
+          if (command === "notices") return admin.notices();
+          if (command === "withdraw") {
+            admin.withdraw(data);
+            return { result: "removed" };
+          }
+          throw Error("denied");
+        },
+      });
+    } finally {
+      approval?.close();
+    }
   }
   const mode = args[0];
   const c = directSchema.parse(uniqueJson(files.read("trial.json")));
@@ -475,32 +484,41 @@ async function trialMain(args: string[]) {
     });
   }
   check(c.profile === "daily" && (mode === "--serve-b" || mode === "--init-b"));
-  const daemon = () => daemonFiles(root, c.dotPort, c.botPort);
-  const d = daemon(),
-    control = controlFile(root, d.stamp);
-  const release = await exclusive(d.lock);
+  const approval = approvalLock(c.approval);
   try {
-    const app = await startDirect(mode, {
-      ...base,
-      alive: processAlive,
-      control: {
-        ...control,
-        resources: files.identity,
-        allowed: () => control.allowed() && daemon().stamp === d.stamp,
-      },
-      launch: () => {
-        check(control.allowed() && daemon().stamp === d.stamp);
-        return launchClient(root, d);
-      },
-    });
-    if (app)
-      try {
-        await serve(app, root, d.admin);
-      } finally {
-        await app.close();
-      }
+    const daemon = () => daemonFiles(root, c.dotPort, c.botPort);
+    const d = daemon(),
+      control = controlFile(root, d.stamp);
+    const release = await exclusive(d.lock);
+    try {
+      const app = await startDirect(mode, {
+        ...base,
+        alive: processAlive,
+        control: {
+          ...control,
+          approval,
+          resources: files.identity,
+          allowed: () => {
+            approval.verify();
+            return control.allowed() && daemon().stamp === d.stamp;
+          },
+        },
+        launch: () => {
+          check(control.allowed() && daemon().stamp === d.stamp);
+          return launchClient(root, d);
+        },
+      });
+      if (app)
+        try {
+          await serve(app, root, d.admin);
+        } finally {
+          await app.close();
+        }
+    } finally {
+      release();
+    }
   } finally {
-    release();
+    approval.close();
   }
 }
 function closed(error?: unknown) {

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { approvalLock } from "../src/approval.ts";
 import { directBudget } from "../src/limits.ts";
 import { residentState, supervise } from "../src/resident.ts";
 import { prepareDirect } from "../src/trial.ts";
@@ -209,4 +210,283 @@ test("T-10 init and two clean SQLite reopens verify copies and preserve the same
     assert.equal(app.state.own().epoch, n);
     app.db.close();
   }
+});
+
+import { createHash } from "node:crypto";
+import { mkdirSync, readFileSync, realpathSync } from "node:fs";
+import { join } from "node:path";
+import { databaseFiles } from "../src/trial.ts";
+
+const sha = (s: string) => createHash("sha256").update(s).digest("hex");
+function generations(t: import("node:test").TestContext) {
+  const home = realpathSync(mkdtempSync("../.workbench/tests/approval-"));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const area = join(home, ".orca-relay", "approvals", sha("trial"));
+  mkdirSync(area, { recursive: true, mode: 0o700 });
+  const record = join(area, "record.json");
+  const write = (path: string, text: string) => writeFileSync(path, text, { mode: 0o600 });
+  function generation(n: number) {
+    const root = join(home, String(n));
+    mkdirSync(root, { mode: 0o700 });
+    const context = String(n).repeat(32);
+    const f = directFiles({ profile: "daily", generation: n, context });
+    f.values.set(
+      "attach.json",
+      JSON.stringify({ ...JSON.parse(f.read("attach.json")), trial: context, generation: n }),
+    );
+    for (const [name, value] of f.values) write(join(root, name), value);
+    const trial = prepareDirect(f, now);
+    const path = join(root, databaseFiles[0]);
+    const identity = (name: string) => {
+      const p = join(root, name);
+      const s = lstatSync(p, { bigint: true, throwIfNoEntry: false });
+      if (s)
+        return (
+          [s.dev, s.ino, s.birthtimeNs].join("/") +
+          (databaseFiles.includes(name) ? "" : "/" + readFileSync(p, "utf8"))
+        );
+    };
+    const files = { ...f, identity, fresh: () => !identity(databaseFiles[0]) };
+    const op = join(root, "operation.json");
+    const control = {
+      init: () =>
+        writeFileSync(op, JSON.stringify({ stamp: "mock", allowed: true }), {
+          flag: "wx",
+          mode: 0o600,
+        }),
+      disable: () => write(op, JSON.stringify({ stamp: "mock", allowed: false })),
+      allowed: () => JSON.parse(readFileSync(op, "utf8")).allowed,
+      resources: identity,
+    };
+    for (const name of ["admin", "client-key", "client.json", "daemon.json"])
+      write(join(root, name), "mock");
+    const open = (init: boolean) => {
+      const approval = approvalLock("trial", { home, sync: () => {} });
+      try {
+        return openResident(
+          path,
+          trial,
+          files,
+          registration(trial.config),
+          { ...control, approval },
+          () => false,
+          () => now,
+          init,
+        );
+      } finally {
+        approval.close();
+      }
+    };
+    return {
+      root,
+      open,
+      c: trial.config,
+      permit: { root, config: sha(trial.raw), attachment: sha(f.read("attach.json")) },
+    };
+  }
+  const first = generation(1),
+    next = generation(2);
+  write(join(area, "lock"), "");
+  write(record, JSON.stringify({ phase: "unused", history: [], permit: first.permit }));
+  function authorize(target = next) {
+    const state = JSON.parse(readFileSync(record, "utf8"));
+    state.permit = {
+      ...target.permit,
+      previous: state.history.at(-1)?.db,
+      approved: true,
+      unregistered: true,
+      unsubscribed: true,
+      reconciled: true,
+      extra: 1,
+      cents: 3,
+    };
+    write(record, JSON.stringify(state));
+  }
+  return { first, next, authorize, record, area, home, generation };
+}
+test("T-10 replacement carries spent reservations, costs and recovery attempts exactly once", (t) => {
+  const { first, next, authorize } = generations(t);
+  first.open(true);
+  const old = first.open(false);
+  assert.ok(old);
+  const quota = directBudget(
+    old.db,
+    first.c,
+    () => 0,
+    () => true,
+    true,
+  );
+  quota.reserve("spent", "retry", () => {});
+  quota.usage({ at: now, cents: 10, forecast: 4, extra: 0, orca: 0, confirmed: true });
+  old.state.attempt();
+  old.state.stop();
+  old.db.close();
+  authorize();
+  next.open(true);
+  const current = next.open(false);
+  assert.ok(current);
+  try {
+    const budget = directBudget(
+      current.db,
+      next.c,
+      () => 0,
+      () => true,
+      true,
+    );
+    assert.deepEqual(
+      { ...budget.totals() },
+      { launches: 2, retries: 1, cents: 13, forecast: 4, last: now, reported: now },
+    );
+    assert.throws(() => current.state.attempt());
+    assert.equal(current.db.jobs().length, 0);
+  } finally {
+    current.db.close();
+  }
+  assert.throws(() => next.open(true));
+  assert.throws(() => first.open(false));
+});
+
+test("T-10 approval lock, registration identity and interrupted handover fail closed", (t) => {
+  const { first, next, record, area, home, authorize, generation } = generations(t);
+  const lock = () => approvalLock("trial", { home, sync: () => {} });
+  const held = lock();
+  assert.throws(() => lock());
+  held.close();
+  const unused = readFileSync(record);
+  rmSync(record);
+  assert.throws(() => first.open(true));
+  writeFileSync(record, unused, { mode: 0o600 });
+  first.open(true);
+  const old = first.open(false);
+  assert.ok(old);
+  old.db.close();
+  authorize();
+  assert.throws(() => next.open(true));
+  assert.throws(() => first.open(false));
+  const skip = generation(3);
+  authorize(skip);
+  assert.throws(() => skip.open(true));
+  authorize();
+  assert.equal(JSON.parse(readFileSync(record, "utf8")).phase, "current");
+  assert.deepEqual(readdirSync(area).sort(), ["lock", "record.json"]);
+});
+
+import { chmodSync, linkSync, readdirSync, renameSync } from "node:fs";
+
+test("T-10 replacing a registered directory or linking the record blocks access", (t) => {
+  const { first, area, record } = generations(t);
+  first.open(true);
+  chmodSync(record, 0o640);
+  assert.throws(() => first.open(false));
+  chmodSync(record, 0o600);
+  linkSync(record, join(area, "alias"));
+  assert.throws(() => first.open(false));
+  rmSync(join(area, "alias"));
+  renameSync(first.root, first.root + "-old");
+  mkdirSync(first.root, { mode: 0o700 });
+  for (const name of readdirSync(first.root + "-old"))
+    renameSync(join(first.root + "-old", name), join(first.root, name));
+  assert.throws(() => first.open(false));
+});
+
+test("T-10 final withdrawal preserves the approval on partial failure and removes it last", (t) => {
+  for (const fail of [true, false]) {
+    const { first, next, authorize, area, home, record } = generations(t);
+    for (const g of [first, next]) {
+      if (g === next) authorize();
+      g.open(true);
+      const app = g.open(false);
+      assert.ok(app);
+      app.state.stop();
+      app.db.close();
+    }
+    const remove = (root: string) => {
+      const lock = approvalLock("trial", { home, sync: () => {} });
+      try {
+        lock.withdraw(
+          root,
+          () => false,
+          now + 10800000,
+          () => {
+            for (const name of readdirSync(root))
+              if (name !== "trial.json") {
+                rmSync(join(root, name));
+                if (fail) throw Error("partial");
+              }
+          },
+        );
+      } finally {
+        lock.close();
+      }
+    };
+    if (fail) {
+      assert.throws(() => remove(first.root), /partial/);
+      assert.equal(JSON.parse(readFileSync(record, "utf8")).phase, "withdrawing");
+      assert.throws(() => next.open(false));
+    } else {
+      remove(first.root);
+      assert.ok(lstatSync(area).isDirectory());
+      remove(next.root);
+      assert.equal(lstatSync(area, { throwIfNoEntry: false }), undefined);
+    }
+  }
+});
+
+test("T-10 unconfirmed work blocks transfer before creating the new database", (t) => {
+  const { first, next, authorize, record } = generations(t);
+  first.open(true);
+  const old = first.open(false);
+  assert.ok(old);
+  old.db.sql.exec("INSERT INTO tasks(id,context,state) VALUES('unfinished','old','queued')");
+  old.state.stop();
+  old.db.close();
+  authorize();
+  assert.throws(() => next.open(true));
+  assert.equal(JSON.parse(readFileSync(record, "utf8")).phase, "current");
+  assert.equal(lstatSync(join(next.root, databaseFiles[0]), { throwIfNoEntry: false }), undefined);
+});
+test("T-10 failure after preparation never reopens or clears either registration", (t) => {
+  const { first, next, authorize, record } = generations(t);
+  first.open(true);
+  const old = first.open(false);
+  assert.ok(old);
+  old.state.stop();
+  old.db.close();
+  authorize();
+  writeFileSync(join(next.root, "operation.json"), "unverified", { mode: 0o600 });
+  assert.throws(() => next.open(true));
+  assert.equal(JSON.parse(readFileSync(record, "utf8")).phase, "preparing");
+  assert.throws(() => next.open(true));
+  assert.throws(() => next.open(false));
+  assert.throws(() => first.open(false));
+});
+test("T-10 a lost external charge cannot be hidden by valid reservations", (t) => {
+  const { first, next, authorize } = generations(t);
+  first.open(true);
+  const old = first.open(false);
+  assert.ok(old);
+  directBudget(
+    old.db,
+    first.c,
+    () => 0,
+    () => true,
+    true,
+  ).usage({ at: now, cents: 7, forecast: 1, extra: 2, orca: 0, confirmed: true });
+  old.db.sql.exec("UPDATE usage SET launches=1,cents=6");
+  old.state.stop();
+  old.db.close();
+  authorize();
+  assert.throws(() => next.open(true));
+});
+
+test("T-10 a missing work ledger cannot prove that handover is idle", (t) => {
+  const { first, next, authorize } = generations(t);
+  first.open(true);
+  const old = first.open(false);
+  assert.ok(old);
+  old.state.stop();
+  old.db.sql.exec("DROP TABLE jobs");
+  old.db.close();
+  authorize();
+  assert.throws(() => next.open(true));
 });

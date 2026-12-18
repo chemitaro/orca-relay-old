@@ -19,6 +19,7 @@ export function directBudget(
   if (!resuming)
     db.tx(() => {
       sql.exec(`CREATE TABLE usage(approval TEXT PRIMARY KEY,launches INTEGER,retries INTEGER,cents INTEGER,forecast INTEGER,last INTEGER,reported INTEGER);
+ CREATE TABLE charges(extra INTEGER,cents INTEGER,forecast INTEGER,reported INTEGER);
  CREATE TABLE reservations(id TEXT PRIMARY KEY,kind TEXT,at_ms INTEGER);
  CREATE TABLE warnings(kind TEXT,deadline INTEGER,lead INTEGER,PRIMARY KEY(kind,deadline,lead));`);
       sql
@@ -107,9 +108,12 @@ export function directBudget(
         })
         .parse(input);
       check(state() !== "stop" && p.cents + p.forecast <= c.forecastLimit);
-      sql
-        .prepare("UPDATE usage SET launches=launches+?,cents=?,forecast=?,reported=?")
-        .run(p.extra, p.cents, p.forecast, p.at);
+      db.tx(() => {
+        sql.prepare("INSERT INTO charges VALUES(?,?,?,?)").run(p.extra, p.cents, p.forecast, p.at);
+        sql
+          .prepare("UPDATE usage SET launches=launches+?,cents=?,forecast=?,reported=?")
+          .run(p.extra, p.cents, p.forecast, p.at);
+      });
       return state();
     } catch {
       stop();

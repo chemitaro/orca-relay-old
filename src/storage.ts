@@ -48,8 +48,7 @@ function scan(path: string, exact: boolean) {
   }
 }
 export function openStorage(path: string, verify?: Verify, options: Options = {}) {
-  const root = dirname(path),
-    exact = options.exact ?? true;
+  const root = dirname(path);
   check(realpathSync(root) === resolve(root));
   const paths = databaseFiles.map((name) => path + name.slice(databaseFiles[0].length));
   const open = options.open ?? ((name) => new DatabaseSync(name));
@@ -68,6 +67,23 @@ export function openStorage(path: string, verify?: Verify, options: Options = {}
     }
     return open(path);
   }
+  inspectStorage(path, verify, options);
+  const sql = open(path);
+  try {
+    verify(sql);
+    return sql;
+  } catch {
+    sql.close();
+    throw Error("remaining: ledger");
+  }
+}
+export function inspectStorage(path: string, verify: Verify, options: Options = {}) {
+  const root = dirname(path),
+    exact = options.exact ?? true;
+  check(realpathSync(root) === resolve(root));
+  const paths = databaseFiles.map((name) => path + name.slice(databaseFiles[0].length));
+  const open = options.open ?? ((name) => new DatabaseSync(name));
+  const absent = (name: string) => !lstatSync(name, { throwIfNoEntry: false });
   function capture() {
     const files = paths.map((name) => scan(name, exact));
     check(files[0] && !files[3]);
@@ -110,12 +126,4 @@ export function openStorage(path: string, verify?: Verify, options: Options = {}
   const after = capture();
   check(before.every((file, i) => file?.stamp === after[i]?.stamp));
   recheck();
-  const sql = open(path);
-  try {
-    verify(sql);
-    return sql;
-  } catch {
-    sql.close();
-    throw Error("remaining: ledger");
-  }
 }

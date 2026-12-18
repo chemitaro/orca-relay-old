@@ -1,24 +1,30 @@
 import { createHash } from "node:crypto";
+import { dirname, resolve } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
+import type { approvalLock } from "./approval.ts";
 import { check, type Ledger } from "./ledger.ts";
 import type { Config } from "./limits.ts";
 
 type Control = {
+  approval?: ReturnType<typeof approvalLock>;
   resources?: (name: string) => string | undefined;
   allowed: () => boolean;
   disable: () => void;
 };
 type Alive = (pid: number) => boolean;
 const fingerprint = (c: Config) => createHash("sha256").update(JSON.stringify(c)).digest("hex");
-export function idle(sql: DatabaseSync) {
+export function idle(sql: DatabaseSync, transfer = false) {
   const any = (table: string, condition: string) =>
     sql.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(table) &&
     sql.prepare(`SELECT 1 FROM ${table} WHERE ${condition} LIMIT 1`).get();
   return (
-    !any("tasks", "state!='completed'") &&
-    !any("jobs", "state!='accepted'") &&
+    !any("tasks", "state IS NOT 'completed'") &&
+    !any("jobs", "state IS NOT 'accepted'") &&
     !any("displays", "shown IS NULL") &&
-    !any("subscriptions", "state!='active'") &&
+    !any("subscriptions", transfer ? "state IS NOT 'off'" : "state!='active'") &&
+    (!transfer ||
+      (!any("permissions", "used IS NOT 1") &&
+        !any("sender", "NOT EXISTS(SELECT 1 FROM messages WHERE messages.key=sender.key)"))) &&
     !any("effects", "admission IS NULL") &&
     !any(
       "messages",
@@ -254,6 +260,7 @@ export function openResident(
   const identity = files.identity;
   if (init) {
     check(files.fresh());
+    const transfer = control.approval?.begin(dirname(resolve(path)), trial, alive, now());
     const db = new Store(path, () => registration, now, undefined, undefined, "daily");
     try {
       const life = lifecycle(
@@ -271,6 +278,15 @@ export function openResident(
         () => true,
       );
       residentState(db, c, control, true);
+      if (transfer) {
+        const u = transfer.seed;
+        db.tx(() => {
+          db.sql
+            .prepare("UPDATE usage SET launches=?,retries=?,cents=?,forecast=?,last=?,reported=?")
+            .run(u.launches, u.retries, u.cents, u.forecast, u.last, u.reported);
+          db.sql.prepare("UPDATE resident SET attempts=?,attempted=?").run(u.attempts, u.attempted);
+        });
+      }
       control.init();
       if (control.resources)
         for (const name of managementFiles) {
@@ -278,6 +294,10 @@ export function openResident(
           check(id);
           db.sql.prepare("INSERT INTO originals VALUES(?,?)").run(name, hash(id));
         }
+      const id = identity(databaseFiles[0]);
+      check(id);
+      db.close();
+      transfer?.commit(id);
     } finally {
       db.close();
     }
@@ -291,6 +311,7 @@ export function openResident(
     now,
     (sql) => {
       const owner = verifyOwner(sql, raw, alive, (name) => initial.get(name));
+      control.approval?.current(dirname(resolve(path)), sql);
       verifyResident(sql, c, control, now(), alive);
       for (const name of ["receiver", "forwarder", "bot", "seal", "attach.json"])
         verifyOriginal(sql, identity, name);
