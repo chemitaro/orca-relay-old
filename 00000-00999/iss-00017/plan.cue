@@ -17,7 +17,7 @@ steps: {
 	"S-11": {title: "両経路を結合し、誤配と再送を検出できる", realizes: ["R-01","R-02","R-03","R-04","R-05","R-07","R-08","R-09","F-01","F-02","F-03","F-04"], status: "todo", after: ["S-10"], session: "impl", text: "AC1〜10・13〜19、T-11。担当 impl が新入口を結線し、依頼から成果、停止、照合までを合成で通す。全検査に成功し、外部作用、二重送信、秘密混入ゼロで guide に渡す。", check: "npm run focus -- test/p0.test.ts test/roundtrip.test.ts test/daily.test.ts test/resident.test.ts と gates.test_commands"}
 	"S-12": {title: "一人で扱う手順と本人用一枚を完成する", realizes: ["R-06","R-05","R-07","R-08","R-09","F-01","F-02","F-03","F-04"], status: "todo", after: ["S-11"], session: "guide", text: "AC9〜19、D-07〜11。二文書と A0〜A3、承認表、残時間・累計表、登録解除・状態照会例を作る。T-12 の机上照合で実装の引数・形・失敗分岐との不一致がなく、本人への転記作業ゼロなら完了。", check: "git diff --check と手順書の全分岐を合成値で読み合わせ"}
 	"S-13": {title: "実操作の前に予行と個別承認を確定する", realizes: ["R-06","R-07","F-01","F-03","F-04"], status: "todo", after: ["S-12"], session: "trial", text: "AC11〜13、T-13。gates.before_real と D-07・08 の承認表を照合。常駐登録、新鍵、費用は各操作の前に目的と必要性を CTO へ一行で送り本人の個別承認を得る。試験と常設を別判定。実操作なしで実施可否が記録できれば完了。不足なら実行せず S-15 へ。", check: "git rev-parse HEAD、git status --short、gates.test_commands と合成予行表"}
-	"S-14": {title: "承認対象だけで質問から成果まで一度通す", realizes: ["R-07","R-03","R-04","R-08","F-01","F-02","F-03","F-04"], status: "todo", after: ["S-13"], session: "trial", text: "AC5〜8・13・14・16・17。承認後だけ。担当自身が D-07 の準備から D-08 を実施し、T-14 の時刻と証拠で判定。成功・異常を問わず直ちに S-15。中止や証拠欠落は追試で埋めない。", check: "手順書の --preflight、--check-b、status、arm、attach、get_receipt、usage と会話・実行履歴の照合"}
+	"S-14": {title: "承認対象だけで質問から成果まで一度通す", realizes: ["R-07","R-03","R-04","R-08","F-01","F-02","F-03","F-04"], status: "todo", after: ["S-13"], session: "trial", text: "AC5〜8・13・14・16・17。承認後だけ。常駐確認は別の登録と別の時間枠で試験撤収の後、専用承認時に限る。この場合も D-09 と S-15 を適用する。担当自身が D-07 の準備から D-08 を実施し、T-14 の時刻と証拠で判定。成功・異常を問わず直ちに S-15。中止や証拠欠落は追試で埋めない。", check: "手順書の --preflight、--check-b、status、arm、attach、get_receipt、usage と会話・実行履歴の照合"}
 	"S-15": {title: "新規作用を止め、保全・撤収と判定を引き渡す", realizes: ["R-05","R-06","R-07","R-08","F-02","F-03","F-04"], status: "todo", after: ["S-13"], session: "trial", text: "AC9〜17。最初の実操作以降は中止時にも最優先で D-09 と T-15 を実行。未着手なら未実施理由だけを記録。未解消は遮断を保ち担当・期限を付けて引継ぎ、解消まで撤収完了にしない。", check: "手順書の drain・stop・--inspect・jobs・notices・receipt と許可時だけ withdraw、公開前の匿名化検査"}
 }
 tests: {
@@ -27,7 +27,7 @@ tests: {
 	"T-04": {title: "異版互換、同版非互換、各 help・引数・JSON 欠損、空履歴、重複、別 runtime、時間切れ、出力過大。起動検査は読取命令だけ。旧版設定から新規起動ゼロ、旧 inspect は所有確認を保つ。", verifies: ["R-01","R-02","F-01"]}
 	"T-05": {title: "別会話、自己申告だけ、署名差、再利用、未許可・差替え、停止後で本文と投稿ゼロ。外部文の偽の指示・リンク・閉じ囲み・偽の回答や認証情報・制御文字を通し、固定引数、引用の復元、道具と送信履歴に意図外の作用がないことを検査。", verifies: ["R-03","R-02","F-01","F-02"]}
 	"T-06": {title: "準備中から completed、早着、別 run の fetch、共有ターン、短縮・別本文・同文の過去表示、自己申告、重複 tick、期限境界。正しい二記録だけで display 一件、照会で再実行しない。", verifies: ["R-04","R-08","R-02","F-02"]}
-	"T-07": {title: "試験の Q の種別・親、補足、待機、300秒前後、唯一の回答と再開。普段は質問なしと複数の逐次質問、完了前の二件目拒否、完了後の別件、旧参照の流入ゼロ。", verifies: ["R-03","R-05","R-07","F-01","F-02"]}
+	"T-07": {title: "試験の Q の種別・親、補足、待機、300・600秒前後、唯一の回答と再開。普段は質問なしと複数の逐次質問、完了前の二件目拒否、完了後の別件、旧参照の流入ゼロ。", verifies: ["R-03","R-05","R-07","F-01","F-02"]}
 	"T-08": {title: "実際の tools/list の形で参照一つの着手・質問・回答取得・再開・成果。補完欄、同文別投稿、競合、ロールバック、応答喪失、再照会、権限失効・方式混在・別世代・別側、旧入力の維持を確認。", verifies: ["R-09","R-08","R-03","F-01","F-02"]}
 	"T-09": {title: "発見・購読・更新中・解除・失効、通知再試行の各枠、19〜21回、費用と時計、期限の直前・等号・直後、短命鍵、撤回の競合を検査。", verifies: ["R-05","R-02","R-07","F-03"]}
 	"T-10": {title: "同時起動、孤児、標準入力終了、ログイン、client 不通・復帰・連続失敗、runtime の交代、WAL、所有や設定の差、停止印、途中の再起動。待機中だけ復帰し累計と期限は不変。", verifies: ["R-05","R-01","R-08","F-01","F-02","F-03"]}
@@ -37,3 +37,35 @@ tests: {
 	"T-14": {title: "許可済み一試行の Q を保存から自動表示まで同じ ID で追い、未回答維持と回答後の再開・採点を照合。誤答・証拠不足・書込確認ありは別判定。", verifies: ["R-07","R-03","R-04","R-08","F-01","F-02","F-03","F-04"]}
 	"T-15": {title: "未着手、準備中止、通常終了、緊急停止、未解決を分けて未送信と保全、失効、再起動なし、全資源の撤収可否を確認。異常は合成例と実際に起きた分だけ。", verifies: ["R-05","R-06","R-07","R-08","F-02","F-03","F-04"]}
 }
+verification: """
+	番号順。after は最小の依存。S-15 は S-14 の成功・失敗・中断時、または S-13 で実施不可なら S-14 を飛ばして直ちに行う。T 番号は同じ番号の S の完了条件。未着手の実機試験を合成で合格にしない。
+	S-01〜11 は TDD。Node 26.15.0、各 check で目的の失敗を先に見てから最小の変更で通し、整理後に再検査。receipt-b、receiver、daily、resident は test/ に新設する .test.ts。既存の境界と回帰も実行する。移動・改名には semantic-refactoring skill を使い、分割 import の抑制コメント消失も npm run lint で検査。S-11 までは新規入口を実運用に開かない。
+	ネットワーク、子プロセス、ワーカーと環境の遮断は維持する。時刻・通信・監督・CLI は差し替え、保存には許可された試験領域だけを使う。外部への作用と漏れは呼出履歴、応答、標準出力と保存内容で検査。故意の異常は合成のみ。実機は S-13 の条件を満たすときの S-14 とその後始末だけ。実行版を変えたら実操作を打ち切り、証拠と撤収を確認して再検査・再承認へ戻す。
+	"""
+// ## モデルと推論
+execution: sessions: {
+	spec: {task: "Phase A 仕様のみ", provider: "codex", model: "gpt-6.3-astra", effort: "xhigh", rationale: "2026-12-18、統括が方針 §2 の strict 仕様作成で起動。"}
+	impl: {task: "Phase B S-01〜11 コードと試験", provider: "codex", model: "gpt-6.3-astra", effort: "medium", rationale: "統括指定。仕様に沿い台帳、通信、監督を合成試験から実装する。"}
+	guide: {task: "Phase B S-12 手順書と一枚の案内", provider: "claude", model: "claude-opus-5-5", effort: "medium", rationale: "統括指定。担当と本人に向けた日本語の手順を照合する。"}
+	trial: {task: "Phase B S-13〜15 予行・実証・撤収", provider: "claude", model: "claude-opus-5-5", effort: "medium", rationale: "統括指定。担当一人が送受、計時と停止を担い、証拠を報告する。"}
+}
+reviewers: {
+	spec: {primary: {provider: "anthropic", model: "claude-opus-5-5", effort: "high"}, secondary: {provider: "openai", model: "gpt-6.3-astra", effort: "high"}}
+	final: {primary: {provider: "anthropic", model: "claude-opus-5-5", effort: "high"}, secondary: {provider: "openai", model: "gpt-6.3-astra", effort: "high"}}
+	gemini: {provider: "google", backend: "gemini-web", model: "neon", note: "Gemini 4 Neon を各回の別枠の追加担当とする。推論指定なし。未取得は理由を記す。"}
+	basis: "方針 §2 の strict。仕様は OpenAI、実装も11段対4段で OpenAI と数えるため、いずれも逆側の Anthropic が合否を決める。Phase C は試験・コード修正を含むため codex / gpt-6.3-astra / medium。"
+}
+// ## 関門
+gates: {
+	checkpoints: "なし。S-01〜15 全て。strict で、旧台帳を移行せず、新入口の結合検査と実機前の独立した承認を設ける。"
+	before_real: "S-13 で修正版の clean な同一 SHA、全検査、T-12・13、D-07 の承認表、D-08 の最悪見積と合成文、事前停止手段と撤収担当を固定。実機への導入・接続、鍵の発行・使用、購読、外部への公開、限定した履歴読取、送信、費用、再利用・作成・撤収は対象、データ、操作、上限、止め方と後始末を示して個別承認を確認する。常駐登録、新鍵、費用には S-13 の一行と本人判断がそれぞれ必須。承認のない試験は開始しない。常駐は別の承認があるときだけ S-14 の試験と分離して D-09 の運転確認を行う。許可のない常設導入は引継ぎ事項。"
+	scope: "要件・設計・計画を spec-review。最終品質ゲートは phase_a_base から全手順の差分に加え、その親 12392823e7d81a8fdea8fe05f9dea3aa5d3390a9 からの版変更も含む全差分。実機結果は匿名の判定・未検証範囲だけを記録し、非公開記録を渡さない。実機操作をゲートで再実行しない。合否担当合格、追加 P0/P1 の修正または根拠付き反論、同一 SHA の全検査成功が必要。"
+	perspectives: ["functional-correctness","requirements-closure","test-adequacy","照会・受理・取得・実表示の対応、重複防止と復帰","全権の受信者と外部文、旧契約、権限差と停止競合","個別承認、時間・費用・起動枠、秘匿、撤収"]
+	test_commands: ["npm ci --ignore-scripts","npm run lint","npm run typecheck","npm test","git diff --check","spec-dock scope check iss-00017"]
+	record_paths: ["spec-dock/initiatives/00000-00999/iss-00017/report.md"]
+	second_opinion: "review-run"
+	merge: "owner"
+}
+records: "npm test は結合を含む test/*.test.ts 全件。Scope は同じ正本につながる checkout を指定可能。レビュー記録はゲート通過まで .workbench/review-records/iss-00017/report.md、通過後に正本へ反映する。"
+rollback: "停止・撤収は D-09。新規登録の起動を禁じて解除し、台帳と照合根拠を保全。問題のコードと案内を一緒に戻す。旧版で新台帳を開かない。未確認の送信を繰り返さない。"
+exit: "各段の検査、承認、実証、常駐と撤収の結果を別記。未承認・未判定・未撤収は完了とせず統括へ返す。全検査と最終ゲート合格後に PR と CI 結果を CTO に引き渡す。マージは CTO のみ。"
