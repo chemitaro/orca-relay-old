@@ -29,7 +29,7 @@ export const schema = z.strictObject({
   botPort: port,
   origin: z.url({ protocol: /^https$/ }).refine((v) => new URL(v).origin === v),
   executable: z.string().regex(/^\/(?:[^/\s\0]+\/)*orca$/),
-  version: z.literal("1.4.312"),
+  version: z.literal("1.4.313"),
   forwarder: z.literal("forwarder"),
   bot: z.literal("bot"),
   seal: z.literal("seal"),

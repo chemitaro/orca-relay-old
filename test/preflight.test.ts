@@ -13,6 +13,12 @@ test("T-01 valid offline trial needs only reads", () => {
 import { readFileSync } from "node:fs";
 import { sample } from "./trial.ts";
 
+test("T-01 preflight accepts Orca 1.4.313 and rejects 1.4.312", () => {
+  const run = (version: string) =>
+    preflight(["--preflight", "trial.json"], () => files({ ...sample, version }), now);
+  assert.deepEqual([run("1.4.313"), run("1.4.312")], [0, 1]);
+});
+
 test("T-01 fail closed on missing permission, deadline, reuse or credential mix", () => {
   const args = ["--preflight", "trial.json"];
   const run = (f: ReturnType<typeof files>) => preflight(args, () => f, now);

@@ -25,7 +25,7 @@ export const sample = {
   botPort: 5502,
   origin: "https://trial.invalid",
   executable: "/mock/orca",
-  version: "1.4.312",
+  version: "1.4.313",
   forwarder: "forwarder",
   bot: "bot",
   seal: "seal",
