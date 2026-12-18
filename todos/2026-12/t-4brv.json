@@ -1,0 +1,41 @@
+{
+  "schema": "specdock.todo/v1",
+  "id": "t-4brv",
+  "title": "普段用の実行鍵と常駐の承認の見直し",
+  "kind": "check",
+  "status": "open",
+  "created_at": "2026-12-18T12:26:46Z",
+  "updated_at": "2026-12-18T12:26:46Z",
+  "origin": {
+    "by": "agent",
+    "role": "coordinator"
+  },
+  "body": "普段用の中継は、台帳の鍵の期限と常駐の承認の終わり（2027-12-18）の前に業務を閉じる。その30日前に、鍵を使い続けるか交換するかと、承認の延長を、統括がCTOに確かめる。",
+  "options": [],
+  "recommendation": null,
+  "reply_to": "orca-relay の統括",
+  "effort": "10m",
+  "due": "2027-11-18T14:59:59Z",
+  "snooze_until": null,
+  "scopes": {
+    "related": [
+      "iss-00017"
+    ],
+    "blocks": []
+  },
+  "links": [],
+  "tags": [],
+  "subtasks": [],
+  "resolution": null,
+  "history": [
+    {
+      "at": "2026-12-18T12:26:46Z",
+      "by": "agent",
+      "role": "coordinator",
+      "action": "added",
+      "target": null,
+      "note": null,
+      "fields": []
+    }
+  ]
+}
