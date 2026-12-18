@@ -34,3 +34,66 @@ test("T-07 daily permits another task only after display and all deliveries", (t
   assert.equal(db.post("orca", a).message_id, message_id);
   assert.equal(db.jobs().length, 4);
 });
+
+import { dailyTools } from "../src/references.ts";
+
+test("T-08 a lost claim and a lost post recover only the immediate successor", (t) => {
+  const { db, config } = fixture(t, "daily");
+  directCases(db, "daily", () => true);
+  const tools = dailyTools(db, Buffer.alloc(32, 3));
+  const { message_id, task_ref } = db.post("orca", { ...msg, kind: "request" });
+  const first = tools.get({ message_id }).reply_via?.request_ref;
+  assert.ok(first);
+  assert.equal(tools.get({ message_id }).reply_via?.request_ref, first);
+  const initial = tools.claim({ request_ref: first });
+  assert.equal(initial.granted, true);
+  const ref = initial.request_ref;
+  assert.ok(ref);
+  assert.equal(tools.claim({ request_ref: first }).request_ref, ref);
+  assert.equal(tools.get({ message_id }).reply_via?.request_ref, undefined);
+  assert.throws(() => tools.claim({ task_ref, message_id, processing_generation: 1 }));
+  const post = { request_ref: ref, kind: "progress", text: "same" };
+  db.reserve = () => {
+    throw Error("rollback");
+  };
+  assert.throws(() => tools.post(post), /rollback/);
+  db.reserve = undefined;
+  const saved = tools.post(post);
+  const receipt = tools.receipt({ request_ref: ref });
+  const next = receipt.request_ref;
+  assert.ok(next);
+  assert.equal(receipt.message_id, saved.message_id);
+  assert.equal(tools.receipt({ request_ref: ref }, true).request_ref, undefined);
+  assert.equal(tools.receipt({ message_id: saved.message_id }).request_ref, undefined);
+  assert.equal(tools.post(post).message_id, saved.message_id);
+  assert.throws(() => tools.post({ ...post, text: "different" }), /id_conflict/);
+  assert.throws(() => tools.post({ ...post, task_ref }));
+  const display = (id: string) => {
+    const m = db.find("id=?", id);
+    assert.ok(m);
+    db.record(m, "display", "bot");
+  };
+  display(saved.message_id);
+  const second = tools.post({ ...post, request_ref: next });
+  assert.notEqual(second.message_id, saved.message_id);
+  assert.equal(tools.receipt({ request_ref: ref }).request_ref, undefined);
+  display(second.message_id);
+  const q = tools.post({ request_ref: second.request_ref, kind: "question", text: "why" });
+  display(q.message_id);
+  const reply_ref = db.get("orca", q.message_id).reply_via?.reply_ref;
+  const answer = db.post("orca", {
+    ...msg,
+    kind: "answer",
+    task_ref,
+    reply_ref,
+    processing_generation: 1,
+    client_msg_id: "answer",
+  });
+  const result = { request_ref: q.request_ref, kind: "result", text: "done" };
+  assert.throws(() => tools.post(result));
+  tools.get({ message_id: answer.message_id });
+  assert.equal(tools.claim({ request_ref: q.request_ref }).state, "started");
+  assert.equal(tools.post(result).request_ref, undefined);
+  config.generation++;
+  assert.throws(() => tools.receipt({ request_ref: ref }));
+});

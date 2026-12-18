@@ -85,13 +85,14 @@ export class Ledger {
     if (this.sql.isOpen) this.sql.close();
   }
   tx<T>(work: () => T) {
-    this.sql.exec("BEGIN IMMEDIATE");
+    const nested = this.profile === "daily" && this.sql.isTransaction;
+    this.sql.exec(nested ? "SAVEPOINT operation" : "BEGIN IMMEDIATE");
     try {
       const out = work();
-      this.sql.exec("COMMIT");
+      this.sql.exec(nested ? "RELEASE operation" : "COMMIT");
       return out;
     } catch (e) {
-      this.sql.exec("ROLLBACK");
+      this.sql.exec(nested ? "ROLLBACK TO operation;RELEASE operation" : "ROLLBACK");
       throw e;
     }
   }

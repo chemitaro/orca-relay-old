@@ -36,3 +36,21 @@ export const definitions = Object.entries(tools).map(([name, schema]) => ({
   inputSchema: z.toJSONSchema(schema, { io: "input" }),
   annotations: { readOnlyHint: !["post_message", "claim_task"].includes(name) },
 }));
+
+export const reference = z.strictObject({ request_ref: ref });
+export const simplePost = reference.extend({
+  kind: z.enum(["progress", "question", "result"]),
+  text: post.shape.text,
+});
+export const dailySchemas = {
+  ...tools,
+  claim_task: z.union([tools.claim_task, reference]),
+  get_receipt: z.union([tools.get_receipt, reference]),
+  post_message: z.union([post, simplePost]),
+};
+export const dailyDefinitions = definitions.map((item) => ({
+  ...item,
+  inputSchema: z.toJSONSchema(dailySchemas[item.name as keyof typeof dailySchemas], {
+    io: "input",
+  }),
+}));

@@ -20,7 +20,13 @@ export async function handle(
   side: Side,
   a:
     | Auth
-    | { trial: ReturnType<typeof import("./trial.ts").prepare>; host: string; origin: string },
+    | {
+        trial: ReturnType<
+          typeof import("./trial.ts").prepare | typeof import("./trial.ts").prepareDirect
+        >;
+        host: string;
+        origin: string;
+      },
   r: Request,
   now: () => number,
   invoke: (method: string, args: unknown) => unknown,
@@ -29,6 +35,13 @@ export async function handle(
 ) {
   const fail = (status: number) => new Response(null, { status });
   const dedicated = "trial" in a;
+  const daily =
+    dedicated &&
+    side === "dot" &&
+    "profile" in a.trial.config &&
+    a.trial.config.profile === "daily";
+  const advertised = daily ? dailyDefinitions : definitions;
+  const schemas = daily ? dailySchemas : tools;
   const url = new URL(r.url),
     resource = dedicated ? new URL("/mcp", url) : new URL(a.resource),
     metadata = "/.well-known/oauth-protected-resource" + resource.pathname;
@@ -144,8 +157,8 @@ export async function handle(
             ? {}
             : {
                 tools: receiptOnly()
-                  ? definitions.filter((tool) => tool.name === "get_receipt")
-                  : definitions,
+                  ? advertised.filter((tool) => tool.name === "get_receipt")
+                  : advertised,
               },
         )
       : error();
@@ -175,7 +188,7 @@ export async function handle(
   if (method !== "tools/call") return error(-32601);
   const input = call.safeParse(params).data;
   if (!input || !Object.hasOwn(tools, input.name)) return error();
-  const args = tools[input.name as keyof typeof tools].safeParse(input.arguments);
+  const args = schemas[input.name as keyof typeof tools].safeParse(input.arguments);
   if (!args.success) return error();
   const result = (value: unknown, isError = false) =>
     ok({ isError, content: [{ type: "text", text: JSON.stringify(value) }] });
@@ -190,7 +203,7 @@ export async function handle(
 }
 
 import { z } from "zod";
-import { definitions, tools } from "./schema.ts";
+import { dailyDefinitions, dailySchemas, definitions, tools } from "./schema.ts";
 import { ref } from "./start.ts";
 
 const version = "2025-11-25";

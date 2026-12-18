@@ -113,3 +113,45 @@ test("T-02 protocol and authorization", async () => {
   );
   assert.equal((await meta.json()).resource, auth.resource);
 });
+
+import { prepareDirect } from "../src/trial.ts";
+import { directFiles, now } from "./trial.ts";
+
+test("T-08 only daily Dot advertises and accepts a single request reference", async () => {
+  for (const profile of ["trial", "daily"]) {
+    const trial = prepareDirect(directFiles({ profile }), now);
+    const host = auth.host;
+    const call = async (method: string, params = {}) =>
+      (
+        await handle(
+          "dot",
+          { trial, host, origin: trial.config.origin },
+          new Request(auth.resource, {
+            method: "POST",
+            headers: {
+              host,
+              "content-type": "application/json",
+              "x-relay-forwarder": trial.forwarder,
+            },
+            body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+          }),
+          () => now,
+          (_name, args) => args,
+        )
+      ).json();
+    const { result } = await call("tools/list");
+    assert.equal(result.tools.length, 5);
+    assert.equal(JSON.stringify(result.tools).includes("request_ref"), profile === "daily");
+    for (const name of ["get_receipt", "claim_task", "post_message"]) {
+      const args = {
+        request_ref: "one",
+        ...(name === "post_message" ? { kind: "progress", text: "work" } : {}),
+      };
+      const response = await call("tools/call", { name, arguments: args });
+      assert.equal(!!response.result, profile === "daily");
+      assert.ok(
+        (await call("tools/call", { name, arguments: { ...args, task_ref: "other" } })).error,
+      );
+    }
+  }
+});
