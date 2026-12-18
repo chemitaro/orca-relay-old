@@ -371,3 +371,45 @@ P2 は、起動時に401をそのまま返すと監督が ready と誤認し得�
 合格版 d3eef200c249ac46bfa0238c6ecd4e1b746fdca0。基点 01ccc57 からの全差分を審査。初回の追加 P1 三件に対し、205a2ef で HTTP 本文受信前の受付段の保持、所有・生存確認後の起動猶予の再判定、登録版と実行版の照合手順を修正。第2回の追加 P1 FQG-004 は外部分析とコード照合を経て、起動時の業務期限と購読期限も監督の最終採時で判定するよう修正した。所有確認中の業務期限到達と復帰後の子の生存確認中の購読期限到達で、それぞれ期待503に対する200を再現。修正後は焦点試験41件成功。
 
 回復審査では Opus 5.5 high、GPT-6.3 Astra high とも全範囲合格、P0〜P3 各0件。Gemini 4 Neon は初回の事前確認で unsafe_input、外部分析は UI_CONTRACT_MISMATCH で未送信。Claude Opus 5.5 xhigh の読取専用分析を取得。検査6件は同一 SHA ですべて成功。抑制コメントの増減なし。記録は .workbench/final-quality-gate/iss-00017-s17/closure.md。実機操作なし。S-18 は取込後に担当が個別承認と前提を確認して行う。
+
+## レビュー記録（2026-12-19、普段用 attach の補足）
+
+統括の指定で仕様担当は GPT-6.3 Astra / xhigh。診断の合成12例と変更前の分岐を根拠に sdd を継続し、R-05 AC22〜24、D-05〜07・09、S/T-19〜21 と Phase C を補足した。応答不明時は再送せず当該操作を照会する。応答待ちだけを過ぎた成功は処理期限内で全条件を保ったときだけ認める。ready 喪失で即時に業務を閉じ、固定先を含め全条件を証明できた一時不通だけを待機復帰の対象とする。親の時刻・分類と子の既知3分類だけを容量・保持制限付きで記録する。実際の不通原因は未確定。
+
+既存の割当を維持し、S-19〜21 を attach（GPT-6.3 Astra / medium）に追加。S-17・18 の手順終了と実機合格を区別する。新しい世代への切り替え、常駐の登録、初回の接続は朝に本人の承認を1回もらってから。今回は仕様のみで、コード・試験・手順書の変更、実機操作、実装検査、Phase C は行っていない。
+
+strict の spec-review は第2回で合格。基点 90cb04f488c0a4077362e1d6f3b691a1738f6631、正本の自動保存先 c527400fa1534986f11449291b48516edd455e47。追跡8件と正本3件の spec_set_sha256 は 9bb3c0384908abe094f6385b0f39a9fa85cac33e4ddfb17ab5adabde46098111。各担当の固定内容、結果と検証結果の一致を確認。spec-dock scope check iss-00017 は errors=0 warnings=0。git diff --check 成功。
+
+| 合格文書 | SHA-256 |
+|---|---|
+| requirement.cue | 6214555fd3f5013fe2bf8e2ff7fab238d13064e15284c2fd68ac292d4a17aec5 |
+| design.cue | f6537fea1e793550a1850f4b796e1ca453ff8eb535878e46d53ba11c925e32a2 |
+| plan.cue | 92c57483695e62fa7b82f47913618ee8c17448f3ef9f63f7ec42cea785ed6a4e |
+
+記録は .workbench/spec-review/iss-00017-attach/ 以下。Gemini 4 Neon は合否とは独立し、各版で1回ずつ取得。比較資料を含め読取検証に通り、残った審査用の写しはない。
+
+| 担当 | 第1回 P0 / P1 / P2 / P3 | 第2回 P0 / P1 / P2 / P3 | 結果のファイル |
+|---|---|---|---|
+| 合否 Opus 5.5 high | pass 0 / 0 / 3 / 1 | pass 0 / 0 / 3 / 1 | round-1.json、round-2.json |
+| 追加 GPT-6.3 Astra high | fail 0 / 1 / 0 / 0 | pass 0 / 0 / 0 / 0 | secondary/round-1.json、secondary/round-2.json |
+| 追加 Gemini 4 Neon | pass 0 / 0 / 0 / 0 | pass 0 / 0 / 0 / 0 | gemini/spec-1.json、gemini/spec-2.json |
+
+第1回の P1 は合流失敗と固定先の差が重なる場合の照合漏れ。D-05②・D-06 と T-21⑦を訂正し、開口を禁じたまま同じ期限内に show と chats を照合し、片方でも不一致・読取不能なら停止する。第2回で解消を確認した。判断は review-response.md。P2 は入口拒否後の手順、観測表の読出し経路、未達の管理要求も結果不明とする扱いの3件。P3 は probe の1500msちょうどの判定。いずれも記録のみ。
+
+### S-19 9ac6908
+
+両 pipe の分類なし、観測表なし、監督イベント欠測を npm run focus -- test/resident.test.ts で再現。固定分類・二組回転・欠測と監督、管理、照合の観測を追加。npm run focus -- test/resident.test.ts test/direct.test.ts test/drain.test.ts は108件合格。npm run lint、npm run typecheck、git diff --check 成功。新分岐は後続で確認。
+
+### S-20 016f4a8
+
+npm run focus -- test/resident.test.ts と npm run focus -- test/direct.test.ts で受信期限の欠落、応答喪失時の例外、照合値拒否、30秒以降の成功を再現。管理の絶対期限、結果照会、処理中の印と原子的な確定を追加。npm run focus -- test/resident.test.ts test/direct.test.ts は89件合格。npm run lint、npm run typecheck、git diff --check 成功。
+
+### S-21 18f5399
+
+npm run focus -- test/direct.test.ts で合流前拒否、仮の口の終了前の確定、子の所有差の見逃し、show 後の未合流を再現。手動と復帰の検査を共通化し、安全を確認した一時不通だけ待機閉鎖。手順書5-4〜6を管理入力、状態表示、復帰と保全の分岐に照合。npm run focus -- test/direct.test.ts test/resident.test.ts test/daily.test.ts test/mcp.test.ts は159件合格。Node 26.15.0、npm ci --ignore-scripts、npm run lint（情報63件）、npm run typecheck、npm test（416件全成功）、git diff --check、spec-dock scope check iss-00017（エラー・警告0）成功。合成試験のみ。実機・世代交代・登録・公開は未実施。
+
+### S-19〜21 最終品質ゲート
+
+90cb04f から 3d16d7ea9bd13518168fb08b8ab16bee06383bb0 までの全差分を審査。管理応答の検証、停止と照合の扱いを 02442b2、3d672d6 で修正。外部分析後の回復審査で、管理表の消失を照合値なしの status が検知せず業務を継続できる P1 が残った。追加1回の承認を受け、照合値の有無にかかわらず管理表を検査するよう修正。T-20 の通常照会で修正前に business=true を再現し、修正後は結果不明を維持して業務と運転許可が停止。対象124件成功。
+
+第4回は Opus 5.5 high と GPT-6.3 Astra high が全範囲合格。P0〜P2 は0件。P3 は手動停止後の閉鎖確認失敗時の拒否表示、出力上限超過時の時間切れ分類、監督の例外時の停止元欠測。Gemini 4 Neon は送信前の入力検査で未取得。指定6検査は同一版ですべて成功、抑制コメントの増減なし。記録は .workbench/final-quality-gate/iss-00017-attach/closure.md。実機は未検証。取込後に本人の承認を得て新しい世代で確認する。
