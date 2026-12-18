@@ -382,7 +382,7 @@ export async function launchClient(
   }
   await once(child, "spawn");
   check(child.pid);
-  const exited = once(child, "exit");
+  const exited = once(child, "close");
   const alive = () => child.exitCode === null && child.signalCode === null;
   return {
     pid: child.pid,

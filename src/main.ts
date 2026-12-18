@@ -82,11 +82,17 @@ async function listen(port: number, handle: (request: Request) => Promise<Respon
   });
   await new Promise<void>((ok, fail) => server.once("error", fail).listen(port, host, ok));
   return (reply?: Request) => {
-    server.close();
+    const closed = new Promise<void>((resolve, reject) =>
+      server.close((error) => (error ? reject(error) : resolve())),
+    );
     const last = reply && requests.get(reply);
-    if (!last) return server.closeAllConnections();
+    if (!last) {
+      server.closeAllConnections();
+      return closed;
+    }
     last.setHeader("connection", "close");
     for (const socket of sockets) if (socket !== last.socket) socket.destroy();
+    return closed;
   };
 }
 

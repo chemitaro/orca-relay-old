@@ -388,7 +388,8 @@ Dot の画面で、許可済みの一操作に書込の確認が出たら、担�
    ```sh
    printf '%s\n' '{"command":"arm"}' | node <中継>/src/main.ts --admin-b <専用ディレクトリ>/trial.json
    ```
-3. 以後、本人は固定会話で `usage-ja.md` のとおりに入力します。担当は本人の入力に介入しません。
+3. 初回の `{"command":"attach","data":{"saved":true}}` は一度だけです。応答が `{"result":"ok"}` でも、5-5 で現在の利用条件がそろうまで送信しません。`denied` は拒否です。入力・競合・鮮度不足による入口拒否もあるため、停止印の有無を推定せず状態を確認し、再送せずに担当へ戻します。`idle_closed` なら 5-6、`unknown` なら 5-5 へ進みます。
+4. 以後、本人は固定会話で `usage-ja.md` のとおりに入力します。担当は本人の入力に介入しません。
 
 ### 5-5. 状態の照会
 
@@ -399,7 +400,7 @@ printf '%s\n' '{"command":"status"}' '{"command":"notices"}' | node <中継>/src
 応答の例（架空）：
 
 ```json
-{"launches":7,"retries":0,"cents":120,"forecast":300,"last":1798000000000,"reported":1797990000000,"reads":0,"ready":true,"business":true,"reason":"ready","display_pending":false,"remaining":43,"tools":true,"events":true,"key_until":1798600000000,"approval_until":1799000000000,"phase":"active","pending":0,"attached":true,"subscription":"active","subscription_until":"2026-12-20T03:00:00.000Z","challenges":1}
+{"launches":7,"retries":0,"cents":120,"forecast":300,"last":1798000000000,"reported":1797990000000,"reads":0,"ready":true,"business":true,"reason":"ready","display_pending":false,"remaining":43,"tools":true,"events":true,"key_until":1798600000000,"approval_until":1799000000000,"phase":"active","pending":0,"attaching":false,"attach_result":"unknown","attached":true,"subscription":"active","subscription_until":"2026-12-20T03:00:00.000Z","challenges":1}
 ```
 
 | 欄 | 見ること |
@@ -407,6 +408,8 @@ printf '%s\n' '{"command":"status"}' '{"command":"notices"}' | node <中継>/src
 | `phase` | `active`、`receipt_only`、`drain`、`stop` |
 | `reason` | 止まっている理由：`client`（tunnel-client が ready でない）、`discovery`、`subscription`、`attachment`、`ready`、または `phase` の値 |
 | `ready` / `business` / `attached` | client の準備、業務の可否、固定会話の側の開閉 |
+| `attaching` | 手動または自動の接続処理中。`pending` は処理の総数で、接続完了の証拠には使えません |
+| `attach_result` | 照合値が最後に受理した手動分と一致した場合だけ、その処理の結果。指定なし・不一致・証拠不足は `unknown` |
 | `display_pending` | 表示の照合の待ち |
 | `remaining` / `launches` / `cents` / `forecast` | 起動の残り、累計、費用 |
 | `key_until` / `approval_until` / `subscription_until` | 各期限（購読は `active` のときだけ） |
@@ -415,9 +418,24 @@ printf '%s\n' '{"command":"status"}' '{"command":"notices"}' | node <中継>/src
 
 期限の予告は、鍵と承認の24時間前と1時間前、購読の残り10分に、`status` と `notices` へ一度ずつ出ます。閾値の内で始めたときは直ちに出ます。`notices` にはほかに、到達・回答・成果・定期の progress の期限の超過が出ます。
 
+#### 管理の応答が途切れたとき
+
+管理口は1接続につき64 KiB 以下の1件を10秒未満で受け取ります。処理と応答は認証後30秒未満、管理側の応答待ちは接続開始から15秒未満です。切断、空の応答、期限切れ、壊れた応答では結果を断定できません。応答が届かなくても処理は続くことがあります。
+
+- `attach` が `unknown` を返したときは、同時に返った `attempt` をそのまま使い、同じ登録で次の `status` だけを照会します。値は架空です。照合値をログや引き継ぎ資料に写しません。
+  ```json
+  {"command":"status","data":{"attempt":"0123456789abcdef0123456789abcdef"}}
+  ```
+- `pending` は処理期限まで待って再照会します。`succeeded` はその処理の成功です。現在も同じ登録で `phase=active`、`subscription=active` かつ期限内、`ready`・`attached`・`business` が全て真の場合だけ利用します。
+- `idle_closed` は業務を開かず待機に戻った状態です。管理口が交代中なら 5-6 の復帰後に同じ照合値で確認します。手動分の記録と自動復帰の成否は別です。`denied`・`stopped`、照合値の欠落、復帰枠・期限内に照会不能または結果を確定できない場合は再送せず、5-8 と 6 の停止・不在確認・保全へ進みます。
+- 他の管理指示が不明なら、`status` の累計や既存の照合手順を使います。`usage` は更新なので照会には使いません。判断できない場合も操作を止めて保全します。
+
+診断は承認済みの所有者だけが扱います。停止・不在確認後、同じ世代の台帳を読み取り専用で開き、`SELECT seq,data FROM observations ORDER BY seq` で親の UTC・単調時刻（ミリ秒）と分類を照合します。`missing=true` は欠測、`ms=null` は所要などの未観測です。管理の送信完了は受領の証明になりません。子の分類や欠測だけで原因や成功を決めません。診断だけが最大1024件ずつの二組で回転します。世代間で複製せず、停止中も担当が `retentionUntil` を管理し、期限後に 6 の撤収条件を確認して台帳ごと消去します。保全指定や撤収不能なら隔離し、残存と次の期限を報告します。
+
 ### 5-6. 再起動と復帰
 
-- ログイン後の起動と、Orca の未起動・client の一時不通からの復帰は、監督が60秒以上あけて連続3回まで試みます。3回で止まり、停止印を残します。
+- ログイン後の起動と、Orca の未起動・client の一時不通からの復帰は、監督が60秒以上あけて連続3回まで試みます。3回続けて業務可に戻れなければ次の試行を拒否し、停止印を残します。
+- 接続中の鮮度切れや同じ子の一時不通でも、固定先、所有、資格、購読と期限を最後まで照合し、残件がなく両口と子の終了を確認できた場合だけ待機に戻ります。差し替え、照合不能、予期しない終了などは停止・保全します。
 - 復帰は、整合する待機中（未完了の案件、表示待ち、未送信・送信中・`held`、途中の購読の検証がない）だけです。結果不明は隔離し、自動で再送・再開しません。統括へ返します。
 - 同じ購読が有効なら、Dot の再発見のあとに自動で attach します。発見が来なければ、担当がプラグインの「ツールを更新」を一度行います。
 - Orca のプロセスの交代で `runtimeId` だけが変わったときは、業務を閉じたままです。復帰時の検査で交代を検出すると運転許可を撤去し、停止印と旧購読の隔離を同時に確定します。担当が同じ端末の再起動の記録、実体、所有、固定先、権限を確かめ、承認の範囲で新しい世代として準備し直します。

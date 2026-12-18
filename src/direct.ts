@@ -23,6 +23,7 @@ import { directTarget, uniqueJson } from "./target.ts";
 import { databaseFiles, type Files, prepareDirect } from "./trial.ts";
 import { type Network, TrialSubscriptions } from "./webhook.ts";
 
+type Close = () => void | Promise<void>;
 type Boundary = {
   control?: Parameters<typeof openResident>[4];
   alive?: (pid: number) => boolean;
@@ -33,19 +34,22 @@ type Boundary = {
   mono: () => number;
   execute: Raw;
   network: Network;
-  listen: (port: number, handler: (r: Request) => Promise<Response>) => Promise<() => void>;
+  listen: (port: number, handler: (r: Request) => Promise<Response>) => Promise<Close>;
 };
 export async function startDirect(mode: string, b: Boundary) {
   const { files } = b;
   const wall = b.now(),
     origin = b.mono();
+  let lastMono = origin;
   let last = wall,
     backward = false;
   function now() {
     const current = b.now();
-    if (current < last) backward = true;
+    const mono = b.mono();
+    if (current < last || mono < lastMono) backward = true;
+    lastMono = mono;
     last = current;
-    return Math.max(current, wall + b.mono() - origin);
+    return Math.max(current, wall + mono - origin);
   }
   const execute: Raw = (args) => b.execute(args);
   const resume = mode === "--serve-b";
@@ -94,14 +98,38 @@ export async function startDirect(mode: string, b: Boundary) {
       record("owner", ok, b.mono() - start);
     }
   }
-  let closeBot: (() => void) | undefined, closeDot: (() => void) | undefined;
+  let closeBot: Close | undefined, closeDot: Close | undefined;
+  const closingPorts = new Set<Promise<void>>();
+  let portFailure = false;
+  function closePort(close?: Close) {
+    if (!close) return;
+    try {
+      const end = close();
+      if (end) {
+        const wait = end
+          .catch(() => {
+            portFailure = true;
+          })
+          .finally(() => closingPorts.delete(wait));
+        closingPorts.add(wait);
+      }
+    } catch {
+      portFailure = true;
+    }
+  }
+  async function portsClosed() {
+    await Promise.all(closingPorts);
+    check(!portFailure && !closeDot && !closeBot);
+  }
   function detach() {
-    closeBot?.();
+    const close = closeBot;
     closeBot = undefined;
+    closePort(close);
   }
   function disconnect() {
-    closeDot?.();
+    const close = closeDot;
     closeDot = undefined;
+    closePort(close);
   }
   const supervisor =
     state && b.launch
@@ -189,7 +217,7 @@ export async function startDirect(mode: string, b: Boundary) {
       const row = h.active();
       return !!row && window(row.until, !!closeBot);
     }
-    const enabled = () => !!closeBot && connected();
+    const enabled = () => !!closeBot && connected() && ready();
     const target = directTarget(
       () => uniqueJson(files.read("attach.json")),
       execute,
@@ -354,19 +382,21 @@ export async function startDirect(mode: string, b: Boundary) {
       if (changed)
         record(
           "stop",
-          reason === "manual"
-            ? "manual"
-            : reason === "limit_or_invalid"
-              ? "limit"
-              : reason === "subscription_or_deadline" || reason === "renewal_failed"
-                ? "subscription"
-                : reason === "attach"
-                  ? "attach"
-                  : reason === "shutdown"
-                    ? "shutdown"
-                    : reason === "stop"
-                      ? "other"
-                      : "delivery",
+          reason === "supervisor"
+            ? "supervisor"
+            : reason === "manual"
+              ? "manual"
+              : reason === "limit_or_invalid"
+                ? "limit"
+                : reason === "subscription_or_deadline" || reason === "renewal_failed"
+                  ? "subscription"
+                  : reason === "attach"
+                    ? "attach"
+                    : reason === "shutdown"
+                      ? "shutdown"
+                      : reason === "stop"
+                        ? "other"
+                        : "delivery",
         );
       try {
         disable();
@@ -430,54 +460,175 @@ export async function startDirect(mode: string, b: Boundary) {
         } else sync();
       }
     }
+    let completion: Promise<void> | undefined;
     async function attach(attempt?: string, deadline = b.mono() + 30000) {
-      check(!attaching && !closeBot && tools && events && connected());
+      check(!attaching && !closeBot && tools && events);
+      if (!state || !supervisor) {
+        check(connected());
+        attaching = true;
+        try {
+          await target.perform(async (valid) => {
+            const close = await b.listen(c.botPort, receiver());
+            try {
+              valid();
+              closeBot = close;
+            } catch (e) {
+              close();
+              throw e;
+            }
+          });
+        } catch (e) {
+          stop("attach");
+          throw e;
+        } finally {
+          attaching = false;
+        }
+        return;
+      }
+      const row = h.active();
+      check(row && authorized() && window(row.until));
+      // Once verification starts, loss is sticky even if a late probe succeeds.
+      const operation = { started: false, lost: false, fail: () => stop("supervisor") };
       attaching = true;
-      const timer = state
-        ? setTimeout(
-            () => {
-              if (finish) stop("attach");
-            },
-            Math.max(0, deadline - b.mono()),
-          )
-        : undefined;
-      let finish: ReturnType<NonNullable<typeof state>["begin"]> | undefined;
+      supervisor.bind(operation);
+      const done = Promise.withResolvers<void>();
+      completion = done.promise;
+      let finish: ReturnType<typeof state.begin> | undefined;
+      let provisional: Close | undefined;
+      let ended = false,
+        entryDenied = false;
+      const timer = setTimeout(
+        () => {
+          if (finish)
+            try {
+              stop("attach");
+            } catch {
+              record("stop", "other");
+            }
+        },
+        Math.max(0, deadline - b.mono()),
+      );
+      const inspect = () => {
+        check(authorized() && tools && events && !closeBot);
+        const current = h.active();
+        check(
+          current &&
+            current.life === row.life &&
+            current.revision === row.revision &&
+            current.id === row.id &&
+            current.until === row.until,
+        );
+        check(
+          (ended || supervisor.alive()) && window(row.until) && !backward && b.mono() < deadline,
+        );
+        if (operation.started && !ended && !supervisor.ready()) supervisor.invalidate();
+        check(
+          now() <
+            Math.min(row.until, c.due, c.cutoff, c.keyUntil, c.approvalUntil, c.end - 600000) &&
+            !backward &&
+            b.mono() < deadline,
+        );
+        return row.revision;
+      };
+      async function join() {
+        const start = b.mono();
+        while (supervisor?.checking()) await supervisor.checking();
+        record("join", !operation.lost, b.mono() - start);
+      }
       try {
-        finish = state?.begin(attempt);
-        const attachment = directTarget(
+        finish = state.begin(attempt);
+        const fixed = directTarget(
           () => uniqueJson(files.read("attach.json")),
           execute,
-          () => connected() && (!state || b.mono() < deadline) && h.row()?.revision,
+          inspect,
           record,
           b.mono,
         );
-        await attachment.perform(async (valid) => {
+        const valid = fixed.guard();
+        if (supervisor.checking()) await join();
+        valid();
+        if (!operation.lost && !supervisor.ready()) {
+          finish("denied", valid);
+          finish = undefined;
+          entryDenied = true;
+          throw Error("denied");
+        }
+        operation.started = true;
+        await fixed.verify(valid, join);
+        valid();
+        if (supervisor.checking()) await join();
+        valid();
+        if (!operation.lost) {
+          const handle = receiver();
+          const accept = () =>
+            published && closeBot === published
+              ? handle
+              : async () => new Response(null, { status: 503 });
+          let published: Close | undefined;
           const start = b.mono();
-          const close = await b.listen(c.botPort, receiver()).catch((e) => {
-            record("listen", false, b.mono() - start);
-            throw e;
-          });
+          provisional = await b
+            .listen(
+              c.botPort,
+              Object.assign((req: Request) => accept()(req), { accept }),
+            )
+            .catch((e) => {
+              record("listen", false, b.mono() - start);
+              throw e;
+            });
           record("listen", true, b.mono() - start);
-          const commit = b.mono();
-          try {
-            valid();
-            finish?.("succeeded", valid);
-            finish = undefined;
-            closeBot = close;
-            record("commit", true, b.mono() - commit);
-          } catch (e) {
-            record("commit", false, b.mono() - commit);
-            close();
-            throw e;
+          valid();
+          if (supervisor.checking()) await join();
+          valid();
+          if (!operation.lost) {
+            const commit = b.mono();
+            try {
+              finish("succeeded", () => {
+                valid();
+                check(!operation.lost);
+              });
+              published = closeBot = provisional;
+              provisional = undefined;
+              finish = undefined;
+              record("commit", true, b.mono() - commit);
+              return;
+            } catch (e) {
+              record("commit", false, b.mono() - commit);
+              if (!operation.lost) throw e;
+            }
           }
+        }
+        // The lease is still held until both listeners and the owned child have ended.
+        const start = b.mono();
+        closePort(provisional);
+        provisional = undefined;
+        await portsClosed();
+        valid();
+        check(operation.lost && state.idle());
+        await supervisor.close();
+        ended = true;
+        record("close", true, b.mono() - start);
+        check(finish);
+        finish("idle_closed", () => {
+          check(state.idle());
+          valid();
         });
+        finish = undefined;
+        return { result: "idle_closed" };
       } catch (e) {
-        stop("attach");
-        finish?.("stopped", () => {});
+        if (!entryDenied) {
+          if (operation.lost) record("close", false);
+          closePort(provisional);
+          stop("attach");
+          if (!finish) throw Error("unknown");
+          finish("stopped", () => {});
+        }
         throw e;
       } finally {
         clearTimeout(timer);
+        supervisor.bind(undefined);
         attaching = false;
+        done.resolve();
+        completion = undefined;
       }
     }
     async function http(req: Request, startup: boolean) {
@@ -613,6 +764,10 @@ export async function startDirect(mode: string, b: Boundary) {
         return shutdown;
       }
       if (command === "drain") {
+        if (attaching && state) {
+          stop("manual");
+          return shutdown;
+        }
         drain();
         if (life.state() === "stop") stop();
         return;
@@ -678,7 +833,7 @@ export async function startDirect(mode: string, b: Boundary) {
         };
       }
       if (command === "usage" && life.state() !== "stop") return quota.usage(data);
-      check(active());
+      if (command !== "attach" || !state) check(active());
       if (command === "authorize") {
         check(c.profile === "trial" && !delivery.busy());
         return business(() => source.authorize(data));
@@ -732,18 +887,26 @@ export async function startDirect(mode: string, b: Boundary) {
       record,
       admin: async (cmd: string, data?: unknown, deadline = b.mono() + 30000) => {
         const result = await track(() => admin(cmd, data, deadline));
-        if (cmd === "attach" && state && !enabled()) throw Error("unknown");
+        if (
+          cmd === "attach" &&
+          state &&
+          !result &&
+          (!enabled() || !ready() || backward || b.mono() >= deadline)
+        )
+          throw Error("unknown");
         return result;
       },
       tick: () => track(tick),
-      closed: () => !!supervisor?.closed(),
+      closed: () => !attaching && !!supervisor?.closed(),
       async close() {
         if (closing) return;
         closing = true;
         try {
           if (supervisor) {
-            if (!state?.idle()) stop("shutdown");
+            if (attaching || !state?.idle()) stop("shutdown");
+            await completion;
             await (shutdown ?? supervisor.close());
+            await portsClosed();
           } else stop();
         } finally {
           released = true;

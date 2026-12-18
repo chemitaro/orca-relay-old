@@ -152,9 +152,9 @@ export function directTarget(
   function guard() {
     const initial = structuredClone(epoch());
     check(initial != null && initial !== false);
-    return () => check(isDeepStrictEqual(epoch(), initial) && isDeepStrictEqual(read(), m));
+    return () => check(isDeepStrictEqual(read(), m) && isDeepStrictEqual(epoch(), initial));
   }
-  async function verify(valid: () => void) {
+  async function verify(valid: () => void, between?: () => Promise<void>) {
     valid();
     let stage: "show" | "chats" = "show",
       start = mono(),
@@ -172,6 +172,10 @@ export function directTarget(
         ),
       );
       record(stage, true, mono() - start);
+      if (between) {
+        await between();
+        valid();
+      }
       stage = "chats";
       start = mono();
       parsed = false;
@@ -213,5 +217,5 @@ export function directTarget(
     valid();
     return result;
   }
-  return { perform };
+  return { perform, guard, verify };
 }

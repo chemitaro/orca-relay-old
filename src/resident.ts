@@ -219,10 +219,12 @@ export function residentState(db: Ledger, c: Config, control: Control, init = fa
         .run(fingerprint(c), db.now(), format);
     });
   let epoch = -1;
+  let ownedChild: number | null = null;
   function acquire(alive: Alive, bind = () => {}) {
     db.tx(() => {
       const row = verifyResident(sql, c, control, db.now(), alive);
       bind();
+      ownedChild = row.child as number | null;
       epoch = Number(row.epoch) + 1;
       check(
         sql
@@ -243,7 +245,11 @@ export function residentState(db: Ledger, c: Config, control: Control, init = fa
       .prepare("SELECT * FROM resident WHERE epoch=? AND owner=? AND stopped=?")
       .get(epoch, process.pid, Number(stopped));
     check(
-      row && control.allowed() === !stopped && db.now() >= Number(row.last) && db.now() < until,
+      row &&
+        row.child === ownedChild &&
+        control.allowed() === !stopped &&
+        db.now() >= Number(row.last) &&
+        db.now() < until,
     );
     return row;
   }
@@ -289,7 +295,11 @@ export function residentState(db: Ledger, c: Config, control: Control, init = fa
       .run(now, now, epoch);
   }
   function child(pid: number | null) {
-    check(sql.prepare("UPDATE resident SET child=? WHERE epoch=?").run(pid, epoch).changes === 1);
+    const changed = sql
+      .prepare("UPDATE resident SET child=? WHERE epoch=? AND owner=? AND child IS ?")
+      .run(pid, epoch, process.pid, ownedChild).changes;
+    if (pid !== null) check(changed === 1);
+    ownedChild = pid;
   }
   function begin(attempt?: string) {
     const token = opaque();
@@ -337,7 +347,18 @@ export function residentState(db: Ledger, c: Config, control: Control, init = fa
     const row = management(sql);
     return row?.digest === hash(attempt) ? row.result : "unknown";
   }
-  return { acquire, own, monitorOwner, stop, attempt, child, begin, lookup, idle: () => idle(sql) };
+  function safeIdle() {
+    verifyHistory(sql, c);
+    return (
+      idle(sql) &&
+      !sql
+        .prepare(
+          "SELECT 1 FROM sender WHERE NOT EXISTS(SELECT 1 FROM messages WHERE messages.key=sender.key) LIMIT 1",
+        )
+        .get()
+    );
+  }
+  return { acquire, own, monitorOwner, stop, attempt, child, begin, lookup, idle: safeIdle };
 }
 type Child = {
   pid: number;
@@ -356,9 +377,10 @@ export function supervise(
   let child: Child | undefined,
     ready = false,
     stopped = false,
-    checking = false,
     startTime: number | undefined,
     last = 0;
+  let checking: Promise<void> | undefined;
+  let attaching: { started: boolean; lost: boolean; fail: () => void } | undefined;
   let shutdown: Promise<void> | undefined;
   function closeAll() {
     shutdown ??= shutdownChild();
@@ -405,57 +427,95 @@ export function supervise(
     );
   }
   let due: number | undefined;
-  async function tick() {
+  function tick() {
     const at = mono();
     record("tick", null, due === undefined ? null : at - due);
     due = at + 1000;
-    if (stopped || checking || !child) return;
-    checking = true;
+    if (checking) return checking;
+    if (stopped || !child || attaching?.lost) return Promise.resolve();
+    checking = probe(child).finally(() => {
+      checking = undefined;
+    });
+    return checking;
+  }
+  function fresh() {
+    const age = now() - last;
+    return ready && !stopped && !attaching?.lost && age >= 0 && age < 5000;
+  }
+  function invalidate() {
+    if (!attaching || attaching.lost) return;
+    attaching.lost = true;
+    record("closure", "stale");
+    close();
+  }
+  async function probe(current: Child) {
     try {
       state.monitorOwner();
       record("age", null, ready ? now() - last : null);
       const begin = mono();
-      const result = child.alive()
-        ? await child.ready().catch(() => "unknown" as const)
+      const result = current.alive()
+        ? await current.ready().catch(() => "unknown" as const)
         : "child_exit";
-      const probe = !child.alive()
+      const duration = mono() - begin;
+      const code = !current.alive()
         ? "child_exit"
         : result === true
           ? "200"
           : result === false
             ? "unknown"
             : result;
-      record("probe", probe, mono() - begin);
-      const ok = probe === "200";
+      const status = code === "200" && duration >= 1500 ? "timeout" : code;
+      record("probe", status, duration);
       if (stopped) return;
       state.monitorOwner();
-      if (ok && child.alive() && (ready || starting())) {
-        ready = true;
-        last = now();
+      if (status === "200" && current.alive() && (ready || starting())) {
+        if (attaching?.started && !fresh()) invalidate();
+        if (!attaching?.lost) {
+          ready = true;
+          last = now();
+        }
         return;
       }
       if (starting()) return;
       const idle = state.idle();
-      record("closure", probe === "child_exit" ? "exit" : "probe");
+      record("closure", status === "child_exit" ? "exit" : "probe");
       record("idle", idle);
-      if (!idle) state.stop();
+      if (attaching) {
+        if (idle && (status === "timeout" || status === "connect_error") && current.alive()) {
+          attaching.lost = true;
+          close();
+          return;
+        }
+        attaching.fail();
+      } else if (!idle) {
+        record("stop", "supervisor");
+        state.stop();
+      }
       await closeAll();
     } catch {
+      if (!stopped) {
+        record("closure", "unknown");
+        if (attaching) attaching.fail();
+        else state.stop();
+      }
       await closeAll();
-    } finally {
-      checking = false;
     }
   }
   return {
     start,
     tick,
+    bind: (operation: typeof attaching) => {
+      attaching = operation;
+    },
+    checking: () => checking,
+    alive: () => !!child && child.alive() && !stopped,
+    invalidate,
     close: () => {
       if (!stopped) record("closure", "stop");
       return closeAll();
     },
     starting,
-    ready: (until = Infinity) =>
-      !!child && child.alive() && ready && !stopped && now() < Math.min(last + 5000, until),
+    ready: (until = Infinity) => !!child && child.alive() && fresh() && now() < until,
     closed: () => stopped,
   };
 }
