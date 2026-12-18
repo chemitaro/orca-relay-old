@@ -60,7 +60,26 @@ export function assemble(
   };
 }
 
-export function invokeTool(h: Subscriptions, side: Side, method: string, args: unknown) {
+export function invokeTool(
+  h: Subscriptions,
+  side: Side,
+  method: string,
+  args: unknown,
+  daily?: ReturnType<typeof import("./references.ts").dailyTools>,
+) {
+  if (daily && side === "dot") {
+    check(h.db.profile === "daily");
+    switch (method) {
+      case "post_message":
+        return daily.post(args);
+      case "get_message":
+        return daily.get(args);
+      case "get_receipt":
+        return daily.receipt(args);
+      case "claim_task":
+        return daily.claim(args);
+    }
+  }
   const { db } = h;
   switch (method) {
     case "post_message":

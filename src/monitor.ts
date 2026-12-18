@@ -2,10 +2,14 @@ import type { Ledger, Message } from "./ledger.ts";
 export function monitor(db: Ledger) {
   return db.tx(() => {
     const now = db.now();
-    db.sql.exec(
-      "CREATE TABLE IF NOT EXISTS notices(id TEXT,kind TEXT,due INTEGER,detected INTEGER,action TEXT,PRIMARY KEY(id,kind,due))",
-    );
+    ensureNotices(db);
     const add = db.sql.prepare("INSERT OR IGNORE INTO notices VALUES(?,?,?,?,?)");
+    if (db.sql.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='displays'").get())
+      db.sql
+        .prepare(`INSERT OR IGNORE INTO notices
+        SELECT id,'display',admitted+120000,?,reason FROM displays
+        WHERE shown IS NULL AND reason IN ('display_timeout','mismatch')`)
+        .run(now);
     const messages: Message[] = db.sql
       .prepare("SELECT data FROM messages ORDER BY seq")
       .all()
@@ -63,11 +67,13 @@ export function monitor(db: Ledger) {
             ? ["callback_accepted", "fetch"]
             : ["target_admitted", "fetch", "display"];
         const missing = expected.filter((k) => !evidence.some((e) => e.kind === k));
-        if (n.kind !== "arrival") missing.push(String(n.kind) + "_by_deadline");
+        if (n.kind !== "arrival" && n.kind !== "display")
+          missing.push(String(n.kind) + "_by_deadline");
         return {
           ...n,
           id: n.id,
           kind: n.kind,
+          action: n.action,
           due: n.due,
           last_kind: evidence[0]?.kind ?? "queued",
           last_at: evidence[0]?.at ?? m?.created,
@@ -75,4 +81,10 @@ export function monitor(db: Ledger) {
         };
       });
   });
+}
+
+export function ensureNotices(db: Ledger) {
+  db.sql.exec(
+    "CREATE TABLE IF NOT EXISTS notices(id TEXT,kind TEXT,due INTEGER,detected INTEGER,action TEXT,PRIMARY KEY(id,kind,due))",
+  );
 }

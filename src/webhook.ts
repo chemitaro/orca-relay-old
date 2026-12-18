@@ -106,6 +106,28 @@ type Row = {
   box: string;
   state: string;
 };
+type SubscriptionFields = Omit<Row, "state" | "box">;
+function associatedData(row: SubscriptionFields, daily: boolean) {
+  return Buffer.from(
+    JSON.stringify(
+      daily ? [row.id, row.revision, row.life, row.until, row.binding] : [row.id, row.revision],
+    ),
+  );
+}
+export function openSubscription(
+  row: SubscriptionFields & { box: string },
+  key: Buffer,
+  daily: boolean,
+): Data {
+  const buf = Buffer.from(row.box, "base64"),
+    cipher = createDecipheriv("aes-256-gcm", key, buf.subarray(0, 12));
+  cipher.setAAD(associatedData(row, daily));
+  cipher.setAuthTag(buf.subarray(-16));
+  return JSON.parse(
+    Buffer.concat([cipher.update(buf.subarray(12, -16)), cipher.final()]).toString(),
+  );
+}
+
 export class Subscriptions {
   db: Ledger;
   key: Buffer;
@@ -116,9 +138,7 @@ export class Subscriptions {
     this.key = key;
     this.destination = destination;
     this.net = net;
-    db.sql.exec(
-      "CREATE TABLE IF NOT EXISTS events(id TEXT PRIMARY KEY,life TEXT,body BLOB,n INTEGER DEFAULT 0,due INTEGER); CREATE TABLE IF NOT EXISTS attempts(id TEXT,n INTEGER,at INTEGER,status INTEGER,PRIMARY KEY(id,n));CREATE TABLE IF NOT EXISTS inbox(subscription TEXT,event TEXT,PRIMARY KEY(subscription,event));CREATE TABLE IF NOT EXISTS scans(subscription TEXT PRIMARY KEY,cursor TEXT)",
-    );
+    ensureEvents(db);
     db.reserve = (m) => {
       if (m.from !== "orca") return;
       const current = this.active();
@@ -147,7 +167,7 @@ export class Subscriptions {
   seal(row: Row, data: Data) {
     const nonce = randomBytes(12),
       cipher = createCipheriv("aes-256-gcm", this.key, nonce);
-    cipher.setAAD(Buffer.from(JSON.stringify([row.id, row.revision])));
+    cipher.setAAD(associatedData(row, this.db.profile === "daily"));
     return Buffer.concat([
       nonce,
       cipher.update(JSON.stringify(data)),
@@ -164,13 +184,7 @@ export class Subscriptions {
       this.disable(row);
       return;
     }
-    const buf = Buffer.from(row.box, "base64"),
-      cipher = createDecipheriv("aes-256-gcm", this.key, buf.subarray(0, 12));
-    cipher.setAAD(Buffer.from(JSON.stringify([row.id, row.revision])));
-    cipher.setAuthTag(buf.subarray(-16));
-    const data: Data = JSON.parse(
-      Buffer.concat([cipher.update(buf.subarray(12, -16)), cipher.final()]).toString(),
-    );
+    const data = openSubscription(row, this.key, this.db.profile === "daily");
     if (now >= data.rotation && data.secrets.length > 1) {
       data.secrets.length = 1;
       this.db.sql
@@ -312,7 +326,8 @@ export class Subscriptions {
       const current = this.row();
       check(
         this.permitted() &&
-          (!(this instanceof TrialSubscriptions) || !old || this.db.now() < old.until) &&
+          (!(this instanceof TrialSubscriptions) ||
+            (old ? this.db.now() < old.until : !this.expired())) &&
           current?.revision === row.revision &&
           current.id === id &&
           current.state === "checking" &&
@@ -402,7 +417,12 @@ export class TrialSubscriptions extends Subscriptions {
     this.deadline = this.db.now() + 300000;
   }
   expired() {
-    return !!this.deadline && !this.row() && this.db.now() >= this.deadline;
+    const row = this.row();
+    return (
+      !!this.deadline &&
+      (!row || (row.state === "checking" && row.revision === 1)) &&
+      this.db.now() >= this.deadline
+    );
   }
   override async subscribe(input: unknown) {
     const p = subscribe.parse(input);
@@ -434,4 +454,10 @@ export class TrialSubscriptions extends Subscriptions {
       );
     }
   }
+}
+
+export function ensureEvents(db: Ledger) {
+  db.sql.exec(
+    "CREATE TABLE IF NOT EXISTS events(id TEXT PRIMARY KEY,life TEXT,body BLOB,n INTEGER DEFAULT 0,due INTEGER); CREATE TABLE IF NOT EXISTS attempts(id TEXT,n INTEGER,at INTEGER,status INTEGER,PRIMARY KEY(id,n));CREATE TABLE IF NOT EXISTS inbox(subscription TEXT,event TEXT,PRIMARY KEY(subscription,event));CREATE TABLE IF NOT EXISTS scans(subscription TEXT PRIMARY KEY,cursor TEXT)",
+  );
 }

@@ -8,11 +8,16 @@ import { deliver } from "./event.ts";
 import { check, type Ledger, opaque, type Registration } from "./ledger.ts";
 import { handle, type Side } from "./mcp.ts";
 import { monitor } from "./monitor.ts";
+import { readReceipt, receiptJournal } from "./receipt.ts";
 import { invokeTool } from "./service.ts";
-import { type Files, prepare, type Trial } from "./trial.ts";
+import { type directSchema, type Files, prepare, type Trial } from "./trial.ts";
 import { type Network, TrialSubscriptions } from "./webhook.ts";
 
 const outgoing = new WeakMap<Response, () => boolean>();
+export function guardReply(response: Response, valid: () => boolean) {
+  outgoing.set(response, valid);
+  return response;
+}
 export function mayReply(response: Response) {
   return outgoing.get(response)?.() ?? true;
 }
@@ -28,7 +33,9 @@ type Boundary = {
     handle: (r: Request) => Promise<Response>,
   ) => Promise<(reply?: Request) => void>;
 };
-export function registration(c: Trial): Registration {
+export function registration(
+  c: Omit<Trial, "version"> | z.infer<typeof directSchema>,
+): Registration {
   const party = (s: string, connection: string) => ({
     connection,
     producer: `${c.trial}-${s}`,
@@ -62,6 +69,7 @@ export async function startB(args: string[], b: Boundary) {
   let closeBot: (() => void) | undefined, closeDot: ((reply?: Request) => void) | undefined;
   let finalReply: Request | undefined;
   try {
+    const trace = receiptJournal(db);
     const life = lifecycle(
       db,
       trial.raw,
@@ -133,11 +141,53 @@ export async function startB(args: string[], b: Boundary) {
       quota.drain();
       life.drain();
     }
+    let window:
+      | { until: number; subscription: string; id: string; mono: number; attachment: string }
+      | undefined;
+    function isolate(id: string) {
+      sync();
+      if (!active()) return;
+      const row = h.row(),
+        m = db.find("id=?", id);
+      if (row?.state !== "active" || !m || !db.valid(m) || !m.task_ref) return stop();
+      const expires = db.sql
+        .prepare("SELECT expires FROM tasks WHERE id=?")
+        .get(m.task_ref)?.expires;
+      if (typeof expires !== "number") return stop();
+      window = {
+        id,
+        subscription: JSON.stringify(row),
+        mono: b.mono() + 120000,
+        attachment: files.read("attach.json"),
+        until: Math.min(b.now() + 120000, c.due, c.end - 600000, row.until, expires),
+      };
+      life.receiptOnly();
+      sync();
+    }
     function sync() {
       if (life.state() === "stop") return;
       const phase = quota.state();
       if (phase === "stop") return stop();
       if (phase === "drain") return drain();
+      if (life.state() === "receipt_only") {
+        const row = h.row();
+        const m = window && db.find("id=?", window.id);
+        try {
+          if (
+            !window ||
+            b.now() >= window.until ||
+            b.mono() >= window.mono ||
+            JSON.stringify(row) !== window.subscription ||
+            !m ||
+            !db.valid(m) ||
+            files.read("attach.json") !== window.attachment
+          )
+            stop();
+        } catch {
+          stop();
+        }
+        return;
+      }
       h.active();
       if (h.expired() || h.row()?.state === "off") return stop();
       if (h.row()?.state === "active") {
@@ -162,7 +212,12 @@ export async function startB(args: string[], b: Boundary) {
     }
     async function http(side: Side, r: Request) {
       sync();
-      const denied = () => new Response(null, { status: 503 });
+      const initialPhase = life.state();
+      const subscription = h.row();
+      const only = () => life.state() === "receipt_only";
+      let receiptCheck = () => true;
+      const record = trace(r);
+      const denied = () => record.reply(new Response(null, { status: 503 }));
       if (life.state() === "stop" || (side === "orca" && !enabled())) return denied();
       let subscribe = false,
         drainAllowed = false;
@@ -179,11 +234,53 @@ export async function startB(args: string[], b: Boundary) {
             return out;
           }
           if (method === "events/subscribe") subscribe = true;
-          check(method.startsWith("events/") ? active() : enabled());
-          return invokeTool(h, side, method, args);
+          if (only()) check(side === "dot" && method === "get_receipt");
+          else check(method.startsWith("events/") ? active() : enabled());
+          try {
+            if (method === "get_receipt") {
+              const receipt = readReceipt(db, side, args);
+              if (!("code" in receipt)) {
+                const revision = subscription?.revision;
+                const m = db.find("id=?", receipt.message_id);
+                check(m && (side !== "dot" || m.from === side));
+                receiptCheck = () =>
+                  db.valid(m) &&
+                  db.current()[side].read &&
+                  h.row()?.revision === revision &&
+                  h.row()?.life === subscription?.life &&
+                  h.row()?.state === "active";
+                check(receiptCheck());
+                if (only()) {
+                  record.checked(method, "ok");
+                  return { ...receipt, phase: "receipt_only" };
+                }
+              }
+              record.checked(method, "code" in receipt ? receipt.code : "ok");
+              return receipt;
+            }
+            const value = invokeTool(h, side, method, args);
+            record.checked(method, "ok");
+            return value;
+          } catch (error) {
+            record.checked(method, "denied");
+            throw error;
+          }
         },
-        (method) => {
+        (method, params) => {
           sync();
+          if (only())
+            return (
+              initialPhase === "receipt_only" &&
+              side === "dot" &&
+              ([
+                "initialize",
+                "notifications/initialized",
+                "ping",
+                "events/unsubscribe",
+                "tools/list",
+              ].includes(method) ||
+                (method === "tools/call" && (params as { name?: unknown })?.name === "get_receipt"))
+            );
           drainAllowed =
             side === "dot" &&
             ["initialize", "notifications/initialized", "ping", "events/unsubscribe"].includes(
@@ -191,15 +288,21 @@ export async function startB(args: string[], b: Boundary) {
             );
           return active() || (life.state() === "drain" && drainAllowed);
         },
+        only,
       );
       const failed = subscribe && h.row()?.state === "off" && active();
       if (failed) finalReply = r;
       sync();
-      if (failed) return response;
+      if (failed) return record.reply(response);
       function permitted() {
         if (closing) return false;
         sync();
-        return life.state() === "active" || (life.state() === "drain" && drainAllowed);
+        if (only() || initialPhase === "receipt_only")
+          return only() && initialPhase === "receipt_only" && receiptCheck();
+        return (
+          (life.state() === "active" || (life.state() === "drain" && drainAllowed)) &&
+          receiptCheck()
+        );
       }
       if (side === "dot" && response.status === 200 && active()) {
         const msg = await response.clone().json();
@@ -211,7 +314,7 @@ export async function startB(args: string[], b: Boundary) {
         if (!permitted()) return denied();
         outgoing.set(response, permitted);
       }
-      return response;
+      return record.reply(response);
     }
     async function admin(command: string, data?: unknown) {
       sync();
@@ -232,6 +335,10 @@ export async function startB(args: string[], b: Boundary) {
           subscription_until: row?.state === "active" ? new Date(row.until).toISOString() : null,
           attached: enabled(),
         };
+      }
+      if (command === "receipt") {
+        check(files.read("trial.json") === trial.raw);
+        return life.receipt(data);
       }
       if (command === "jobs") return db.jobs();
       if (command === "notices") return monitor(db);
@@ -301,7 +408,17 @@ export async function startB(args: string[], b: Boundary) {
             m = db.delivery(id);
           if (!m) continue;
           if (m.from === "orca") await deliver(h, id, permitNotification, sync);
-          else await bot.dispatch(id);
+          else {
+            await bot.dispatch(id);
+            if (
+              db.sql
+                .prepare(
+                  "SELECT 1 FROM jobs WHERE id=? AND state='held' AND reason='effect_unknown'",
+                )
+                .get(id)
+            )
+              isolate(id);
+          }
         }
       } finally {
         busy = false;

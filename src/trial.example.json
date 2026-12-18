@@ -24,8 +24,29 @@
   "botPort": 5502,
   "origin": "",
   "executable": "",
-  "version": "1.4.312",
+  "contract": 1,
+  "profile": "trial",
+  "receiver": "receiver",
+  "tool": "",
+  "executableHash": "",
+  "reconciliation": {
+    "approved": false,
+    "from": 0,
+    "until": 0
+  },
   "forwarder": "forwarder",
   "bot": "bot",
-  "seal": "seal"
+  "seal": "seal",
+  "preparation": 0,
+  "cutoff": 0,
+  "approvalUntil": 0,
+  "keyUntil": 0,
+  "launchLimit": 0,
+  "retryLimit": 0,
+  "costLimit": 0,
+  "forecastLimit": 0,
+  "remainingLaunches": 0,
+  "retentionUntil": 0,
+  "approval": "",
+  "cleanupOwner": ""
 }

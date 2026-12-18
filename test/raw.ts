@@ -44,3 +44,58 @@ export function cli(args: string[]) {
           },
   });
 }
+
+import { directPrompt } from "../src/target.ts";
+export const directMapping = {
+  trial: "trial",
+  generation: 1,
+  runtimeId: "runtime",
+  range: "sample",
+  bot: "test-bot",
+  chat: "non-home",
+  automation: mapping.automation,
+  name: "receiver",
+  agent: "agent",
+  workspaceId: "workspace",
+  exclusive: true,
+  connected: true,
+  home: false,
+  direct: true,
+  expected: {
+    id: mapping.automation,
+    name: "disabled",
+    prompt: directPrompt,
+    agentId: "agent",
+    workspaceId: "workspace",
+    executionTargetType: "local",
+    executionTargetId: "local",
+    schedulerOwner: "local_host_service",
+    projectId: "",
+    workspaceMode: "existing",
+    baseBranch: null,
+    reuseSession: false,
+    enabled: false,
+    precheck: null,
+    createdAt: 1,
+    timezone: "UTC",
+    rrule: "FREQ=DAILY",
+    dtstart: 1,
+    missedRunPolicy: "run_once_within_grace",
+    missedRunGraceMinutes: 1,
+    bot: { botId: "test-bot", runsIn: "chat", chat: { sessionId: "non-home" }, resultsTo: "none" },
+  },
+};
+export function directCli(args: string[]) {
+  return {
+    id: "rpc",
+    ok: true,
+    _meta: { runtimeId: "runtime" },
+    result:
+      args[1] === "show"
+        ? {
+            owner: { selector: { kind: "self" } },
+            automation: { ...structuredClone(directMapping.expected), updatedAt: 1, nextRunAt: 2 },
+          }
+        : { bot: "receiver", chats: [{ id: "non-home", home: false, closed: false, self: false }] },
+  };
+}

@@ -34,6 +34,7 @@ export async function deliver(
   if (!start) return;
   const { m, s, n, body } = start;
   let status = 0,
+    uncertain = false,
     written = false;
   try {
     status = (
@@ -59,6 +60,7 @@ export async function deliver(
       )
     ).status;
   } catch (e) {
+    uncertain = written;
     const code = (e as NodeJS.ErrnoException)?.code;
     status =
       (code &&
@@ -73,6 +75,7 @@ export async function deliver(
     if (trial) {
       if (!db.sql.prepare("SELECT 1 FROM jobs WHERE id=? AND state='sending'").get(id)) return;
       const current = h.row();
+      if (uncertain && current?.revision !== s.revision) return state("held", "effect_unknown");
       if (
         !written &&
         current?.life === s.life &&

@@ -20,14 +20,25 @@ export async function handle(
   side: Side,
   a:
     | Auth
-    | { trial: ReturnType<typeof import("./trial.ts").prepare>; host: string; origin: string },
+    | {
+        trial: ReturnType<
+          typeof import("./trial.ts").prepare | typeof import("./trial.ts").prepareDirect
+        >;
+        host: string;
+        origin: string;
+      },
   r: Request,
   now: () => number,
   invoke: (method: string, args: unknown) => unknown,
-  admit: (method: string) => boolean = () => true,
+  admit: (method: string, params: unknown) => boolean = () => true,
+  receiptOnly = () => false,
 ) {
   const fail = (status: number) => new Response(null, { status });
   const dedicated = "trial" in a;
+  const profile =
+    dedicated && side === "dot" && "profile" in a.trial.config ? a.trial.config.profile : undefined;
+  const daily = profile === "daily";
+  const schemas = daily ? dailySchemas : tools;
   const url = new URL(r.url),
     resource = dedicated ? new URL("/mcp", url) : new URL(a.resource),
     metadata = "/.well-known/oauth-protected-resource" + resource.pathname;
@@ -116,7 +127,7 @@ export async function handle(
     )
       return fail(400);
   }
-  if (!admit(method)) return fail(403);
+  if (!admit(method, params)) return fail(403);
   const ok = (result: unknown) => Response.json({ jsonrpc: "2.0", id, result });
   const error = (code = -32602) =>
     Response.json({ jsonrpc: "2.0", id, error: { code, message: "invalid" } });
@@ -136,10 +147,15 @@ export async function handle(
           capabilities: { tools: {}, ...(side === "dot" ? { events: {} } : {}) },
         })
       : error();
-  if (method === "ping" || method === "tools/list")
-    return empty.safeParse(params).success
-      ? ok(method === "ping" ? {} : { tools: definitions })
-      : error();
+  if (method === "ping" || method === "tools/list") {
+    if (!empty.safeParse(params).success) return error();
+    if (method === "ping") return ok({});
+    const only = receiptOnly();
+    const advertised = profile ? dotTools(daily, only) : definitions;
+    return ok({
+      tools: only ? advertised.filter((tool) => tool.name === "get_receipt") : advertised,
+    });
+  }
   if (
     side === "dot" &&
     ["events/list", "events/subscribe", "events/unsubscribe"].includes(method)
@@ -166,22 +182,29 @@ export async function handle(
   if (method !== "tools/call") return error(-32601);
   const input = call.safeParse(params).data;
   if (!input || !Object.hasOwn(tools, input.name)) return error();
-  const args = tools[input.name as keyof typeof tools].safeParse(input.arguments);
+  const args = schemas[input.name as keyof typeof tools].safeParse(input.arguments);
   if (!args.success) return error();
   const result = (value: unknown, isError = false) =>
     ok({ isError, content: [{ type: "text", text: JSON.stringify(value) }] });
   try {
     return result(await invoke(input.name, args.data));
   } catch (e) {
-    return result(
-      { code: e instanceof Error && e.message === "id_conflict" ? "id_conflict" : "denied" },
-      true,
-    );
+    if (e instanceof Error && e.message === "id_conflict")
+      return result({ code: "id_conflict" }, true);
+    if (profile && input.name === "get_receipt")
+      return result(
+        {
+          code: "denied",
+          hint: "get_receipt は自分の投稿の控えにだけ使えます。受け取った依頼は get_message で確かめてください。",
+        },
+        true,
+      );
+    return result({ code: "denied" }, true);
   }
 }
 
 import { z } from "zod";
-import { definitions, tools } from "./schema.ts";
+import { dailySchemas, definitions, dotTools, tools } from "./schema.ts";
 import { ref } from "./start.ts";
 
 const version = "2025-11-25";

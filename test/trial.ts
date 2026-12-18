@@ -25,7 +25,7 @@ export const sample = {
   botPort: 5502,
   origin: "https://trial.invalid",
   executable: "/mock/orca",
-  version: "1.4.312",
+  version: "1.4.313",
   forwarder: "forwarder",
   bot: "bot",
   seal: "seal",
@@ -47,4 +47,38 @@ export function files(config: unknown = sample) {
     },
     fresh: () => !Array.from(values.keys()).some((k) => k.startsWith("ledger.sqlite3")),
   };
+}
+
+import { directMapping } from "./raw.ts";
+export function directFiles(patch: Record<string, unknown> = {}) {
+  const { version, ...base } = sample;
+  const f = files({
+    ...base,
+    profile: "trial",
+    preparation: now,
+    end: now + 7200000,
+    cutoff: now + 5400000,
+    approvalUntil: sample.end,
+    keyUntil: sample.end,
+    launchLimit: 20,
+    retryLimit: 2,
+    costLimit: 2000,
+    forecastLimit: 3000,
+    remainingLaunches: 14,
+    retentionUntil: sample.end,
+    approval: "trial",
+    cleanupOwner: "owner",
+    receiver: "receiver",
+    tool: "shell",
+    contract: 1,
+    executableHash: "b".repeat(64),
+    reconciliation: { approved: true, from: now, until: now + 7200000 },
+    ...patch,
+  });
+  f.values.set(
+    "attach.json",
+    JSON.stringify({ ...directMapping, trial: sample.context, range: sample.range }),
+  );
+  f.values.set("receiver", Buffer.alloc(32, 4).toString("base64"));
+  return { ...f, executableHash: () => "b".repeat(64) };
 }
