@@ -137,6 +137,14 @@ export function directDelivery(
     check(at >= Number(admitted));
     if (at >= Number(admitted) + 120000) throw timeout;
   }
+  function checkEvidenceTime(x: Message, admitted: unknown, at: number) {
+    checkTime(admitted, at);
+    check(at < x.registration.due);
+    if (x.task_ref) {
+      const task = sql.prepare("SELECT expires FROM tasks WHERE id=?").get(x.task_ref);
+      check(task && at < Number(task.expires));
+    }
+  }
   function current(id: string, run: string) {
     const row = pending(),
       x = message(id);
@@ -176,6 +184,7 @@ export function directDelivery(
           const number = opaque(),
             block = render(x, number),
             at = db.now();
+          checkEvidenceTime(x, row.admitted, at);
           check(
             sql
               .prepare(
@@ -207,8 +216,8 @@ export function directDelivery(
           return { block };
         });
       });
-    } catch {
-      fail("mismatch", id);
+    } catch (error) {
+      fail(error === timeout ? "display_timeout" : "mismatch", id);
       throw Error("denied");
     } finally {
       receiving = false;
@@ -269,12 +278,7 @@ export function directDelivery(
               render(x, proof.number) === snap.content,
           );
           const at = db.now();
-          checkTime(proof.admitted, at);
-          check(at < x.registration.due);
-          if (x.task_ref) {
-            const task = sql.prepare("SELECT expires FROM tasks WHERE id=?").get(x.task_ref);
-            check(task && at < Number(task.expires));
-          }
+          checkEvidenceTime(x, proof.admitted, at);
           check(
             sql.prepare("UPDATE displays SET shown=? WHERE id=? AND shown IS NULL").run(at, id)
               .changes,

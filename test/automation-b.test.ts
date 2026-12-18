@@ -380,6 +380,7 @@ const changes: Record<string, [string, string]> = {
   newline: ["\n", "\r\n"],
 };
 const boundaries = Array.from({ length: 10 }, (_, i) => `cross-${i + 1}`);
+const fetchBoundaries = boundaries.map((mode) => `fetch-${mode}`);
 const invalidProgress = ["missing-first", "string-first"];
 const dailyChecks = [
   ...invalidProgress,
@@ -387,7 +388,9 @@ const dailyChecks = [
   "just-before",
   "at-deadline",
   "during-read",
+  "during-receive",
   ...boundaries,
+  ...fetchBoundaries,
 ];
 for (const mode of [
   ...dailyChecks,
@@ -507,10 +510,14 @@ for (const mode of [
             ],
           },
         });
+      if (args[1] === "runs" && mode === "during-receive") clock.ms = 121000;
       if (args[1] === "read" && mode === "during-read") clock.ms = 121000;
-      if (args[1] === "read" && boundaries.includes(mode)) {
+      if (
+        (args[1] === "read" && boundaries.includes(mode)) ||
+        (args[1] === "runs" && fetchBoundaries.includes(mode))
+      ) {
         // Sweep the remaining time without assuming how often the clock is read.
-        let ms = 121000 - Number(mode.slice(6));
+        let ms = 121000 - Number(mode.split("-").at(-1));
         Object.defineProperty(clock, "ms", {
           get: () => ms++,
           set: (value) => {
@@ -545,9 +552,29 @@ for (const mode of [
       assert.equal(stopped, "mismatch");
       return;
     }
-    if (mode === "other") {
-      await assert.rejects(delivery.receive());
-      assert.ok(stopped);
+    if (fetchBoundaries.includes(mode)) {
+      const result = await delivery.receive().catch(() => null);
+      const saved = db.receipt("dot", { message_id });
+      if (result) {
+        assert.ok(result.block);
+        assert.ok(typeof saved.fetch === "number" && saved.fetch < 121000);
+        assert.equal(stopped, "");
+      } else {
+        assert.equal(saved.fetch, null);
+        assert.equal(stopped, "display_timeout");
+      }
+      assert.equal(saved.display, null);
+      assert.equal(runs, 1);
+      return;
+    }
+    if (mode === "other" || mode === "during-receive") {
+      if (mode === "during-receive") clock.ms = 120999;
+      await assert.rejects(delivery.receive(), /denied/);
+      assert.equal(stopped, mode === "other" ? "mismatch" : "display_timeout");
+      const saved = db.receipt("dot", { message_id });
+      assert.equal(saved.fetch, null);
+      assert.equal(saved.display, null);
+      assert.equal(runs, 1);
       return;
     }
     const result = await delivery.receive();
