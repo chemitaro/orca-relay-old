@@ -132,6 +132,11 @@ export function directDelivery(
       running = false;
     }
   }
+  const timeout = new Error("display_timeout");
+  function checkTime(admitted: unknown, at: number) {
+    check(at >= Number(admitted));
+    if (at >= Number(admitted) + 120000) throw timeout;
+  }
   function current(id: string, run: string) {
     const row = pending(),
       x = message(id);
@@ -143,10 +148,9 @@ export function directDelivery(
         row.generation === m.generation &&
         row.task === (x.task_ref ?? null) &&
         row.chat === m.chat &&
-        row.actor === m.bot &&
-        db.now() >= Number(row.admitted) &&
-        db.now() < Number(row.admitted) + 120000,
+        row.actor === m.bot,
     );
+    checkTime(row.admitted, db.now());
     return { row, x };
   }
   async function receive(
@@ -239,6 +243,7 @@ export function directDelivery(
         );
         const page = await readChat(m, execute);
         valid();
+        checkTime(row.admitted, db.now());
         if (page.state === "working") return;
         const [start, call, end] = page.entries;
         check(
@@ -264,6 +269,12 @@ export function directDelivery(
               render(x, proof.number) === snap.content,
           );
           const at = db.now();
+          checkTime(proof.admitted, at);
+          check(at < x.registration.due);
+          if (x.task_ref) {
+            const task = sql.prepare("SELECT expires FROM tasks WHERE id=?").get(x.task_ref);
+            check(task && at < Number(task.expires));
+          }
           check(
             sql.prepare("UPDATE displays SET shown=? WHERE id=? AND shown IS NULL").run(at, id)
               .changes,
@@ -281,8 +292,8 @@ export function directDelivery(
           valid();
         });
       });
-    } catch {
-      fail("mismatch", id);
+    } catch (error) {
+      fail(error === timeout ? "display_timeout" : "mismatch", id);
     } finally {
       polling = false;
     }

@@ -379,7 +379,18 @@ const changes: Record<string, [string, string]> = {
   number: ["表示 ", "表示 x"],
   newline: ["\n", "\r\n"],
 };
+const boundaries = Array.from({ length: 10 }, (_, i) => `cross-${i + 1}`);
+const invalidProgress = ["missing-first", "string-first"];
+const dailyChecks = [
+  ...invalidProgress,
+  "wrong-tool",
+  "just-before",
+  "at-deadline",
+  "during-read",
+  ...boundaries,
+];
 for (const mode of [
+  ...dailyChecks,
   ...Object.keys(changes),
   "daily",
   "cut",
@@ -400,7 +411,9 @@ for (const mode of [
 ]) {
   test(`T-06 display requires the exact fetched turn and run: ${mode}`, async (t) => {
     const daily =
-      mode in changes || ["daily", "cut", "both", "legacy", "wrong-id", "stored"].includes(mode);
+      mode in changes ||
+      dailyChecks.includes(mode) ||
+      ["daily", "cut", "both", "legacy", "wrong-id", "stored"].includes(mode);
     const { db, clock } = fixture(t, daily ? "daily" : undefined);
     const m = attachment.parse(directMapping);
     function progress() {
@@ -420,6 +433,11 @@ for (const mode of [
       db.sql
         .prepare("UPDATE messages SET data=json_set(data,?,?) WHERE id=?")
         .run(`$.${field}`, value, message_id);
+    if (mode === "missing-first")
+      db.sql
+        .prepare("UPDATE messages SET data=json_remove(data,'$.firstProgress') WHERE id=?")
+        .run(message_id);
+    if (mode === "string-first") corrupt("firstProgress", "false");
     if (mode === "legacy") corrupt("envelopeVersion", "2");
     if (mode === "wrong-id") corrupt("message_id", "x".repeat(32));
     const run = {
@@ -480,7 +498,7 @@ for (const mode of [
             limited: true,
             entries: [
               { kind: "message", role: "user", text: mode === "missing" ? "other" : directPrompt },
-              { kind: "tool", name: "shell", state: "completed" },
+              { kind: "tool", name: mode === "wrong-tool" ? "other" : "shell", state: "completed" },
               {
                 kind: "message",
                 role: "assistant",
@@ -489,6 +507,17 @@ for (const mode of [
             ],
           },
         });
+      if (args[1] === "read" && mode === "during-read") clock.ms = 121000;
+      if (args[1] === "read" && boundaries.includes(mode)) {
+        // Sweep the remaining time without assuming how often the clock is read.
+        let ms = 121000 - Number(mode.slice(6));
+        Object.defineProperty(clock, "ms", {
+          get: () => ms++,
+          set: (value) => {
+            ms = value;
+          },
+        });
+      }
       return JSON.stringify(reply);
     };
     const delivery = directDelivery(
@@ -507,7 +536,11 @@ for (const mode of [
       },
     );
     await delivery.dispatch(message_id);
-    if (mode === "legacy" || mode === "wrong-id") {
+    if (mode === "legacy" || mode === "wrong-id" || invalidProgress.includes(mode)) {
+      await delivery.tick();
+      const saved = db.receipt("dot", { message_id });
+      assert.equal(saved.fetch, null);
+      assert.equal(saved.display, null);
       assert.equal(runs, 0);
       assert.equal(stopped, "mismatch");
       return;
@@ -546,12 +579,26 @@ for (const mode of [
       if (mode === "both") block = block.replaceAll(message_id, "x".repeat(32));
       if (mode === "stored") corrupt("estimateAt", "1970-01-01T09:02:00+09:00");
     }
-    clock.ms += mode === "expired" ? 120000 : 5000;
+    clock.ms +=
+      mode === "expired" || mode === "at-deadline"
+        ? 120000
+        : mode === "just-before"
+          ? 119999
+          : 5000;
     await Promise.all([delivery.tick(), delivery.tick()]);
     clock.ms += 120000;
     await delivery.tick();
     const state = db.receipt("dot", { message_id });
-    assert.equal(state.display, mode === "pass" || mode === "daily" ? 6000 : null);
+    const normal = mode === "pass" || mode === "daily";
+    if (boundaries.includes(mode)) {
+      if (state.display !== null)
+        assert.ok(typeof state.display === "number" && state.display < 121000);
+      else assert.equal(stopped, "display_timeout");
+    } else {
+      assert.equal(state.display, normal ? 6000 : mode === "just-before" ? 120999 : null);
+    }
+    if (mode === "during-read" || mode === "at-deadline") assert.equal(stopped, "display_timeout");
+    if (mode === "wrong-tool") assert.equal(stopped, "mismatch");
     assert.equal(state.fetch, 1000);
     if (mode === "expired" || mode === "truncated")
       assert.ok(
@@ -562,7 +609,7 @@ for (const mode of [
             n.action === (mode === "expired" ? "display_timeout" : "mismatch"),
         ),
       );
-    assert.equal(!!stopped, mode !== "pass" && mode !== "daily");
+    assert.equal(!!stopped, state.display === null);
     assert.equal(runs, 1);
   });
 }

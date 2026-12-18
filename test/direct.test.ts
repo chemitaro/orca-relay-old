@@ -132,6 +132,13 @@ function checkDescriptions(tools: { name: string; description: string }[], daily
   assert.match(descriptions.get_receipt, /自分の投稿.*get_message/);
   for (const name of ["post_message", "get_receipt"])
     assert.ok(descriptions[name].includes(daily ? "request_ref" : "client_msg_id"));
+  if (daily) {
+    assert.match(
+      descriptions.claim_task,
+      /回答取得後.*簡易.*未消費.*明示.*初回.*task_ref.*message_id.*processing_generation/,
+    );
+    assert.match(descriptions.post_message, /応答喪失.*明示.*client_msg_id.*get_receipt/);
+  }
   if (!daily) assert.doesNotMatch(JSON.stringify(descriptions), /request_ref/);
 }
 

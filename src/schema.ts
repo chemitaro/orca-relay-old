@@ -76,12 +76,14 @@ export function dotTools(daily: boolean, only: boolean) {
     claim_task:
       (daily ? "簡易入力は依頼の reply_via.request_ref で" : "取得した依頼に") +
       "一度だけ着手。付与済みで未投稿なら開始の progress を post_message へ。回答取得後は" +
-      (daily ? "現在の未消費参照" : "同じ引数") +
+      (daily
+        ? "簡易入力は現在の未消費参照、明示入力は初回と同じ task_ref・message_id・processing_generation"
+        : "同じ引数") +
       "で再照会し、同じ処理権と再開条件を確認します。",
     post_message:
       (daily ? "簡易入力は毎回新しい request_ref" : "毎回新しい client_msg_id") +
       "で投稿し、応答喪失時も再送せず、" +
-      key +
+      (daily ? `簡易入力は${key}、明示入力は投稿に使った client_msg_id` : key) +
       "で get_receipt の display を確認してから次へ進みます。" +
       (daily
         ? "元依頼への kind と text を指定し、progress だけ最終予定 estimate_at（YYYY-MM-DDTHH:mm:ss+09:00）を省略可能です。明示入力は元依頼の参照・処理世代・claim_ref と新しい client_msg_id を使います。"
