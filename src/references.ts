@@ -152,7 +152,12 @@ export function dailyTools(db: Ledger, seal: Buffer) {
   }
   function post(input: unknown, options: PostOptions = {}) {
     return db.tx(() => {
-      const p = dailySchemas.post_message.parse(input);
+      const parsed = dailySchemas.post_message.parse(input);
+      const { estimate_at, ...p } = { estimate_at: undefined as string | undefined, ...parsed };
+      if (estimate_at !== undefined) {
+        check(options.estimateAt === undefined);
+        options = { estimateAt: estimate_at };
+      }
       if (options.estimateAt !== undefined) {
         check(p.kind === "progress");
         estimateTime(options.estimateAt);

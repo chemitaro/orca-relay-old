@@ -287,7 +287,7 @@ for (const simple of [true, false]) {
       assert.throws(() => tools.post(input, { estimateAt: estimateAt as string }), /denied/);
     }
     assert.throws(() => tools.post({ ...input, kind: "question" }, { estimateAt: eta }), /denied/);
-    assert.throws(() => tools.post({ ...input, estimate_at: eta }));
+    assert.throws(() => tools.post({ ...input, estimate_at: eta }, { estimateAt: later }));
     for (const text of ["`".repeat(8192), "\x1b", "\r", "\ud800", "あ".repeat(2731)])
       assert.throws(() => tools.post({ ...input, text }));
     assert.deepEqual(snapshot(), before);
@@ -405,3 +405,33 @@ test("T-03 rejected requests leave no tasks, permits consumed or jobs", (t) => {
   db.post("orca", request, () => confirmed++);
   assert.equal(confirmed, 1);
 });
+
+import { dailyDefinitions, dailySchemas, tools as standard } from "../src/schema.ts";
+
+for (const simple of [true, false]) {
+  test(`T-04 daily alone advertises and accepts progress estimate_at simple=${simple}`, (t) => {
+    const { db, tools, input } = setup(t, simple);
+    const post = { ...input, estimate_at: eta };
+    assert.ok(dailySchemas.post_message.safeParse(post).success);
+    assert.ok(!standard.post_message.safeParse(post).success);
+    const schema = JSON.stringify(
+      dailyDefinitions.find((d) => d.name === "post_message")?.inputSchema,
+    );
+    assert.equal(schema.match(/"estimate_at"/g)?.length, 2);
+    for (const change of [
+      { kind: "question" },
+      { kind: "result" },
+      { estimate_at: null },
+      { estimate_at: "" },
+      { estimate_at: "tomorrow" },
+      simple ? { task_ref: "mixed" } : { request_ref: "mixed" },
+    ]) {
+      assert.ok(!dailySchemas.post_message.safeParse({ ...post, ...change }).success);
+    }
+    const saved = tools.post(post);
+    const m = db.find("id=?", saved.message_id);
+    assert.equal(m?.estimateAt, eta);
+    assert.ok(m && !("estimate_at" in m.input));
+    assert.throws(() => tools.post({ ...post, estimate_at: later }), /id_conflict/);
+  });
+}

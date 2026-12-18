@@ -42,11 +42,18 @@ export const simplePost = reference.extend({
   kind: z.enum(["progress", "question", "result"]),
   text: post.shape.text,
 });
+const progress = {
+  kind: z.literal("progress"),
+  estimate_at: z
+    .string()
+    .regex(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\+09:00$/)
+    .optional(),
+};
 export const dailySchemas = {
   ...tools,
   claim_task: z.union([tools.claim_task, reference]),
   get_receipt: z.union([tools.get_receipt, reference]),
-  post_message: z.union([post, simplePost]),
+  post_message: z.union([post.extend(progress), simplePost.extend(progress), post, simplePost]),
 };
 export const dailyDefinitions = definitions.map((item) => ({
   ...item,

@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto";
 import type { Raw } from "./automation.ts";
 import { historyRow, latestRun, readChat } from "./capabilities.ts";
-import { check, type Ledger, opaque } from "./ledger.ts";
+import { envelope } from "./envelope.ts";
+import { check, type Ledger, type Message, opaque } from "./ledger.ts";
 import { observe } from "./orca.ts";
 import { quote } from "./receiver.ts";
 import { type Attachment, directPrompt, type directTarget, resultOf } from "./target.ts";
@@ -35,11 +36,17 @@ export function directDelivery(
       .run(reason, id);
     halt(reason, id);
   }
+  function render(x: Message, number: string) {
+    return db.profile === "daily"
+      ? envelope(x, { number }).lines.join("\n")
+      : quote(x.message_id, x.input.kind, number, x.input.text);
+  }
   function message(id: string) {
     const x = db.find("id=?", id);
     check(
       !failed &&
         x &&
+        x.message_id === id &&
         x.from === "dot" &&
         db.valid(x) &&
         x.registration.id === m.trial &&
@@ -47,6 +54,7 @@ export function directDelivery(
         x.registration.range === m.range &&
         db.now() < x.registration.due,
     );
+    if (db.profile === "daily") render(x, "0".repeat(32));
     if (x.task_ref) {
       const expires = sql.prepare("SELECT expires FROM tasks WHERE id=?").get(x.task_ref)?.expires;
       check(typeof expires === "number" && db.now() < expires);
@@ -162,7 +170,7 @@ export function directDelivery(
           const { row, x } = current(id, run);
           check(row.fetched === null);
           const number = opaque(),
-            block = quote(id, x.input.kind, number, x.input.text),
+            block = render(x, number),
             at = db.now();
           check(
             sql
@@ -181,6 +189,7 @@ export function directDelivery(
                 latest.row.fetched === at &&
                 latest.row.expected === digest(block) &&
                 latest.x.generation === x.generation &&
+                render(latest.x, number) === block &&
                 !!sql
                   .prepare(
                     "SELECT 1 FROM evidence WHERE id=? AND kind='fetch' AND actor=? AND at=? AND generation=?",
@@ -252,7 +261,7 @@ export function directDelivery(
               proof.expected === row.expected &&
               proof.number === row.number &&
               typeof proof.number === "string" &&
-              quote(id, x.input.kind, proof.number, x.input.text) === snap.content,
+              render(x, proof.number) === snap.content,
           );
           const at = db.now();
           check(
