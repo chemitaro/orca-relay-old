@@ -271,8 +271,18 @@ export async function manage(
 
 import { localCli } from "./automation.ts";
 import { checkCapabilities } from "./capabilities.ts";
-import { recover, verifyOwner } from "./drain.ts";
+import {
+  adminClient,
+  adminServer,
+  controlFile,
+  daemonFiles,
+  exclusive,
+  launchClient,
+} from "./daemon.ts";
+import { startDirect } from "./direct.ts";
+import { managementFiles, recover, verifyOwner } from "./drain.ts";
 import { mayReply, registration } from "./p0.ts";
+import { uniqueJson } from "./target.ts";
 import {
   databaseFiles,
   directSchema,
@@ -282,6 +292,48 @@ import {
   schema,
 } from "./trial.ts";
 
+function processAlive(pid: number) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code !== "ESRCH";
+  }
+}
+
+async function serve(
+  app: NonNullable<Awaited<ReturnType<typeof startDirect>>>,
+  root: string,
+  admin: string,
+) {
+  const end = await adminServer(root, admin, app.admin);
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const finish = () => {
+        clearInterval(timer);
+        process.off("SIGINT", finish);
+        process.off("SIGTERM", finish);
+        resolve();
+      };
+      const timer = setInterval(() => {
+        void app.tick().then(
+          () => {
+            if (app.closed()) finish();
+          },
+          (e) => {
+            reject(e);
+            finish();
+          },
+        );
+      }, 1000);
+      process.once("SIGINT", finish);
+      process.once("SIGTERM", finish);
+    });
+  } finally {
+    end();
+  }
+}
+
 async function trialMain(args: string[]) {
   check(args.length === 2 && args[1]);
   const files = privateFiles(args[1]),
@@ -290,12 +342,15 @@ async function trialMain(args: string[]) {
   process.umask(0o077);
   if (args[0] === "--inspect") {
     const raw = files.read("trial.json");
-    const config = schema.or(directSchema).parse(JSON.parse(raw));
+    const config = schema.or(directSchema).parse(uniqueJson(raw));
     const names = [
       "forwarder",
       "bot",
       "seal",
       "attach.json",
+      ...("profile" in config
+        ? ["receiver", ...(config.profile === "daily" ? managementFiles : [])]
+        : []),
       ...databaseFiles.slice(1),
       databaseFiles[0],
     ];
@@ -316,6 +371,14 @@ async function trialMain(args: string[]) {
       Date.now,
       (sql) => {
         const recheck = verifyOwner(sql, raw, alive, (name) => initial.get(name));
+        if ("profile" in config && config.profile === "daily") {
+          const row = sql.prepare("SELECT child FROM resident WHERE singleton=1").get();
+          check(
+            row &&
+              (row.child === null ||
+                (typeof row.child === "number" && row.child > 0 && !alive(row.child))),
+          );
+        }
         for (const name of databaseFiles)
           if (initial.get(name)) check(files.identity?.(name) === initial.get(name));
         return () => {
@@ -324,6 +387,7 @@ async function trialMain(args: string[]) {
         };
       },
       { raw },
+      "profile" in config ? config.profile : undefined,
     );
     const admin = recover(
       db,
@@ -331,6 +395,10 @@ async function trialMain(args: string[]) {
       alive,
       () => {
         check(privateFiles(args[1]).read("trial.json") === raw);
+        check(
+          !("profile" in config) ||
+            !lstatSync(join(root, "pending.json"), { throwIfNoEntry: false }),
+        );
         remove();
       },
       (name) => {
@@ -358,21 +426,81 @@ async function trialMain(args: string[]) {
       },
     });
   }
-  const initial = prepareDirect(files, Date.now());
-  const report = await checkCapabilities(
-    initial.mapping,
-    localCli(initial.config.executable),
-    () => {
-      const current = prepareDirect(files, Date.now());
-      return JSON.stringify(initial) === JSON.stringify(current);
-    },
-  );
-  if (args[0] === "--check-b") {
-    process.stdout.write(`${JSON.stringify(report)}\n`);
+  const mode = args[0];
+  const c = directSchema.parse(uniqueJson(files.read("trial.json")));
+  if (mode === "--admin-b") {
+    check(c.profile === "daily");
+    const lines = createInterface({ input: process.stdin, terminal: false });
+    for await (const line of lines) {
+      try {
+        const result = await adminClient(root, line);
+        process.stdout.write(JSON.stringify(result) + "\n");
+      } catch {
+        process.stdout.write('{"result":"denied"}\n');
+      }
+    }
     return;
   }
-  // New business entry stays closed until direct delivery is wired.
-  throw Error("disabled");
+  const execute = localCli(c.executable);
+  if (mode === "--check-b") {
+    const initial = prepareDirect(files, Date.now());
+    const report = await checkCapabilities(
+      initial.mapping,
+      execute,
+      () => JSON.stringify(initial) === JSON.stringify(prepareDirect(files, Date.now())),
+    );
+    process.stdout.write(JSON.stringify(report) + "\n");
+    return;
+  }
+  const base = {
+    files,
+    file,
+    now: Date.now,
+    mono: () => Math.floor(performance.now()),
+    execute,
+    network,
+    listen,
+  };
+  if (mode === "--enable-b") {
+    const app = await startDirect(mode, base);
+    check(app);
+    return manage({
+      tick: app.tick,
+      admin: app.admin,
+      stop: () => {
+        void app.close();
+      },
+      stopOnEnd: true,
+    });
+  }
+  check(c.profile === "daily" && (mode === "--serve-b" || mode === "--init-b"));
+  const daemon = () => daemonFiles(root, c.dotPort, c.botPort);
+  const d = daemon(),
+    control = controlFile(root, d.stamp);
+  const release = await exclusive(d.lock);
+  try {
+    const app = await startDirect(mode, {
+      ...base,
+      alive: processAlive,
+      control: {
+        ...control,
+        resources: files.identity,
+        allowed: () => control.allowed() && daemon().stamp === d.stamp,
+      },
+      launch: () => {
+        check(control.allowed() && daemon().stamp === d.stamp);
+        return launchClient(root, d);
+      },
+    });
+    if (app)
+      try {
+        await serve(app, root, d.admin);
+      } finally {
+        await app.close();
+      }
+  } finally {
+    release();
+  }
 }
 function closed(error?: unknown) {
   if (error instanceof Error && error.message === "remaining: inspection copy")
@@ -381,7 +509,10 @@ function closed(error?: unknown) {
   process.stderr.write("closed\n");
   process.exitCode = 1;
 }
-if (import.meta.main && ["--enable-b", "--check-b"].includes(process.argv[2])) {
+if (
+  import.meta.main &&
+  ["--enable-b", "--check-b", "--init-b", "--serve-b", "--admin-b"].includes(process.argv[2])
+) {
   trialMain(process.argv.slice(2)).catch(closed);
 } else if (import.meta.main && process.argv[2] === "--preflight") {
   process.exitCode = preflight(process.argv.slice(2), privateFiles, Date.now());

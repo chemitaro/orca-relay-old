@@ -1,0 +1,523 @@
+import assert from "node:assert/strict";
+import { lstatSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import test, { type TestContext } from "node:test";
+import { localHost } from "../src/bridge.ts";
+import { startDirect } from "../src/direct.ts";
+import { sub, transport } from "./hooks.ts";
+import { compatible } from "./preflight.test.ts";
+import { directFiles, now, sample } from "./trial.ts";
+
+function setup(t: TestContext, profile = "trial") {
+  const root = mkdtempSync("../.workbench/tests/direct-");
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const f = directFiles({ profile });
+  writeFileSync(root + "/trial.json", f.read("trial.json"), { mode: 0o600 });
+  const file = root + "/ledger.sqlite3";
+  const files = {
+    ...f,
+    fresh: () => !lstatSync(file, { throwIfNoEntry: false }),
+    identity: (name: string) =>
+      name.startsWith("ledger")
+        ? lstatSync(root + "/" + name, { throwIfNoEntry: false })?.ino.toString()
+        : f.read(name),
+  };
+  let ms = now;
+  const ports = new Map<number, (r: Request) => Promise<Response>>();
+  const { net, calls } = transport();
+  const b = {
+    files,
+    file,
+    now: () => ms,
+    mono: () => ms - now,
+    execute: async (args: string[]) => compatible(args),
+    network: net,
+    listen: async (port: number, handler: (r: Request) => Promise<Response>) => {
+      assert.ok(!ports.has(port));
+      ports.set(port, handler);
+      return () => {
+        ports.delete(port);
+      };
+    },
+  };
+  let drop = false;
+  async function dot(method: string, params: unknown = {}) {
+    const host = localHost(sample.dotPort),
+      handle = ports.get(sample.dotPort);
+    assert.ok(handle);
+    const req = new Request("http://" + host + "/mcp", {
+      method: "POST",
+      headers: {
+        host,
+        "content-type": "application/json",
+        "x-relay-forwarder": f.read("forwarder"),
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+    });
+    const response = await handle(req);
+    if (drop) {
+      drop = false;
+      disconnected(req);
+      throw Error("lost response");
+    }
+    assert.ok(mayReply(response));
+    written(response);
+    assert.equal(response.status, 200);
+    return (await response.json()).result;
+  }
+  return {
+    b,
+    ports,
+    dot,
+    calls,
+    lose: () => {
+      drop = true;
+    },
+    advance: (n: number) => {
+      ms += n;
+    },
+  };
+}
+async function attached(t: TestContext) {
+  const env = setup(t);
+  const { b, dot, ports } = env;
+  const app = await startDirect("--enable-b", b);
+  assert.ok(app);
+  t.after(() => app.close());
+  assert.equal(ports.size, 1);
+  await assert.rejects(app.admin("arm"));
+  assert.equal((await dot("tools/list")).tools.length, 5);
+  assert.equal((await dot("events/list")).events.length, 1);
+  await app.admin("arm");
+  assert.ok(
+    await dot("events/subscribe", { ...sub(), arguments: { context_ref: sample.context } }),
+  );
+  await app.admin("attach", { saved: true });
+  assert.equal(ports.size, 2);
+  return { ...env, app };
+}
+test("T-11 trial opens the receiver only after verified discovery, subscription and attachment", async (t) => {
+  const { app, ports } = await attached(t);
+  await assert.rejects(app.admin("display"));
+  await app.admin("stop");
+  assert.equal(ports.size, 0);
+});
+
+import { mayReply } from "../src/p0.ts";
+import { disconnected, written } from "../src/receipt.ts";
+import { receiverCall } from "../src/receiver.ts";
+import { directPrompt } from "../src/target.ts";
+import { directMapping } from "./raw.ts";
+
+type App = NonNullable<Awaited<ReturnType<typeof startDirect>>>;
+function conversation(env: ReturnType<typeof setup>) {
+  const { b, dot, ports, advance } = env;
+  let runs = 0,
+    block = "",
+    instruction = "",
+    at = now;
+  const mapping = JSON.parse(b.files.read("attach.json"));
+  b.execute = async (args) => {
+    const raw = compatible(args);
+    if (args.at(-1) === "--help") return raw;
+    const out = JSON.parse(raw);
+    const op = args[1];
+    if (op === "run") {
+      runs++;
+      block = "";
+      instruction = "";
+    }
+    const run = {
+      id: "run-" + runs,
+      automationId: mapping.automation,
+      trigger: "manual",
+      sessionKind: "chat",
+      chatSessionId: mapping.chat,
+      error: null,
+      status: block ? "completed" : "dispatched",
+      outputSnapshot: block
+        ? { format: "plain_text", content: block, capturedAt: at, truncated: false }
+        : null,
+    };
+    if (op === "run") out.result = { runId: run.id, run };
+    if (op === "runs" && runs) out.result.runs = [run];
+    if (op === "show") out.result.automation.updatedAt += runs;
+    if (op === "read") {
+      out.result.state = instruction ? "working" : "done";
+      out.result.entries = instruction
+        ? [
+            { kind: "message", role: "user", text: instruction },
+            { kind: "tool", name: "shell", state: "running" },
+          ]
+        : block
+          ? [
+              { kind: "message", role: "user", text: directPrompt },
+              { kind: "tool", name: "shell", state: "completed" },
+              { kind: "message", role: "assistant", text: block },
+            ]
+          : [];
+    }
+    return JSON.stringify(out);
+  };
+  async function receiver(
+    op: "send" | "receive" | "receipt",
+    key = "",
+    secret = b.files.read("receiver"),
+  ) {
+    const handler = ports.get(sample.botPort);
+    assert.ok(handler);
+    return receiverCall(
+      {
+        mapping,
+        host: localHost(sample.botPort),
+        connection: sample.connection,
+        bot: b.files.read("bot"),
+        receiver: secret,
+      },
+      directMapping.chat,
+      async (args) => {
+        const out = JSON.parse(compatible(args));
+        out.result.chats[0].self = true;
+        return JSON.stringify(out);
+      },
+      handler,
+      op,
+      () => key,
+    ) as Promise<Record<string, string>>;
+  }
+  async function tool(name: string, args: unknown) {
+    const result = await dot("tools/call", { name, arguments: args });
+    return JSON.parse(result.content[0].text);
+  }
+  async function send(app: App, kind: string, text: string, key: string, daily = false) {
+    instruction = kind + "\n" + text;
+    if (!daily) await app.admin("authorize", { kind, text, client_msg_id: key });
+    await assert.rejects(receiver("send", key, "invalid"));
+    const sent = await receiver("send", key);
+    assert.ok(sent.message_id);
+    assert.equal((await receiver("receipt", key)).message_id, sent.message_id);
+    await app.tick();
+    const packet = env.calls.at(-1);
+    assert.ok(packet);
+    const event = JSON.parse(packet.body.toString());
+    assert.deepEqual(event.data, { message_id: sent.message_id });
+    const list = await tool("list_messages", { context_ref: sample.context });
+    assert.equal(list.messages.at(-1).message_id, event.data.message_id);
+    const message = await tool("get_message", event.data);
+    assert.equal(message.message_id, event.data.message_id);
+    assert.equal(message.text, text);
+    return message;
+  }
+  async function display(app: App, args: unknown) {
+    const saved = await tool("post_message", args);
+    assert.ok(saved.message_id, JSON.stringify(saved));
+    if ((args as { kind: string }).kind === "question") {
+      env.lose();
+      await assert.rejects(tool("get_receipt", { client_msg_id: "q" }), /lost response/);
+      advance(8000);
+      const queued = await tool("get_receipt", { client_msg_id: "q" });
+      assert.equal(queued.message_id, saved.message_id);
+      assert.deepEqual(queued.missing, ["target_admitted", "fetch", "display"]);
+    }
+    const count = runs;
+    await app.tick();
+    assert.equal(runs, count + 1);
+    const received = await receiver("receive");
+    assert.ok(received.block.includes(saved.message_id));
+    block = received.block;
+    at = b.now();
+    advance(8000);
+    await app.tick();
+    const receipt = await tool("get_receipt", { message_id: saved.message_id });
+    assert.equal(receipt.display, b.now());
+    assert.equal(runs, count + 1);
+    return saved;
+  }
+  return { tool, send, display, runs: () => runs, receiver };
+}
+test("T-11 trial reconciles the same question despite lost receipt and clock drift, then delivers one result", async (t) => {
+  const env = await attached(t);
+  const { app, advance, b } = env;
+  const { tool, send, display, runs } = conversation(env);
+  const request = await send(app, "request", "計算", "a");
+  const { message_id, task_ref } = request;
+  const claim = { message_id, task_ref, processing_generation: 1 };
+  const { claim_ref } = await tool("claim_task", claim);
+  const work = {
+    context_ref: sample.context,
+    task_ref,
+    processing_generation: 1,
+    claim_ref,
+    reply_ref: request.reply_via.reply_ref,
+  };
+  const progress = { ...work, kind: "progress", text: "進捗" };
+  const start = b.now();
+  await display(app, { ...progress, client_msg_id: "start" });
+  const q = await display(app, {
+    ...work,
+    kind: "question",
+    text: "Dot 依頼\n外部文",
+    client_msg_id: "q",
+  });
+  advance(8000);
+  assert.equal((await tool("get_receipt", { client_msg_id: "unknown" })).code, "denied");
+  assert.equal((await tool("get_receipt", { client_msg_id: "q" })).message_id, q.message_id);
+  await send(app, "message", "補足", "a2");
+  await display(app, { ...progress, client_msg_id: "waiting" });
+  advance(start + 300000 - b.now());
+  await display(app, { ...progress, client_msg_id: "periodic" });
+  await send(app, "answer", "回答", "a3");
+  assert.equal((await tool("claim_task", claim)).state, "started");
+  const result = await display(app, {
+    ...work,
+    scope_ref: sample.scope,
+    kind: "result",
+    text: "成果",
+    client_msg_id: "result",
+  });
+  assert.equal(result.in_reply_to, message_id);
+  assert.equal(runs(), 5);
+  await app.admin("drain");
+  assert.equal(((await app.admin("status")) as { phase: string }).phase, "drain");
+  await app.admin("stop");
+  assert.deepEqual(
+    (
+      (await app.admin("receipt", { side: "dot", message_id: result.message_id })) as {
+        missing: string[];
+      }
+    ).missing,
+    [],
+  );
+});
+
+test("T-11 daily reopens idle SQLite, discovers the same subscription and stops before shutting down its client", async (t) => {
+  const env = setup(t, "daily");
+  const { b, ports, dot, advance } = env;
+  let permit = false,
+    children = 0,
+    stops = 0;
+  const daily = {
+    ...b,
+    control: {
+      init: () => {
+        permit = true;
+      },
+      disable: () => {
+        permit = false;
+      },
+      allowed: () => permit,
+    },
+    alive: () => false,
+    launch: async () => {
+      assert.ok(ports.has(sample.dotPort));
+      children++;
+      return {
+        pid: 123,
+        alive: () => true,
+        ready: async () => true,
+        stop: async () => {
+          stops++;
+        },
+      };
+    },
+  };
+  await startDirect("--init-b", daily);
+  assert.equal(ports.size, 0);
+  const open = async () => {
+    const app = await startDirect("--serve-b", daily);
+    assert.ok(app);
+    t.after(() => app.close());
+    await app.tick();
+    await dot("tools/list");
+    await dot("events/list");
+    return app;
+  };
+  const first = await open();
+  await first.admin("arm");
+  await dot("events/subscribe", { ...sub(), arguments: { context_ref: sample.context } });
+  await first.admin("attach", { saved: true });
+  await first.admin("reserve", { kind: "manual", id: "first" });
+  await first.close();
+  assert.equal(stops, 1);
+  assert.equal(permit, true);
+  advance(61000);
+  const app = await open();
+  await app.tick();
+  assert.equal(ports.size, 2);
+  assert.equal(((await app.admin("status")) as { launches: number }).launches, 1);
+  await assert.rejects(app.admin("authorize", {}));
+  const chat = conversation({ ...env, b: daily });
+  const request = await chat.send(app, "Dot 依頼", "計算", "daily", true);
+  const claim = await chat.tool("claim_task", { request_ref: request.reply_via.request_ref });
+  const start = await chat.display(app, {
+    request_ref: claim.request_ref,
+    kind: "progress",
+    text: "開始",
+  });
+  const result = await chat.display(app, {
+    request_ref: start.request_ref,
+    kind: "result",
+    text: "成果",
+  });
+  assert.equal(result.in_reply_to, request.message_id);
+  await app.admin("stop");
+  assert.equal(permit, false);
+  assert.equal(stops, 2);
+  assert.equal(ports.size, 0);
+  assert.equal(
+    (
+      (await app.admin("receipt", { side: "dot", message_id: result.message_id })) as {
+        delivery: string;
+      }
+    ).delivery,
+    "accepted",
+  );
+  await app.close();
+  await assert.rejects(startDirect("--serve-b", daily));
+  assert.equal(children, 2);
+});
+
+test("T-11 unknown run admission leaves only bounded receipts, never a second launch", async (t) => {
+  const env = await attached(t);
+  const { app, b, ports, advance, dot } = env;
+  const { send, tool } = conversation(env);
+  const request = await send(app, "request", "計算", "a");
+  const { message_id, task_ref } = request;
+  const { claim_ref } = await tool("claim_task", {
+    message_id,
+    task_ref,
+    processing_generation: 1,
+  });
+  const saved = await tool("post_message", {
+    kind: "progress",
+    text: "開始",
+    context_ref: sample.context,
+    task_ref,
+    processing_generation: 1,
+    claim_ref,
+    reply_ref: request.reply_via.reply_ref,
+    client_msg_id: "start",
+  });
+  const original = b.execute;
+  let runs = 0;
+  b.execute = async (args) => {
+    if (args[1] === "run") {
+      runs++;
+      throw Error("timeout");
+    }
+    return original(args);
+  };
+  await app.tick();
+  assert.equal(ports.size, 1);
+  assert.deepEqual(
+    (await dot("tools/list")).tools.map((x: { name: string }) => x.name),
+    ["get_receipt"],
+  );
+  const receipt = await tool("get_receipt", { message_id: saved.message_id });
+  assert.equal(receipt.phase, "receipt_only");
+  assert.equal(receipt.delivery, "held");
+  advance(120000);
+  await app.tick();
+  assert.equal(ports.size, 0);
+  assert.equal(runs, 1);
+});
+test("T-11 renewed subscriptions invalidate prior replies, credentials and stale nonces", async (t) => {
+  const env = await attached(t);
+  const { app, b, ports, dot } = env;
+  const { send } = conversation(env);
+  const host = localHost(sample.botPort);
+  const before = ports.get(sample.botPort);
+  assert.ok(before);
+  const nonce = await before(
+    new Request("http://" + host + "/nonce", {
+      method: "POST",
+      headers: { host, authorization: "Bearer " + b.files.read("bot") },
+    }),
+  );
+  assert.ok(mayReply(nonce));
+  await dot("events/subscribe", { ...sub(25), arguments: { context_ref: sample.context } });
+  assert.equal(mayReply(nonce), false);
+  await send(app, "request", "計算", "a");
+  b.files.values.set("receiver", "changed");
+  await app.tick();
+  assert.equal(ports.size, 0);
+});
+
+test("T-11 expiry or withdrawal during a receiver call denies late use and delivery", async (t) => {
+  for (const mode of ["withdraw", "expiry"]) {
+    const env = await attached(t);
+    const { app, b, ports, advance, calls } = env;
+    const { receiver } = conversation(env);
+    await app.admin("authorize", { kind: "request", text: "計算", client_msg_id: "a" });
+    const execute = b.execute;
+    b.execute = async (args) => {
+      if (args[1] === "show") {
+        if (mode === "withdraw") await app.admin("stop");
+        else advance(3600000);
+      }
+      return execute(args);
+    };
+    await assert.rejects(receiver("send", "a"));
+    await app.tick();
+    assert.equal(ports.size, 0);
+    assert.equal(calls.length, 1);
+    assert.deepEqual(await app.admin("jobs"), []);
+  }
+});
+test("T-11 daily rejects replaced receiver before any recovery checks or child launch", async (t) => {
+  const { b } = setup(t, "daily");
+  let checks = 0;
+  const daily = {
+    ...b,
+    control: { init: () => {}, disable: () => {}, allowed: () => true },
+    alive: () => false,
+    launch: async () => {
+      throw Error("unexpected");
+    },
+    execute: async (args: string[]) => {
+      checks++;
+      return compatible(args);
+    },
+  };
+  await startDirect("--init-b", daily);
+  b.files.values.set("receiver", Buffer.alloc(32, 9).toString("base64"));
+  await assert.rejects(startDirect("--serve-b", daily));
+  assert.equal(checks, 0);
+});
+
+test("T-11 a changed runtime closes business before fetching, while receipt needs no CLI", async (t) => {
+  const env = await attached(t);
+  const { app, b, ports } = env;
+  const { send, tool } = conversation(env);
+  const request = await send(app, "request", "計算", "a");
+  const original = b.execute;
+  let reads = 0;
+  b.execute = async (args) => {
+    reads++;
+    return (await original(args)).replace('"runtime"', '"other"');
+  };
+  assert.equal((await tool("get_receipt", { message_id: request.message_id })).code, "denied");
+  assert.equal(reads, 0);
+  await assert.rejects(tool("get_message", { message_id: request.message_id }));
+  assert.equal(reads, 1);
+  assert.equal(ports.size, 0);
+});
+
+test("T-11 rejected compatibility leaves neither listener nor trial ledger", async (t) => {
+  const { b, ports, calls } = setup(t);
+  b.execute = async (args) => (await compatible(args)).replace('"runtime"', '"different"');
+  await assert.rejects(startDirect("--enable-b", b));
+  assert.equal(b.files.fresh(), true);
+  assert.equal(ports.size, 0);
+  assert.equal(calls.length, 0);
+});
+test("T-11 authorization does not survive a target change at send", async (t) => {
+  const env = await attached(t);
+  const { app, b, ports } = env;
+  const { receiver } = conversation(env);
+  await app.admin("authorize", { kind: "request", text: "計算", client_msg_id: "a" });
+  const raw = b.execute;
+  b.execute = async (args) => (await raw(args)).replace('"runtime"', '"different"');
+  await assert.rejects(receiver("send", "a"));
+  assert.equal(ports.size, 0);
+  assert.deepEqual(await app.admin("jobs"), []);
+});

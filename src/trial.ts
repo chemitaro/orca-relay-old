@@ -74,6 +74,10 @@ export function privateFiles(path: string): Files {
       if (!stat) return;
       check(stat.isFile() && stat.nlink === 1n);
       const fileId = [stat.dev, stat.ino, stat.birthtimeNs].join("/");
+      if (name === "client-key") {
+        check(stat.uid === BigInt(process.getuid?.() ?? -1) && (stat.mode & 0o7777n) === 0o600n);
+        return fileId + "/" + stat.ctimeNs;
+      }
       return databaseFiles.includes(name)
         ? fileId
         : `${fileId}/${privateRead(join(root, name), true)}`;

@@ -2,8 +2,11 @@ import type { Ledger } from "./ledger.ts";
 import type { Side } from "./mcp.ts";
 
 export function readReceipt(db: Ledger, side: Side, input: unknown) {
+  return receiptResult(() => db.receipt(side, input));
+}
+export function receiptResult<T>(read: () => T) {
   try {
-    return db.receipt(side, input);
+    return read();
   } catch (error) {
     // Only lock contention is transient. Never expose SQLite diagnostics.
     if (
@@ -31,7 +34,7 @@ export function disconnected(request: Request) {
 type Reason = "denied" | "unavailable" | "ok";
 export function receiptJournal(db: Ledger) {
   db.sql.exec(
-    "CREATE TABLE transitions(seq INTEGER PRIMARY KEY,operation INTEGER,kind TEXT,stage TEXT,reason TEXT)",
+    "CREATE TABLE IF NOT EXISTS transitions(seq INTEGER PRIMARY KEY,operation INTEGER,kind TEXT,stage TEXT,reason TEXT)",
   );
   const insert = db.sql.prepare(
     "INSERT INTO transitions(operation,kind,stage,reason) VALUES(?,?,?,?)",

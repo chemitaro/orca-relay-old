@@ -3,7 +3,11 @@ import type { DatabaseSync } from "node:sqlite";
 import { check, type Ledger } from "./ledger.ts";
 import type { Config } from "./limits.ts";
 
-type Control = { allowed: () => boolean; disable: () => void };
+type Control = {
+  resources?: (name: string) => string | undefined;
+  allowed: () => boolean;
+  disable: () => void;
+};
 type Alive = (pid: number) => boolean;
 const fingerprint = (c: Config) => createHash("sha256").update(JSON.stringify(c)).digest("hex");
 export function idle(sql: DatabaseSync) {
@@ -98,7 +102,13 @@ export function residentState(db: Ledger, c: Config, control: Control, init = fa
   }
   function stop() {
     try {
+      if (control.resources) verifyOriginal(sql, control.resources, "operation.json");
       control.disable();
+      if (control.resources) {
+        const id = control.resources("operation.json");
+        check(id);
+        sql.prepare("UPDATE originals SET fingerprint=? WHERE name='operation.json'").run(hash(id));
+      }
     } finally {
       check(sql.prepare("UPDATE resident SET stopped=1 WHERE epoch=?").run(epoch).changes === 1);
     }
@@ -144,7 +154,12 @@ export function supervise(
     checking = false,
     startTime = 0,
     last = 0;
-  async function closeAll() {
+  let shutdown: Promise<void> | undefined;
+  function closeAll() {
+    shutdown ??= shutdownChild();
+    return shutdown;
+  }
+  async function shutdownChild() {
     if (stopped) return;
     stopped = true;
     ready = false;
@@ -201,10 +216,20 @@ export function supervise(
   };
 }
 
-import { lifecycle, verifyOwner } from "./drain.ts";
+import { lifecycle, managementFiles, verifyOwner } from "./drain.ts";
 import { Ledger as Store } from "./ledger.ts";
 import { directBudget } from "./limits.ts";
 import { databaseFiles, type Files, type prepareDirect } from "./trial.ts";
+
+const hash = (id: string) => createHash("sha256").update(id).digest("hex");
+function verifyOriginal(sql: DatabaseSync, identity: NonNullable<Files["identity"]>, name: string) {
+  const id = identity(name);
+  check(
+    id &&
+      sql.prepare("SELECT fingerprint FROM originals WHERE name=?").get(name)?.fingerprint ===
+        hash(id),
+  );
+}
 export function openResident(
   path: string,
   trial: ReturnType<typeof prepareDirect>,
@@ -222,13 +247,14 @@ export function openResident(
     check(files.fresh());
     const db = new Store(path, () => registration, now, undefined, undefined, "daily");
     try {
-      lifecycle(
+      const life = lifecycle(
         db,
         raw,
         () => {},
         () => {},
         identity,
       );
+      life.claimAttachment(identity("attach.json"));
       directBudget(
         db,
         c,
@@ -237,6 +263,12 @@ export function openResident(
       );
       residentState(db, c, control, true);
       control.init();
+      if (control.resources)
+        for (const name of managementFiles) {
+          const id = control.resources(name);
+          check(id);
+          db.sql.prepare("INSERT INTO originals VALUES(?,?)").run(name, hash(id));
+        }
     } finally {
       db.close();
     }
@@ -251,6 +283,10 @@ export function openResident(
     (sql) => {
       const owner = verifyOwner(sql, raw, alive, (name) => initial.get(name));
       verifyResident(sql, c, control, now(), alive);
+      for (const name of ["receiver", "forwarder", "bot", "seal", "attach.json"])
+        verifyOriginal(sql, identity, name);
+      if (control.resources)
+        for (const name of managementFiles) verifyOriginal(sql, control.resources, name);
       return () => {
         owner();
         for (const [name, id] of initial) check(identity(name) === id);

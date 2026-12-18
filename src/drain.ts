@@ -14,6 +14,13 @@ function quarantine(db: Ledger) {
 }
 const hash = (raw: string) => createHash("sha256").update(raw).digest("hex");
 type Identity = (name: string) => string | undefined;
+export const managementFiles = [
+  "admin",
+  "client-key",
+  "client.json",
+  "daemon.json",
+  "operation.json",
+];
 const owned = ["forwarder", "bot", "seal", ...databaseFiles];
 export function lifecycle(
   db: Ledger,
@@ -21,19 +28,21 @@ export function lifecycle(
   closeBot: () => void,
   closeDot: () => void,
   identity?: Identity,
+  resume = false,
 ) {
-  db.tx(() => {
-    db.sql.exec("CREATE TABLE originals(name TEXT PRIMARY KEY, fingerprint TEXT)");
-    if (identity)
-      for (const name of owned) {
-        const id = identity(name);
-        if (id !== undefined)
-          db.sql.prepare("INSERT INTO originals VALUES(?,?)").run(name, hash(id));
-        else check(databaseFiles.slice(1).includes(name));
-      }
-    db.sql.exec("CREATE TABLE owner(config TEXT,pid INTEGER)");
-    db.sql.prepare("INSERT INTO owner VALUES(?,?)").run(hash(raw), process.pid);
-  });
+  if (!resume)
+    db.tx(() => {
+      db.sql.exec("CREATE TABLE originals(name TEXT PRIMARY KEY, fingerprint TEXT)");
+      if (identity)
+        for (const name of db.profile ? [...owned, "receiver"] : owned) {
+          const id = identity(name);
+          if (id !== undefined)
+            db.sql.prepare("INSERT INTO originals VALUES(?,?)").run(name, hash(id));
+          else check(databaseFiles.slice(1).includes(name));
+        }
+      db.sql.exec("CREATE TABLE owner(config TEXT,pid INTEGER)");
+      db.sql.prepare("INSERT INTO owner VALUES(?,?)").run(hash(raw), process.pid);
+    });
   let phase: "active" | "receipt_only" | "drain" | "stop" = "active";
   function receiptOnly() {
     check(phase === "active");
@@ -227,7 +236,12 @@ export function recover(
       cleared.parse(input);
       check(db.sql.isOpen);
       if (identity)
-        for (const name of [...owned, "attach.json"]) {
+        for (const name of [
+          ...owned,
+          "attach.json",
+          ...(db.profile ? ["receiver"] : []),
+          ...(db.profile === "daily" ? managementFiles : []),
+        ]) {
           const id = identity(name);
           if (id !== undefined)
             check(

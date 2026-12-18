@@ -14,6 +14,10 @@ import { type directSchema, type Files, prepare, type Trial } from "./trial.ts";
 import { type Network, TrialSubscriptions } from "./webhook.ts";
 
 const outgoing = new WeakMap<Response, () => boolean>();
+export function guardReply(response: Response, valid: () => boolean) {
+  outgoing.set(response, valid);
+  return response;
+}
 export function mayReply(response: Response) {
   return outgoing.get(response)?.() ?? true;
 }

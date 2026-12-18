@@ -1,0 +1,602 @@
+import { z } from "zod";
+import type { Raw } from "./automation.ts";
+import { localHost } from "./bridge.ts";
+import { checkCapabilities } from "./capabilities.ts";
+import { directCases } from "./case.ts";
+import { directDelivery } from "./display.ts";
+import { lifecycle } from "./drain.ts";
+import { deliver } from "./event.ts";
+import { check, Ledger, opaque } from "./ledger.ts";
+import { directBudget, trialWindow } from "./limits.ts";
+import { handle } from "./mcp.ts";
+import { monitor } from "./monitor.ts";
+import { guardReply, registration } from "./p0.ts";
+import { readReceipt, receiptJournal, receiptResult } from "./receipt.ts";
+import { receiverPort } from "./receiver.ts";
+import { dailyTools } from "./references.ts";
+import { openResident, supervise } from "./resident.ts";
+import { sender } from "./sender.ts";
+import { invokeTool } from "./service.ts";
+import { directTarget, uniqueJson } from "./target.ts";
+import { databaseFiles, type Files, prepareDirect } from "./trial.ts";
+import { type Network, TrialSubscriptions } from "./webhook.ts";
+
+type Boundary = {
+  control?: Parameters<typeof openResident>[4];
+  alive?: (pid: number) => boolean;
+  launch?: Parameters<typeof supervise>[3];
+  files: Files;
+  file: string;
+  now: () => number;
+  mono: () => number;
+  execute: Raw;
+  network: Network;
+  listen: (port: number, handler: (r: Request) => Promise<Response>) => Promise<() => void>;
+};
+export async function startDirect(mode: string, b: Boundary) {
+  const { files } = b;
+  const wall = b.now(),
+    origin = b.mono();
+  let last = wall,
+    backward = false;
+  function now() {
+    const current = b.now();
+    if (current < last) backward = true;
+    last = current;
+    return Math.max(current, wall + b.mono() - origin);
+  }
+  const execute: Raw = (args) => b.execute(args);
+  const resume = mode === "--serve-b";
+  const trial = prepareDirect(files, now(), resume),
+    { config: c, mapping: m } = trial;
+  check(
+    files.identity &&
+      (c.profile === "trial" ? mode === "--enable-b" : resume || mode === "--init-b"),
+  );
+  const identity = files.identity;
+  const names = ["trial.json", "attach.json", "forwarder", "bot", "receiver", "seal"];
+  const ids = new Map(names.map((name) => [name, identity(name)]));
+  function unchanged() {
+    return (
+      files.executableHash?.(c.executable) === c.executableHash &&
+      Array.from(ids).every(([name, id]) => identity(name) === id) &&
+      !backward
+    );
+  }
+  const r = registration(c);
+  let resident: ReturnType<typeof openResident>;
+  if (c.profile === "daily") {
+    check(b.control && b.alive && b.launch);
+    resident = openResident(b.file, trial, files, r, b.control, b.alive, now, !resume);
+    if (!resume) return;
+    check(resident);
+  } else await checkCapabilities(m, execute, () => unchanged() && files.fresh() && now() < c.due);
+  const state = resident?.state;
+  const db = resident?.db ?? new Ledger(b.file, () => r, now, undefined, undefined, c.profile);
+  let closeBot: (() => void) | undefined, closeDot: (() => void) | undefined;
+  function detach() {
+    closeBot?.();
+    closeBot = undefined;
+  }
+  function disconnect() {
+    closeDot?.();
+    closeDot = undefined;
+  }
+  const supervisor =
+    state && b.launch
+      ? supervise(
+          state,
+          now,
+          () => {
+            detach();
+            disconnect();
+          },
+          b.launch,
+        )
+      : undefined;
+  try {
+    const life = lifecycle(db, trial.raw, detach, disconnect, identity, resume);
+    if (!resume) life.claimAttachment(identity("attach.json"));
+    const trace = receiptJournal(db);
+    function transition(reason: string) {
+      db.sql
+        .prepare("INSERT INTO transitions(kind,stage,reason) VALUES('phase',?,?)")
+        .run(life.state(), reason);
+    }
+    const quota = directBudget(
+      db,
+      c,
+      b.mono,
+      () => unchanged() && (!state || !!state.own()),
+      resume,
+    );
+    const daily = resume ? dailyTools(db, Buffer.from(trial.seal, "base64")) : undefined;
+    const ready = () => !supervisor || supervisor.ready();
+    const window = trialWindow(db, c);
+    let tools = false,
+      events = false,
+      attaching = false,
+      closing = false,
+      pending = 0,
+      released = false;
+    let reserved: symbol | undefined;
+    const active = (slot = reserved) =>
+      !closing && ready() && life.state() === "active" && quota.state(slot) === "active";
+    let retry = false;
+    function reserve<T>(id: string, kind: "run" | "post" | "retry", action: () => T) {
+      return quota.reserve(id, kind, (slot) => {
+        reserved = slot;
+        try {
+          return action();
+        } finally {
+          reserved = undefined;
+        }
+      });
+    }
+    const h = new TrialSubscriptions(
+      db,
+      Buffer.from(trial.seal, "base64"),
+      b.network,
+      active,
+      (write) => reserve(opaque(), retry ? "retry" : "post", () => write(reserved)),
+    );
+    h.onChallenge = (event) => {
+      check(active());
+      db.sql.prepare("INSERT INTO reservations VALUES(?,'challenge',?)").run(event, now());
+    };
+    for (const name of databaseFiles) ids.set(name, identity(name));
+    const restored = h.active();
+    if (h.row()) {
+      check(restored && resume);
+      h.destination = restored.url;
+      check(
+        h.identify({
+          name: "orca.message.created",
+          arguments: { context_ref: r.id },
+          delivery: { mode: "webhook", url: restored.url },
+        }) === restored.id,
+      );
+    }
+    if (state) {
+      state.attempt();
+      try {
+        await checkCapabilities(m, execute, () => !!state.own() && unchanged());
+      } catch (e) {
+        if (!(e instanceof Error && e.message === "unknown")) state.stop();
+        throw e;
+      }
+    }
+    function connected() {
+      if (!active()) return false;
+      const row = h.active();
+      return !!row && window(row.until, !!closeBot);
+    }
+    const enabled = () => !!closeBot && connected();
+    const target = directTarget(
+      () => uniqueJson(files.read("attach.json")),
+      execute,
+      () => connected() && h.row()?.revision,
+    );
+    async function business<T>(action: (valid: () => void) => T) {
+      // Invalid inputs are ordinary tool errors. A failed target check closes the route.
+      let rejected = false;
+      try {
+        return await target.perform(async (valid) => {
+          valid();
+          check(enabled());
+          try {
+            return await action(valid);
+          } catch (e) {
+            valid();
+            rejected = true;
+            throw e;
+          }
+        });
+      } catch (e) {
+        if (!rejected) stop();
+        throw e;
+      }
+    }
+    directCases(db, c.profile, enabled);
+    const source = sender(db, c.profile, m, c.tool, execute, enabled);
+    const delivery = directDelivery(
+      db,
+      m,
+      c.tool,
+      execute,
+      target,
+      (id, launch) => reserve(id, "run", launch),
+      isolate,
+    );
+    let isolation: { id: string; until: number; mono: number; revision: number } | undefined;
+    const only = () => life.state() === "receipt_only";
+    function isolate(reason: string, id: string) {
+      const row = h.active(),
+        msg = db.find("id=?", id);
+      if (reason === "mismatch" || !active() || !row || !msg?.task_ref || !db.valid(msg))
+        return stop(reason);
+      const expires = db.sql
+        .prepare("SELECT expires FROM tasks WHERE id=?")
+        .get(msg.task_ref)?.expires;
+      if (typeof expires !== "number") return stop();
+      isolation = {
+        id,
+        revision: row.revision,
+        mono: b.mono() + 120000,
+        until: Math.min(now() + 120000, c.due, c.cutoff, row.until, expires),
+      };
+      life.receiptOnly();
+      transition(reason);
+    }
+    function receiver() {
+      const revision = h.row()?.revision;
+      const valid = () => enabled() && revision === h.row()?.revision;
+      const port = receiverPort(
+        {
+          mapping: m,
+          connection: c.connection,
+          host: localHost(c.botPort),
+          bot: trial.bot,
+          receiver: trial.receiver,
+        },
+        now,
+        valid,
+        source.pendingKey,
+        async (op, key) => {
+          if (op === "receive") return delivery.receive();
+          check(key);
+          if (op === "receipt") return readReceipt(db, "orca", { client_msg_id: key });
+          check(!delivery.busy());
+          return business((guard) => source.send(key, guard));
+        },
+      );
+      return (req: Request) => track(async () => guardReply(await port(req), valid));
+    }
+    let busy = false;
+    async function tick() {
+      if (supervisor && !supervisor.closed() && life.state() !== "stop") {
+        await supervisor.tick();
+        if (supervisor.closed()) return;
+        if (restored && tools && events && !closeBot && !attaching && connected()) await attach();
+      }
+      if (busy || !enabled()) return;
+      busy = true;
+      try {
+        monitor(db);
+        await delivery.tick();
+        for (const job of db.jobs()) {
+          sync();
+          if (!enabled()) break;
+          if (job.state !== "queued") continue;
+          const id = String(job.id),
+            msg = db.delivery(id);
+          if (!msg) continue;
+          if (msg.from === "dot") await delivery.dispatch(id);
+          else {
+            retry = Number(db.sql.prepare("SELECT n FROM events WHERE id=?").get(id)?.n) > 0;
+            await target.perform(async (valid) => {
+              await deliver(
+                h,
+                id,
+                (slot) => {
+                  valid();
+                  return active(slot) && enabled();
+                },
+                sync,
+              );
+            });
+            if (db.sql.prepare("SELECT 1 FROM jobs WHERE id=? AND state='held'").get(id))
+              stop("callback_held");
+          }
+        }
+      } catch {
+        stop();
+      } finally {
+        busy = false;
+      }
+    }
+    let disabled = false,
+      shutdown: Promise<void> | undefined;
+    function disable() {
+      if (!disabled && state) {
+        state.stop();
+        disabled = true;
+      }
+    }
+    function stop(reason = "stop") {
+      const changed = life.state() !== "stop";
+      try {
+        disable();
+      } finally {
+        quota.stop();
+        try {
+          life.stop();
+          if (changed) transition(reason);
+        } finally {
+          shutdown ??= supervisor?.close();
+        }
+      }
+    }
+    function drain() {
+      try {
+        disable();
+      } finally {
+        quota.drain();
+        life.drain();
+        transition("drain");
+      }
+    }
+    function sync() {
+      if (closing || life.state() === "stop" || supervisor?.closed()) return;
+      now();
+      const phase = quota.state();
+      if (phase === "drain" && life.state() === "drain" && now() < c.due) return;
+      if (phase !== "active") return stop("limit_or_invalid");
+      const row = h.active();
+      quota.warn(row?.until);
+      if (only()) {
+        const msg = isolation && db.find("id=?", isolation.id);
+        if (
+          !isolation ||
+          !msg ||
+          !db.valid(msg) ||
+          !row ||
+          row.revision !== isolation.revision ||
+          now() >= isolation.until ||
+          b.mono() >= isolation.mono
+        )
+          return stop();
+      }
+      if (h.expired() || h.row()?.state === "off" || (row && !window(row.until, !!closeBot)))
+        stop("subscription_or_deadline");
+    }
+    async function track<T>(fn: () => Promise<T>) {
+      check(!closing);
+      pending++;
+      try {
+        sync();
+        return await fn();
+      } finally {
+        pending--;
+        if (closing) {
+          if (released && !pending) db.close();
+        } else sync();
+      }
+    }
+    async function attach() {
+      check(!attaching && !closeBot && tools && events && connected());
+      attaching = true;
+      try {
+        await target.perform(async (valid) => {
+          const close = await b.listen(c.botPort, receiver());
+          try {
+            valid();
+            closeBot = close;
+            state?.available();
+          } catch (e) {
+            close();
+            throw e;
+          }
+        });
+      } catch (e) {
+        stop();
+        throw e;
+      } finally {
+        attaching = false;
+      }
+    }
+    async function http(req: Request) {
+      const record = trace(req);
+      const initial = only(),
+        prior = h.row(),
+        draining = life.state() === "drain";
+      let receiptId: string | undefined,
+        subscription = false;
+      function permitted() {
+        if (closing || !ready()) return false;
+        sync();
+        if (draining) return life.state() === "drain";
+        if (initial !== only() || (!initial && !active())) return false;
+        if (subscription) return !!h.active();
+        if (h.row()?.revision !== prior?.revision) return false;
+        if (!receiptId) return true;
+        const msg = db.find("id=?", receiptId);
+        return !!msg && msg.from === "dot" && db.valid(msg) && !!h.active();
+      }
+      const response = await handle(
+        "dot",
+        { trial, host: localHost(c.dotPort), origin: c.origin },
+        req,
+        now,
+        async (method, args) => {
+          if (method === "events/unsubscribe") {
+            check(h.row());
+            const out = h.unsubscribe(args);
+            if (!draining) stop();
+            return out;
+          }
+          if (only()) check(method === "get_receipt");
+          else check(method.startsWith("events/") ? active() : enabled());
+          try {
+            if (method === "get_receipt") {
+              const out = receiptResult(() =>
+                daily ? daily.receipt(args, only()) : db.receipt("dot", args),
+              );
+              if (!("code" in out)) {
+                check(db.find("id=?", out.message_id)?.from === "dot");
+                receiptId = out.message_id;
+                check(permitted());
+              }
+              record.checked(method, "code" in out ? out.code : "ok");
+              return only() ? { ...out, phase: "receipt_only" } : out;
+            }
+            if (method === "events/subscribe") {
+              subscription = true;
+              const renew = !!closeBot;
+              if (renew) {
+                detach();
+                db.sql.exec("DELETE FROM permissions WHERE used=0");
+              }
+              try {
+                const response = await h.subscribe(args);
+                if (renew) await attach();
+                return response;
+              } catch (error) {
+                if (renew) stop("renewal_failed");
+                throw error;
+              }
+            }
+            const invoke = () => invokeTool(h, "dot", method, args, daily);
+            const result = method === "events/list" ? invoke() : await business(invoke);
+            record.checked(method, "ok");
+            return result;
+          } catch (e) {
+            record.checked(method, "denied");
+            throw e;
+          }
+        },
+        (method, params) => {
+          sync();
+          if (draining)
+            return (
+              life.state() === "drain" &&
+              ["initialize", "notifications/initialized", "ping", "events/unsubscribe"].includes(
+                method,
+              )
+            );
+          if (only())
+            return (
+              initial &&
+              ready() &&
+              ([
+                "initialize",
+                "notifications/initialized",
+                "ping",
+                "events/unsubscribe",
+                "tools/list",
+              ].includes(method) ||
+                (method === "tools/call" && (params as { name?: string })?.name === "get_receipt"))
+            );
+          return !initial && active() && prior?.revision === h.row()?.revision;
+        },
+        only,
+      );
+      if (response.status === 200 && active()) {
+        const msg = await response.clone().json();
+        if (msg.result?.tools?.length === 5) tools = true;
+        if (msg.result?.events?.length === 1) events = true;
+      }
+      return record.reply(guardReply(response, permitted));
+    }
+    async function admin(command: string, data?: unknown) {
+      if (command === "stop") {
+        stop("manual");
+        return shutdown;
+      }
+      if (command === "drain") {
+        drain();
+        if (supervisor) {
+          stop();
+          await shutdown;
+        }
+        return;
+      }
+      if (command === "receipt") {
+        check(files.read("trial.json") === trial.raw);
+        return life.receipt(data);
+      }
+      if (command === "notices") return [...monitor(db), ...quota.notices()];
+      if (command === "jobs") return db.jobs();
+      if (command === "status") {
+        const row = h.row(),
+          u = quota.totals();
+        return {
+          ...u,
+          reads: 0,
+          ready: ready(),
+          business: enabled(),
+          reason:
+            life.state() !== "active"
+              ? life.state()
+              : !ready()
+                ? "client"
+                : !tools || !events
+                  ? "discovery"
+                  : !row
+                    ? "subscription"
+                    : !enabled()
+                      ? "attachment"
+                      : "ready",
+          display_pending: delivery.busy(),
+          remaining: c.launchLimit - u.launches,
+          tools,
+          events,
+          key_until: c.keyUntil,
+          approval_until: c.approvalUntil,
+          phase: life.state(),
+          pending: pending - 1,
+          attached: enabled(),
+          subscription: row?.state ?? "none",
+          subscription_until: row?.state === "active" ? new Date(row.until).toISOString() : null,
+          challenges: db.sql
+            .prepare("SELECT count(*) n FROM reservations WHERE kind='challenge'")
+            .get()?.n,
+        };
+      }
+      if (command === "usage" && life.state() !== "stop") return quota.usage(data);
+      check(active());
+      if (command === "authorize") {
+        check(c.profile === "trial" && !delivery.busy());
+        return business(() => source.authorize(data));
+      }
+      if (command === "arm") {
+        check(tools && events);
+        return h.arm();
+      }
+      if (command === "reserve") {
+        const p = z
+          .strictObject({ kind: z.literal("manual"), id: z.string().min(1).max(100) })
+          .parse(data);
+        return quota.reserve("manual-" + p.id, "manual", () => ({ reserved: true }));
+      }
+      if (command === "attach") {
+        z.strictObject({ saved: z.literal(true) }).parse(data);
+        return attach();
+      }
+      throw Error("denied");
+    }
+    check(unchanged() && quota.state() === "active");
+    closeDot = await b.listen(c.dotPort, (req) => track(() => http(req)));
+    check(unchanged() && quota.state() === "active");
+    if (supervisor) await supervisor.start(true);
+    sync();
+    check(life.state() === "active");
+    return {
+      admin: (cmd: string, data?: unknown) => track(() => admin(cmd, data)),
+      tick: () => track(tick),
+      closed: () => !!supervisor?.closed(),
+      async close() {
+        if (closing) return;
+        closing = true;
+        try {
+          if (supervisor) {
+            if (!state?.idle()) stop();
+            await (shutdown ?? supervisor.close());
+          } else stop();
+        } finally {
+          released = true;
+          if (!pending) db.close();
+        }
+      },
+    };
+  } catch (e) {
+    detach();
+    disconnect();
+    try {
+      await supervisor?.close();
+    } finally {
+      db.close();
+    }
+    throw e;
+  }
+}
