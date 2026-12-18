@@ -21,13 +21,19 @@ const mapping = z.strictObject({
 });
 type Mapping = z.infer<typeof mapping>;
 export type Raw = (args: string[]) => Promise<string>;
-export function localCli(file: string): Raw {
+export function localCli(file: string, caller?: string): Raw {
   return (args) =>
     new Promise((resolve, reject) =>
       execFile(
         file,
         args,
-        { shell: false, env: {}, timeout: 10000, maxBuffer: 65536, encoding: "buffer" },
+        {
+          shell: false,
+          env: caller ? { ORCA_AGENT_SESSION_ID: caller } : {},
+          timeout: 10000,
+          maxBuffer: 65536,
+          encoding: "buffer",
+        },
         (err, out) => {
           try {
             check(!err);

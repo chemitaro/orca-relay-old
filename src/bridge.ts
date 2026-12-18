@@ -80,7 +80,7 @@ export async function bridge(
   }
 }
 
-async function local(r: Request) {
+export async function local(r: Request) {
   const body = await r.text();
   return new Promise<Response>((resolve, reject) => {
     const req = request(

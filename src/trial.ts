@@ -127,6 +127,8 @@ export function preflight(args: string[], open: (path: string) => Files, now: nu
 export const directSchema = schema.omit({ version: true }).extend({
   contract: z.literal(1),
   profile: z.enum(["trial", "daily"]),
+  receiver: z.literal("receiver"),
+  tool: id,
   executableHash: z.string().regex(/^[a-f0-9]{64}$/),
   reconciliation: z.strictObject({
     approved: z.literal(true),
@@ -147,6 +149,8 @@ export function prepareDirect(files: Files, now: number) {
     bot = key(files.read(c.bot)),
     seal = key(files.read(c.seal));
   check(new Set([forwarder, bot, seal]).size === 3);
+  const receiver = key(files.read(c.receiver));
+  check(new Set([forwarder, bot, seal, receiver]).size === 4);
   check(files.fresh() && c.dotPort !== c.botPort && c.cents + c.forecast <= 3000);
   check(c.approved <= c.start && c.start <= now && now < c.due && c.due < c.end - 600000);
   check(
@@ -156,5 +160,5 @@ export function prepareDirect(files: Files, now: number) {
   );
   if (c.profile === "trial")
     check(c.end <= c.start + 10800000 && c.end <= c.approved + 14 * 86400000);
-  return { raw, config, mapping, forwarder, bot, seal };
+  return { raw, config, mapping, forwarder, bot, seal, receiver };
 }

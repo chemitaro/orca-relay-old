@@ -55,6 +55,8 @@ export function directFiles(patch: Record<string, unknown> = {}) {
   const f = files({
     ...base,
     profile: "trial",
+    receiver: "receiver",
+    tool: "shell",
     contract: 1,
     executableHash: "b".repeat(64),
     reconciliation: { approved: true, from: now, until: sample.end },
@@ -64,5 +66,6 @@ export function directFiles(patch: Record<string, unknown> = {}) {
     "attach.json",
     JSON.stringify({ ...directMapping, trial: sample.context, range: sample.range }),
   );
+  f.values.set("receiver", Buffer.alloc(32, 4).toString("base64"));
   return { ...f, executableHash: () => "b".repeat(64) };
 }

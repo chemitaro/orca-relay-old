@@ -26,6 +26,8 @@
   "executable": "",
   "contract": 1,
   "profile": "trial",
+  "receiver": "receiver",
+  "tool": "",
   "executableHash": "",
   "reconciliation": { "approved": false, "from": 0, "until": 0 },
   "forwarder": "forwarder",

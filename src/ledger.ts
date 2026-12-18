@@ -325,7 +325,7 @@ export class Ledger {
     const row = this.sql.prepare(`SELECT data FROM messages WHERE ${where}`).get(...values);
     if (row) return JSON.parse(String(row.data));
   }
-  post(side: Side, input: unknown) {
+  post(side: Side, input: unknown, confirm?: (message: Message) => void) {
     const p = post.parse(input);
     return this.tx(() => {
       const r = this.current();
@@ -466,6 +466,7 @@ export class Ledger {
         .run(m.message_id, r.conversation, seq, ...key, intent, JSON.stringify(m));
       this.sql.prepare("INSERT INTO jobs(id) VALUES(?)").run(m.message_id);
       this.reserve?.(m);
+      confirm?.(m);
       return queued(m, false);
     });
   }
