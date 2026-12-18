@@ -423,10 +423,12 @@ export async function startDirect(mode: string, b: Boundary) {
       const initial = only(),
         prior = h.row(),
         draining = life.state() === "drain";
-      const startupAllowed = () =>
-        authorized() &&
-        prior?.revision === h.row()?.revision &&
-        (supervisor?.starting() || ready());
+      const startupAllowed = () => {
+        if (!supervisor || !authorized() || prior?.revision !== h.row()?.revision) return false;
+        // Check every deadline on the supervisor's clock after the final liveness probe.
+        const until = Math.min(c.due, prior?.until ?? Infinity);
+        return (supervisor.starting(until) || supervisor.ready(until)) && !backward;
+      };
       let startupReply = false;
       let receiptId: string | undefined,
         fetchedId: string | undefined,

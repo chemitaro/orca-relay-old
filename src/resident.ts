@@ -310,13 +310,13 @@ export function supervise(
     }
     state.child(child.pid);
   }
-  function starting() {
+  function starting(until = Infinity) {
     return (
       !stopped &&
       !ready &&
       startTime !== undefined &&
       (!child || child.alive()) &&
-      now() - startTime < 60000
+      now() < Math.min(startTime + 60000, until)
     );
   }
   async function tick() {
@@ -346,7 +346,8 @@ export function supervise(
     tick,
     close: closeAll,
     starting,
-    ready: () => !!child && child.alive() && ready && !stopped && now() - last < 5000,
+    ready: (until = Infinity) =>
+      !!child && child.alive() && ready && !stopped && now() < Math.min(last + 5000, until),
     closed: () => stopped,
   };
 }

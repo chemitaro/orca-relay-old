@@ -426,6 +426,9 @@ for (const kind of ["note", "answer"])
 test("T-17 daily client completes MCP startup before ready on launch and resume", (t) =>
   dailyRoundTrip(t, false, false, "", undefined, true));
 
+test("T-17 resumed ping cannot outlive the subscription during the last child check", (t) =>
+  dailyRoundTrip(t, false, false, "", undefined, "expiry"));
+
 function startupClient(env: ReturnType<typeof setup>) {
   const port = sample.dotPort;
   const handle = env.handlers.get(port);
@@ -539,10 +542,11 @@ for (const boundary of [
   "stale",
   "late ready",
   "slow ownership",
+  "business due",
   "slow child",
 ]) {
   test(`T-17 startup closes at ${boundary}`, async (t) => {
-    const env = setup(t, "daily");
+    const env = setup(t, "daily", boundary === "business due" ? { due: now + 30000 } : {});
     let slow = false;
     let permitted = false;
     const daily = {
@@ -552,7 +556,8 @@ for (const boundary of [
           permitted = true;
         },
         allowed: () => {
-          if (slow && boundary === "slow ownership") env.advance(1);
+          if (slow && (boundary === "slow ownership" || boundary === "business due"))
+            env.advance(1);
           return permitted;
         },
         disable: () => {
@@ -582,6 +587,10 @@ for (const boundary of [
     assert.equal(ping.status, 200);
     if (boundary === "stop") await app.admin("stop");
     if (boundary === "revoked") permitted = false;
+    if (boundary === "business due") {
+      env.advance(29998);
+      slow = true;
+    }
     if (boundary.startsWith("slow")) {
       env.advance(boundary === "slow ownership" ? 59998 : 59999);
       slow = true;
@@ -607,7 +616,7 @@ async function dailyRoundTrip(
   expire = false,
   damage = "",
   boundary?: { kind: string; offset: number },
-  handshake = false,
+  handshake: boolean | "expiry" = false,
 ) {
   const deadline = now + 6600000;
   const env = setup(t, "daily", {
@@ -618,6 +627,7 @@ async function dailyRoundTrip(
     reconciliation: { approved: true, from: now, until: deadline },
   });
   const { b, ports, dot, advance } = env;
+  let slowChild = false;
   let connected = false,
     permit = false,
     children = 0,
@@ -640,7 +650,10 @@ async function dailyRoundTrip(
       children++;
       return {
         pid: 123,
-        alive: () => true,
+        alive: () => {
+          if (slowChild) advance(1);
+          return true;
+        },
         ready: async () => connected,
         stop: async () => {
           stops++;
@@ -675,13 +688,29 @@ async function dailyRoundTrip(
   const early = ["key", "approval"].map((kind) => ({ kind, deadline, lead: 86400000 }));
   assert.deepEqual(await warnings(first), early);
   await first.admin("arm");
-  await dot("events/subscribe", { ...sub(), arguments: { context_ref: sample.context } });
+  await dot("events/subscribe", {
+    ...sub(),
+    ...(handshake === "expiry" ? { ttlMs: 90000 } : {}),
+    arguments: { context_ref: sample.context },
+  });
   await first.admin("attach", { saved: true });
   await first.admin("reserve", { kind: "manual", id: "first" });
   await first.close();
   assert.equal(stops, 1);
   assert.equal(permit, true);
   advance(61000);
+  if (handshake === "expiry") {
+    const resumed = await startDirect("--serve-b", daily);
+    assert.ok(resumed);
+    t.after(() => resumed.close());
+    const { request, handle, output } = startupClient(env);
+    const ping = await handle(request("ping"));
+    assert.equal(ping.status, 200);
+    advance(28999);
+    slowChild = true;
+    await output(ping, 503);
+    return;
+  }
   if (damage) {
     const sql = new DatabaseSync(b.file);
     sql.exec(damage);
