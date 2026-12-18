@@ -1,41 +1,39 @@
 package spec
 
-// 計画（Issue）。型 specdock/v1。
-// 作業しながら、手順の追加、変更、status の更新を、このファイルに直接書く。
-
-// 目標（任意）。
-// goal: "..."
-
-// 実装の手順。番号（S-01、…）をキーにし、番号の順に並べる。
-// title と realizes（満たす要件・失敗の条件の番号）が必須。
-// status は todo（既定）、doing、done、dropped。after は先に済ませる手順の番号。
-// 1手順を1行に書き、status は title と realizes のすぐ後に置く。status の位置がそろうので一括で書き換えやすく、
-// 同じ手順に status を2つ書く誤りも防げる（同じ値の2つは CUE が黙ってまとめ、違う値なら誤りになる）。
-// すべての要件に、それを満たす手順が要る（dropped の手順は数えない）。
-// strict 以上では、dropped でない手順のすべてが、いずれかの番号に結び付く。
+goal: "依頼元の固定会話で、質問の保存、実行、取得、表示と再開を一続きに検証する。照会の失敗に耐えることを先に確かめ、普段の返信を簡単にする。"
+phase_a_base: "6ffcf562c5374c7aea8290a3be44485b73edd1b7"
+// ## 実装step
 steps: {
-	// "S-01": {title: "〜を作る", realizes: ["R-01"], status: "todo", after: ["..."], session: "impl"}
+	"S-01": {title: "一件の保存から表示まで同じキーで追える", realizes: ["R-08","F-02"], status: "todo", session: "impl", text: "AC16・17、D-10。T-01 で質問の照会失敗を先に再現。新規 b の台帳、照会と匿名の遷移記録で未確認段を特定でき、読取だけで件数不変なら完了。", check: "npm run focus -- test/receipt.test.ts test/receipt-b.test.ts"}
+	"S-02": {title: "業務を止めても安全な範囲で照合できる", realizes: ["R-08","R-02","F-01","F-02","F-03"], status: "todo", after: ["S-01"], session: "impl", text: "AC4・17、D-09・10。T-02 の HTTP 応答直前と停止後の管理照会を確認。照会専用と完全閉鎖の分岐が成立し、送信も権限復活もなければ完了。", check: "npm run focus -- test/receipt-b.test.ts test/p0.test.ts test/drain.test.ts"}
+	"S-03": {title: "無害な更新を許し、実行先の変化を拒否する", realizes: ["R-02","F-01","F-02"], status: "todo", after: ["S-02"], session: "impl", text: "AC3・4、D-02。T-03 で show の前後と予約内の呼出履歴を比較。二件目まで正しい先にだけ届き、危険な差で後続作用ゼロなら完了。", check: "npm run focus -- test/automation-b.test.ts test/delivery-b.test.ts test/p0.test.ts"}
+	"S-04": {title: "互換性を起動前に読み取りだけで判定する", realizes: ["R-01","R-02","F-01"], status: "todo", after: ["S-03"], session: "impl", text: "AC1〜4、D-01・02。新旧の設定と無効の見本を整備。T-04 の fake CLI、listen、台帳生成回数と旧撤収を確認。未知の互換版を通し、欠損時に作用ゼロなら完了。", check: "npm run focus -- test/preflight.test.ts test/automation-b.test.ts test/drain.test.ts"}
+	"S-05": {title: "固定会話が直接送受信する", realizes: ["R-03","R-02","F-01","F-02"], status: "todo", after: ["S-04"], session: "impl", text: "AC4〜6、D-03。送信意図の登録、受け手 CLI と口を T-05 で通す。外部文・別会話・旧 bridge による作用ゼロ、同じ依頼元の一件だけが通れば完了。", check: "npm run focus -- test/receiver.test.ts test/bridge.test.ts test/p0.test.ts"}
+	"S-06": {title: "同じ run の実表示だけを自動記録する", realizes: ["R-04","R-08","R-02","F-02"], status: "todo", after: ["S-05"], session: "impl", text: "AC4・7・8・16・17、D-04・10。T-06 で履歴・会話の二つと受信証拠を照合。管理入力なしで質問の控えに display が一度付き、欠落時は必ず有限停止なら完了。", check: "npm run focus -- test/automation-b.test.ts test/receiver.test.ts test/receipt-b.test.ts test/p0.test.ts"}
+	"S-07": {title: "試験の順序を保ち、普段は直列で二件扱える", realizes: ["R-03","R-05","R-07","F-01","F-02"], status: "todo", after: ["S-06"], session: "impl", text: "AC5・9・14、D-05・08。T-07 で ledger・case・monitor の状態と親を照合。試験の不正な順序を拒み、普段の前件から後件へ権限が混ざらなければ完了。", check: "npm run focus -- test/case-b.test.ts test/task.test.ts test/reply.test.ts test/daily.test.ts"}
+	"S-08": {title: "依頼の参照一つで返信し、失った応答を照会する", realizes: ["R-09","R-08","R-03","F-01","F-02"], status: "todo", after: ["S-07"], session: "impl", text: "AC16〜19、D-11。T-08 の MCP 公開スキーマから DB の一意性まで確認。処理権の再照会・再開、同文の次投稿と重複の区別、旧方式の回帰が全て合えば完了。", check: "npm run focus -- test/mcp.test.ts test/daily.test.ts test/receipt-b.test.ts test/post.test.ts"}
+	"S-09": {title: "失効・撤回と上限を越えずに運転する", realizes: ["R-05","R-02","R-07","F-03"], status: "todo", after: ["S-08"], session: "impl", text: "AC4・9・10・13、D-05・06・08。T-09 の仮想時計で両 profile の購読、起動枠、期限、費用を確認。更新中の旧許可と超過後の作用ゼロなら完了。", check: "npm run focus -- test/budget.test.ts test/subscription-b.test.ts test/delivery-b.test.ts test/daily.test.ts"}
+	"S-10": {title: "常駐を一組に保ち、待機から復帰する", realizes: ["R-05","R-01","R-08","F-01","F-02","F-03"], status: "todo", after: ["S-09"], session: "impl", text: "AC2・9・10・17、D-06・09。監督・管理口・無効の登録見本と所有確認を実装。T-10 のプロセス境界の fake と実 SQLite の再開で一組・累計維持・停止優先・不明の隔離を確かめて完了。登録はしない。", check: "npm run focus -- test/resident.test.ts test/drain.test.ts test/admin.test.ts test/start.test.ts"}
+	"S-11": {title: "両経路を結合し、誤配と再送を検出できる", realizes: ["R-01","R-02","R-03","R-04","R-05","R-07","R-08","R-09","F-01","F-02","F-03","F-04"], status: "todo", after: ["S-10"], session: "impl", text: "AC1〜10・13〜19、T-11。担当 impl が新入口を結線し、依頼から成果、停止、照合までを合成で通す。全検査に成功し、外部作用、二重送信、秘密混入ゼロで guide に渡す。", check: "npm run focus -- test/p0.test.ts test/roundtrip.test.ts test/daily.test.ts test/resident.test.ts と gates.test_commands"}
+	"S-12": {title: "一人で扱う手順と本人用一枚を完成する", realizes: ["R-06","R-05","R-07","R-08","R-09","F-01","F-02","F-03","F-04"], status: "todo", after: ["S-11"], session: "guide", text: "AC9〜19、D-07〜11。二文書と A0〜A3、承認表、残時間・累計表、登録解除・状態照会例を作る。T-12 の机上照合で実装の引数・形・失敗分岐との不一致がなく、本人への転記作業ゼロなら完了。", check: "git diff --check と手順書の全分岐を合成値で読み合わせ"}
+	"S-13": {title: "実操作の前に予行と個別承認を確定する", realizes: ["R-06","R-07","F-01","F-03","F-04"], status: "todo", after: ["S-12"], session: "trial", text: "AC11〜13、T-13。gates.before_real と D-07・08 の承認表を照合。常駐登録、新鍵、費用は各操作の前に目的と必要性を CTO へ一行で送り本人の個別承認を得る。試験と常設を別判定。実操作なしで実施可否が記録できれば完了。不足なら実行せず S-15 へ。", check: "git rev-parse HEAD、git status --short、gates.test_commands と合成予行表"}
+	"S-14": {title: "承認対象だけで質問から成果まで一度通す", realizes: ["R-07","R-03","R-04","R-08","F-01","F-02","F-03","F-04"], status: "todo", after: ["S-13"], session: "trial", text: "AC5〜8・13・14・16・17。承認後だけ。担当自身が D-07 の準備から D-08 を実施し、T-14 の時刻と証拠で判定。成功・異常を問わず直ちに S-15。中止や証拠欠落は追試で埋めない。", check: "手順書の --preflight、--check-b、status、arm、attach、get_receipt、usage と会話・実行履歴の照合"}
+	"S-15": {title: "新規作用を止め、保全・撤収と判定を引き渡す", realizes: ["R-05","R-06","R-07","R-08","F-02","F-03","F-04"], status: "todo", after: ["S-13"], session: "trial", text: "AC9〜17。最初の実操作以降は中止時にも最優先で D-09 と T-15 を実行。未着手なら未実施理由だけを記録。未解消は遮断を保ち担当・期限を付けて引継ぎ、解消まで撤収完了にしない。", check: "手順書の drain・stop・--inspect・jobs・notices・receipt と許可時だけ withdraw、公開前の匿名化検査"}
 }
-
-// テスト。番号（T-01、…）をキーにする。title と verifies（確かめる要件・失敗の条件の番号）が必須。
-// standard 以上では、すべての要件に、strict 以上では、すべての失敗の条件に、確かめるテストが要る。
 tests: {
-	// "T-01": {title: "〜を確かめる", verifies: ["R-01"]}
+	"T-01": {title: "通知 ID→一覧→依頼取得→質問。投稿応答喪失、照会だけ失敗、受付だけ、取得済み、表示済みを両キーで照合し、発言・予約・作用が各一件、異なる意図は衝突。", verifies: ["R-08","F-02"]}
+	"T-02": {title: "照会前・途中・書出し直前の停止、照会専用119秒と120秒、早い失効、別主体と旧世代、再起動後を区別。通常は同じ状態、照会専用は本人分だけ、完全停止後は管理の証拠だけ。", verifies: ["R-08","R-02","F-01","F-02","F-03"]}
+	"T-03": {title: "実行記録後と題変更後の二通目は成功。安全欄を一つずつ欠落・変形し、未知欄、型違い、Home 代替、所有者変更、停止と更新の割込みで追加作用ゼロ。", verifies: ["R-02","F-01","F-02"]}
+	"T-04": {title: "異版互換、同版非互換、各 help・引数・JSON 欠損、空履歴、重複、別 runtime、時間切れ、出力過大。起動検査は読取命令だけ。旧版設定から新規起動ゼロ、旧 inspect は所有確認を保つ。", verifies: ["R-01","R-02","F-01"]}
+	"T-05": {title: "別会話、自己申告だけ、署名差、再利用、未許可・差替え、停止後で本文と投稿ゼロ。外部文の偽の指示・リンク・閉じ囲み・偽の回答や認証情報・制御文字を通し、固定引数、引用の復元、道具と送信履歴に意図外の作用がないことを検査。", verifies: ["R-03","R-02","F-01","F-02"]}
+	"T-06": {title: "準備中から completed、早着、別 run の fetch、共有ターン、短縮・別本文・同文の過去表示、自己申告、重複 tick、期限境界。正しい二記録だけで display 一件、照会で再実行しない。", verifies: ["R-04","R-08","R-02","F-02"]}
+	"T-07": {title: "試験の Q の種別・親、補足、待機、300秒前後、唯一の回答と再開。普段は質問なしと複数の逐次質問、完了前の二件目拒否、完了後の別件、旧参照の流入ゼロ。", verifies: ["R-03","R-05","R-07","F-01","F-02"]}
+	"T-08": {title: "実際の tools/list の形で参照一つの着手・質問・回答取得・再開・成果。補完欄、同文別投稿、競合、ロールバック、応答喪失、再照会、権限失効・方式混在・別世代・別側、旧入力の維持を確認。", verifies: ["R-09","R-08","R-03","F-01","F-02"]}
+	"T-09": {title: "発見・購読・更新中・解除・失効、通知再試行の各枠、19〜21回、費用と時計、期限の直前・等号・直後、短命鍵、撤回の競合を検査。", verifies: ["R-05","R-02","R-07","F-03"]}
+	"T-10": {title: "同時起動、孤児、標準入力終了、ログイン、client 不通・復帰・連続失敗、runtime の交代、WAL、所有や設定の差、停止印、途中の再起動。待機中だけ復帰し累計と期限は不変。", verifies: ["R-05","R-01","R-08","F-01","F-02","F-03"]}
+	"T-11": {title: "両 profile の構成入口から模擬 Transport・CLI・SQLite まで。質問時の時刻差と照会失敗を同時に通し、二重起動なしで元会話に成果一件。途中撤回、外部文、署名不一致、期限切れでも誤表示・漏えい・復帰ゼロ。", verifies: ["R-01","R-02","R-03","R-04","R-05","R-07","R-08","R-09","F-01","F-02","F-03","F-04"]}
+	"T-12": {title: "担当が A0〜A3 を合成置換し、宛先・種類・親・期限、購読優先、再発見、鍵交換、照会と表示、常駐の登録・解除、本人一枚との整合を机上確認。", verifies: ["R-06","R-05","R-07","R-08","R-09","F-01","F-02","F-03","F-04"]}
+	"T-13": {title: "承認なし、先行9回の継続、期限表示なし、短い鍵、時計差・残時間の等号、撤収枠不足の模擬で実操作なし。使用可能な資源だけを記録する。", verifies: ["R-06","R-07","F-01","F-03","F-04"]}
+	"T-14": {title: "許可済み一試行の Q を保存から自動表示まで同じ ID で追い、未回答維持と回答後の再開・採点を照合。誤答・証拠不足・書込確認ありは別判定。", verifies: ["R-07","R-03","R-04","R-08","F-01","F-02","F-03","F-04"]}
+	"T-15": {title: "未着手、準備中止、通常終了、緊急停止、未解決を分けて未送信と保全、失効、再起動なし、全資源の撤収可否を確認。異常は合成例と実際に起きた分だけ。", verifies: ["R-05","R-06","R-07","R-08","F-02","F-03","F-04"]}
 }
-
-// 検証のしかた、戻し方、終わりの条件（任意）。critical では、手順があれば rollback が要る。
-// verification: "..."
-// rollback:     "..."
-// exit:         "..."
-
-// 実行の割り当て（任意）。手順の session は、実装のセッション（impl）を指す。
-// セッションのモデルと推論は起動のときに決まるので、計画で選べるのは、計画の後に起動するセッション（実装担当）の値。
-// 計画を書いたセッション（spec）の値は、事実として記録する。
-// レビューの after は、どの手順の後かを指す。モデルと推論の名前は、どんな文字列でもよい。
-// execution: {
-// 	sessions: {
-// 		spec: {task: "仕様化（起動した側が選んだ値の記録）", model: "...", effort: "...", rationale: "<起動した側と根拠>"}
-// 		impl: {task: "実装", model: "...", effort: "...", rationale: "..."}
-// 	}
-// 	reviews: code: {role: "コードのレビュー", after: "S-01", model: "...", effort: "..."}
-// }
