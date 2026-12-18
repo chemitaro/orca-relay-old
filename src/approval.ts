@@ -143,7 +143,7 @@ function stopped(e: Entry, alive: (pid: number) => boolean, transfer: boolean) {
             hash(id),
         );
       }
-      verifyHistory(sql);
+      verifyHistory(sql, c);
       if (transfer) {
         check(idle(sql, true));
         const u = sql

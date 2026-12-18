@@ -280,6 +280,9 @@ function generations(t: import("node:test").TestContext) {
     };
     return {
       root,
+      files,
+      control,
+      path,
       open,
       stop(at = now, alive = (_pid: number) => false, interrupt = false) {
         const approval = approvalLock("trial", { home, sync: () => {} });
@@ -561,10 +564,10 @@ test("offline stop checks absence and time, then prevents restart even for unuse
     const at = late ? Math.max(first.c.keyUntil, first.c.approvalUntil, first.c.end) + 1 : now;
     assert.equal(first.stop(at), "stopped");
     assert.equal(first.stop(at), "stopped");
-    assert.throws(() => first.open(false));
+    assert.throws(() => first.open(false, at));
     authorize();
-    if (late) assert.throws(() => next.open(true));
-    else next.open(true);
+    if (late) assert.throws(() => next.open(true, at));
+    else next.open(true, at);
   }
 });
 
@@ -582,16 +585,56 @@ test("offline stop preserves an interrupted revocation and rejects a prior trans
   assert.throws(() => other.first.stop());
 });
 
-test("expired subscription and pending jobs are isolated without deleting the history", (t) => {
-  const { first, next, authorize } = generations(t);
+import { TrialSubscriptions } from "../src/webhook.ts";
+import { sub, transport } from "./hooks.ts";
+
+async function subscribed(first: ReturnType<typeof generations>["first"], ttlMs = 10) {
   first.open(true);
   const app = first.open(false);
   assert.ok(app);
-  const sql = app.db.sql;
-  sql.prepare("INSERT INTO reservations VALUES('check','challenge',?)").run(now);
-  sql
-    .prepare("INSERT INTO subscriptions VALUES('sub',1,'life',?,?, 'sealed','active')")
-    .run(now + 10, JSON.stringify(app.db.current()));
+  const { net, calls } = transport();
+  const h = new TrialSubscriptions(app.db, Buffer.from(first.files.read("seal"), "base64"), net);
+  h.onChallenge = (id) => {
+    app.db.sql.prepare("INSERT INTO reservations VALUES(?,'challenge',?)").run(id, now);
+  };
+  h.arm();
+  await h.subscribe({ ...sub(), arguments: { context_ref: first.c.context }, ttlMs });
+  assert.ok(h.active());
+  return { ...app, calls };
+}
+
+for (const damage of [
+  "life=NULL",
+  "life=''",
+  "life='aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'",
+  "until=until+1",
+  "binding='{}'",
+  "id=NULL",
+  "box='sealed'",
+  "revision=1.5",
+  "until=0",
+])
+  test("broken subscription is preserved before resume and stop: " + damage, async (t) => {
+    const { first } = generations(t);
+    const { db } = await subscribed(first);
+    db.sql.exec("UPDATE subscriptions SET " + damage);
+    const before = db.sql.prepare("SELECT * FROM subscriptions").get();
+    db.close();
+    assert.throws(() => first.open(false));
+    assert.throws(() => first.stop());
+    assert.ok(first.control.allowed());
+    const saved = new DatabaseSync(first.path);
+    try {
+      assert.deepEqual(saved.prepare("SELECT * FROM subscriptions").get(), before);
+      assert.equal(saved.prepare("SELECT stopped FROM resident").get()?.stopped, 0);
+    } finally {
+      saved.close();
+    }
+  });
+
+test("expired subscription and pending jobs are isolated without deleting the history", async (t) => {
+  const { first, next, authorize } = generations(t);
+  const app = await subscribed(first);
   const saved = app.db.post("orca", { ...msg, context_ref: first.c.context, kind: "request" });
   app.db.close();
   assert.equal(first.stop(now + 10), "stopped");
@@ -606,24 +649,97 @@ test("expired subscription and pending jobs are isolated without deleting the hi
   } finally {
     db.close();
   }
-  assert.throws(() => first.open(false));
+  assert.throws(() => first.open(false, now + 10));
   authorize();
-  assert.throws(() => next.open(true));
+  assert.throws(() => next.open(true, now + 10));
 });
 
-test("idle subscription expiry refuses recovery, then offline stop permits approved replacement", (t) => {
+test("idle subscription expiry refuses recovery, then offline stop permits approved replacement", async (t) => {
   const { first, next, authorize } = generations(t);
-  first.open(true);
-  const app = first.open(false);
-  assert.ok(app);
-  const sql = app.db.sql;
-  sql.prepare("INSERT INTO reservations VALUES('check','challenge',?)").run(now);
-  sql
-    .prepare("INSERT INTO subscriptions VALUES('sub',1,'life',?,?, 'sealed','active')")
-    .run(now + 10, JSON.stringify(app.db.current()));
+  const app = await subscribed(first);
   app.db.close();
   assert.throws(() => first.open(false, now + 10));
   assert.equal(first.stop(now + 10), "stopped");
   authorize();
   next.open(true, now + 10);
+});
+
+import { startDirect } from "../src/direct.ts";
+import { compatible } from "./preflight.test.ts";
+
+test("idle runtime replacement closes business before confirmed stop and approved transfer", async (t) => {
+  const { first, next, authorize, home } = generations(t);
+  const { db } = await subscribed(first, 3600000);
+  db.close();
+  const approval = approvalLock("trial", { home, sync: () => {} });
+  const effects: string[] = [];
+  try {
+    await assert.rejects(
+      startDirect("--serve-b", {
+        control: { ...first.control, approval },
+        alive: () => false,
+        files: first.files,
+        file: first.path,
+        now: () => now + 1,
+        mono: () => 0,
+        execute: async (args) => compatible(args).replace('"runtime"', '"other"'),
+        listen: async () => {
+          effects.push("listen");
+          throw Error("listen");
+        },
+        launch: async () => {
+          effects.push("launch");
+          throw Error("launch");
+        },
+        network: transport().net,
+      }),
+      { message: "incompatible", report: { check: "automations show", reason: "runtime" } },
+    );
+  } finally {
+    approval.close();
+  }
+  assert.deepEqual(effects, []);
+  assert.equal(first.control.allowed(), false);
+  assert.equal(first.stop(now + 2), "stopped");
+  assert.throws(() => first.open(false, now + 3));
+  authorize();
+  next.open(true, now + 4);
+});
+
+for (const limit of ["subscription", "due", "end"] as const)
+  for (const offset of [-1, 0, 1])
+    test(`offline stop and transfer at ${limit} ${offset}`, async (t) => {
+      const { first, next, authorize } = generations(t);
+      const { db, calls } = await subscribed(first);
+      db.close();
+      const at = (limit === "subscription" ? now + 10 : first.c[limit]) + offset;
+      assert.equal(first.stop(at), "stopped");
+      assert.equal(first.stop(at), "stopped");
+      assert.equal(first.control.allowed(), false);
+      const saved = new DatabaseSync(first.path);
+      try {
+        assert.equal(saved.prepare("SELECT stopped FROM resident").get()?.stopped, 1);
+        assert.equal(saved.prepare("SELECT state FROM subscriptions").get()?.state, "off");
+        assert.equal(saved.prepare("SELECT count(*) n FROM reservations").get()?.n, 1);
+      } finally {
+        saved.close();
+      }
+      assert.throws(() => first.open(false, at));
+      assert.equal(calls.length, 1);
+      authorize();
+      if (at < first.c.due) next.open(true, at);
+      else assert.throws(() => next.open(true, at));
+    });
+
+test("failed permit write still blocks resident restart", (t) => {
+  const { first } = generations(t);
+  first.open(true);
+  first.control.disable = () => {
+    throw Error("interrupted");
+  };
+  const app = first.open(false);
+  assert.ok(app);
+  assert.throws(() => app.state.stop(), /interrupted/);
+  app.db.close();
+  assert.throws(() => first.open(false));
 });

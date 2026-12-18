@@ -6,10 +6,11 @@ import { ensureDisplays } from "./display.ts";
 import { check, type Ledger } from "./ledger.ts";
 import type { Config } from "./limits.ts";
 import { ensureNotices } from "./monitor.ts";
+import { registration } from "./p0.ts";
 import { ensureTransitions } from "./receipt.ts";
 import { ensureReferences } from "./references.ts";
 import { ensurePermissions } from "./sender.ts";
-import { ensureEvents, ensureSubscriptions } from "./webhook.ts";
+import { ensureEvents, ensureSubscriptions, openSubscription } from "./webhook.ts";
 
 type Control = {
   approval?: ReturnType<typeof approvalLock>;
@@ -38,7 +39,7 @@ export function idle(sql: DatabaseSync, transfer = false) {
     )
   );
 }
-export function verifyHistory(sql: DatabaseSync) {
+export function verifyHistory(sql: DatabaseSync, c: Config, seal?: string) {
   for (const name of [
     "tasks",
     "jobs",
@@ -78,10 +79,34 @@ export function verifyHistory(sql: DatabaseSync) {
     check(
       ["active", "checking", "off"].includes(String(row.state)) &&
         typeof row.revision === "number" &&
+        Number.isSafeInteger(row.revision) &&
         row.revision >= 1 &&
-        typeof row.until === "number",
+        typeof row.until === "number" &&
+        Number.isSafeInteger(row.until) &&
+        row.until > c.preparation &&
+        row.until <= c.end &&
+        typeof row.id === "string" &&
+        /^[0-9a-f]{64}$/.test(row.id) &&
+        typeof row.life === "string" &&
+        /^[A-Za-z0-9_-]{32}$/.test(row.life) &&
+        row.binding === JSON.stringify(registration(c)),
     );
-    if (row.state === "active") check(challenged && row.box);
+    if (row.state === "active") {
+      check(challenged && typeof row.box === "string" && row.box);
+      if (seal)
+        openSubscription(
+          {
+            id: row.id,
+            revision: row.revision,
+            box: row.box,
+            life: row.life,
+            until: row.until,
+            binding: row.binding,
+          },
+          Buffer.from(seal, "base64"),
+          true,
+        );
+    } else check(row.box === "");
   }
 }
 export function verifyResident(
@@ -90,8 +115,9 @@ export function verifyResident(
   control: Control,
   now: number,
   alive: Alive,
+  seal?: string,
 ) {
-  verifyHistory(sql);
+  verifyHistory(sql, c, seal);
   check(!sql.prepare("SELECT 1 FROM subscriptions WHERE until<=?").get(now));
   const row = sql.prepare("SELECT * FROM resident WHERE singleton=1").get();
   const usage = sql.prepare("SELECT * FROM usage WHERE approval=?").get(c.approval);
@@ -121,6 +147,11 @@ export function verifyResident(
         Number(sql.prepare("SELECT count(*) n FROM reservations WHERE kind!='challenge'").get()?.n),
   );
   return row;
+}
+function isolateStopped(sql: DatabaseSync) {
+  sql.exec(
+    "UPDATE jobs SET state='held',reason='stopped' WHERE state IN ('queued','sending');UPDATE subscriptions SET state='off',box='',revision=revision+1 WHERE state!='off'",
+  );
 }
 export function residentState(db: Ledger, c: Config, control: Control, init = false) {
   const { sql } = db;
@@ -182,13 +213,23 @@ export function residentState(db: Ledger, c: Config, control: Control, init = fa
     try {
       if (control.resources) verifyOriginal(sql, control.resources, "operation.json");
       control.disable();
-      if (control.resources) {
-        const id = control.resources("operation.json");
-        check(id);
-        sql.prepare("UPDATE originals SET fingerprint=? WHERE name='operation.json'").run(hash(id));
-      }
-    } finally {
-      check(sql.prepare("UPDATE resident SET stopped=1 WHERE epoch=?").run(epoch).changes === 1);
+      db.tx(() => {
+        if (control.resources) {
+          const id = control.resources("operation.json");
+          check(id);
+          check(
+            sql
+              .prepare("UPDATE originals SET fingerprint=? WHERE name='operation.json'")
+              .run(hash(id)).changes === 1,
+          );
+        }
+        check(sql.prepare("UPDATE resident SET stopped=1 WHERE epoch=?").run(epoch).changes === 1);
+        isolateStopped(sql);
+      });
+    } catch (error) {
+      // Even when revocation fails, never permit a clean idle restart.
+      sql.prepare("UPDATE resident SET stopped=1 WHERE epoch=?").run(epoch);
+      throw error;
     }
     draining = drain;
   }
@@ -376,7 +417,7 @@ export function openResident(
     (sql) => {
       const owner = verifyOwner(sql, raw, alive, (name) => initial.get(name));
       control.approval?.current(dirname(resolve(path)), sql);
-      verifyResident(sql, c, control, now(), alive);
+      verifyResident(sql, c, control, now(), alive, trial.seal);
       for (const name of ["receiver", "forwarder", "bot", "seal", "attach.json"])
         verifyOriginal(sql, identity, name);
       if (control.resources)
@@ -431,7 +472,7 @@ export function stopResident(
   function validate(sql: DatabaseSync, stopped: boolean) {
     control.approval.current(root, sql);
     const absent = verifyOwner(sql, raw, alive, (name) => initial.get(name));
-    verifyHistory(sql);
+    verifyHistory(sql, c, files.read(c.seal));
     check(
       sql.prepare("PRAGMA quick_check").get()?.quick_check === "ok" &&
         !sql.prepare("PRAGMA foreign_key_check").get(),
@@ -541,9 +582,7 @@ export function stopResident(
             .run(last, epoch).changes === 1,
       );
       sql.prepare("UPDATE usage SET last=? WHERE approval=?").run(last, c.approval);
-      sql.exec(
-        "UPDATE jobs SET state='held',reason='stopped' WHERE state IN ('queued','sending');UPDATE subscriptions SET state='off',box='',revision=revision+1 WHERE state!='off'",
-      );
+      isolateStopped(sql);
       validate(sql, true);
       same();
       sql.prepare("UPDATE resident SET last=?").run(last);

@@ -3,7 +3,11 @@ import { lstatSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import test, { type TestContext } from "node:test";
 import { localHost } from "../src/bridge.ts";
 import { startDirect } from "../src/direct.ts";
+import { recover, verifyOwner } from "../src/drain.ts";
+import { Ledger } from "../src/ledger.ts";
 import { asRequest, sendResponse } from "../src/main.ts";
+import { registration } from "../src/p0.ts";
+import { databaseFiles } from "../src/trial.ts";
 import { sub, transport, unsub } from "./hooks.ts";
 import { compatible } from "./preflight.test.ts";
 import { directFiles, now, sample } from "./trial.ts";
@@ -54,7 +58,7 @@ function setup(t: TestContext, profile = "trial", patch = {}) {
     },
   };
   let drop = false;
-  async function dot(method: string, params: unknown = {}) {
+  async function dot(method: string, params: unknown = {}, delay?: number) {
     const host = localHost(sample.dotPort),
       handle = ports.get(sample.dotPort);
     assert.ok(handle);
@@ -68,6 +72,16 @@ function setup(t: TestContext, profile = "trial", patch = {}) {
       body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
     });
     const response = await handle(req);
+    if (delay !== undefined) {
+      assert.equal(response.status, 200);
+      let output: number[] = [];
+      const writing = sendResponse(response, (status, _, bytes) => {
+        output = [status, bytes.length];
+      });
+      ms += delay;
+      await writing;
+      return output;
+    }
     if (drop) {
       drop = false;
       disconnected(req);
@@ -331,7 +345,18 @@ for (const damage of [
     dailyRoundTrip(t, false, false, damage),
   );
 
-async function dailyRoundTrip(t: TestContext, automatic: boolean, expire = false, damage = "") {
+for (const kind of ["note", "answer"])
+  for (const offset of [-1, 0, 1])
+    test(`daily get_message at claim expiry ${kind} ${offset}`, (t) =>
+      dailyRoundTrip(t, false, false, "", { kind, offset }));
+
+async function dailyRoundTrip(
+  t: TestContext,
+  automatic: boolean,
+  expire = false,
+  damage = "",
+  boundary?: { kind: string; offset: number },
+) {
   const deadline = now + 6600000;
   const env = setup(t, "daily", {
     due: now + 3300000,
@@ -409,6 +434,33 @@ async function dailyRoundTrip(t: TestContext, automatic: boolean, expire = false
     assert.equal(ports.size, 0);
     return;
   }
+  if (!automatic && !expire && !boundary) {
+    const raw = b.files.read("trial.json");
+    const initial = new Map(databaseFiles.map((name) => [name, b.files.identity(name)]));
+    const db = new Ledger(
+      b.file,
+      () => registration(JSON.parse(raw)),
+      b.now,
+      (sql) => verifyOwner(sql, raw, daily.alive, (name) => initial.get(name)),
+      { raw },
+      "daily",
+    );
+    const inspection = recover(
+      db,
+      raw,
+      daily.alive,
+      () => assert.fail("withdraw"),
+      b.files.identity,
+    );
+    try {
+      assert.deepEqual(inspection.jobs(), []);
+      assert.equal(permit, true);
+      assert.equal(children, 1);
+      assert.equal(ports.size, 0);
+    } finally {
+      inspection.stop();
+    }
+  }
   const app = await open();
   await app.tick();
   assert.equal(ports.size, 2);
@@ -417,6 +469,7 @@ async function dailyRoundTrip(t: TestContext, automatic: boolean, expire = false
   const chat = conversation({ ...env, b: daily });
   const request = await chat.send(app, "Dot 依頼", "計算", "daily", true);
   const claim = await chat.tool("claim_task", { request_ref: request.reply_via.request_ref });
+  const expires = b.now() + 1800000;
   if (expire) {
     advance(1799999);
     await app.tick();
@@ -462,6 +515,21 @@ async function dailyRoundTrip(t: TestContext, automatic: boolean, expire = false
     assert.equal(note.in_reply_to, question.message_id);
     const answer = await chat.send(app, "Dot 回答", "回答" + n, "answer-" + n, true);
     assert.equal(answer.in_reply_to, question.message_id);
+    if (boundary) {
+      advance(expires - 2 - b.now());
+      await app.tick();
+      const message_id = boundary.kind === "note" ? note.message_id : answer.message_id;
+      const output = await dot(
+        "tools/call",
+        { name: "get_message", arguments: { message_id } },
+        expires + boundary.offset - b.now(),
+      );
+      if (boundary.offset < 0) {
+        assert.equal(output[0], 200);
+        assert.ok(output[1] > 0);
+      } else assert.deepEqual(output, [503, 0]);
+      return;
+    }
     env.lose();
     const receipt = () => chat.tool("get_receipt", { request_ref: next });
     await assert.rejects(receipt(), /lost response/);

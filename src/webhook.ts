@@ -106,6 +106,28 @@ type Row = {
   box: string;
   state: string;
 };
+type SubscriptionFields = Omit<Row, "state" | "box">;
+function associatedData(row: SubscriptionFields, daily: boolean) {
+  return Buffer.from(
+    JSON.stringify(
+      daily ? [row.id, row.revision, row.life, row.until, row.binding] : [row.id, row.revision],
+    ),
+  );
+}
+export function openSubscription(
+  row: SubscriptionFields & { box: string },
+  key: Buffer,
+  daily: boolean,
+): Data {
+  const buf = Buffer.from(row.box, "base64"),
+    cipher = createDecipheriv("aes-256-gcm", key, buf.subarray(0, 12));
+  cipher.setAAD(associatedData(row, daily));
+  cipher.setAuthTag(buf.subarray(-16));
+  return JSON.parse(
+    Buffer.concat([cipher.update(buf.subarray(12, -16)), cipher.final()]).toString(),
+  );
+}
+
 export class Subscriptions {
   db: Ledger;
   key: Buffer;
@@ -145,7 +167,7 @@ export class Subscriptions {
   seal(row: Row, data: Data) {
     const nonce = randomBytes(12),
       cipher = createCipheriv("aes-256-gcm", this.key, nonce);
-    cipher.setAAD(Buffer.from(JSON.stringify([row.id, row.revision])));
+    cipher.setAAD(associatedData(row, this.db.profile === "daily"));
     return Buffer.concat([
       nonce,
       cipher.update(JSON.stringify(data)),
@@ -162,13 +184,7 @@ export class Subscriptions {
       this.disable(row);
       return;
     }
-    const buf = Buffer.from(row.box, "base64"),
-      cipher = createDecipheriv("aes-256-gcm", this.key, buf.subarray(0, 12));
-    cipher.setAAD(Buffer.from(JSON.stringify([row.id, row.revision])));
-    cipher.setAuthTag(buf.subarray(-16));
-    const data: Data = JSON.parse(
-      Buffer.concat([cipher.update(buf.subarray(12, -16)), cipher.final()]).toString(),
-    );
+    const data = openSubscription(row, this.key, this.db.profile === "daily");
     if (now >= data.rotation && data.secrets.length > 1) {
       data.secrets.length = 1;
       this.db.sql

@@ -423,6 +423,7 @@ export async function startDirect(mode: string, b: Boundary) {
         prior = h.row(),
         draining = life.state() === "drain";
       let receiptId: string | undefined,
+        fetchedId: string | undefined,
         subscription = false;
       function permitted() {
         if (closing || !ready()) return false;
@@ -431,6 +432,10 @@ export async function startDirect(mode: string, b: Boundary) {
         if (initial !== only() || (!initial && !active())) return false;
         if (subscription) return !!h.active();
         if (h.row()?.revision !== prior?.revision) return false;
+        if (fetchedId) {
+          const fetched = db.find("id=?", fetchedId);
+          return !!fetched && fetched.from === "orca" && db.valid(fetched) && !!h.active();
+        }
         if (!receiptId) return true;
         const msg = db.find("id=?", receiptId);
         return !!msg && msg.from === "dot" && db.valid(msg) && !!h.active();
@@ -480,6 +485,8 @@ export async function startDirect(mode: string, b: Boundary) {
             }
             const invoke = () => invokeTool(h, "dot", method, args, daily);
             const result = method === "events/list" ? invoke() : await business(invoke);
+            if (daily && method === "get_message")
+              fetchedId = (args as { message_id: string }).message_id;
             record.checked(method, "ok");
             return result;
           } catch (e) {
