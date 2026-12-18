@@ -371,11 +371,13 @@ Dot の画面で、許可済みの一操作に書込の確認が出たら、担�
    launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/<別名>.plist
    ```
 
-監督のプロセスは、中継の検査と Dot 側の準備のあとにだけ、固定した tunnel-client を一つ起動し、5秒ごとに生存と ready を確かめます。起動の猶予は60秒です。二重の常駐は、排他のポートと台帳の所有で後発が終わります。
+監督のプロセスは、中継の検査と Dot 側の準備のあとにだけ、固定した tunnel-client を一つ起動し、5秒ごとに生存と ready を確かめます。起動から60秒未満に最初の ready を確認する必要があります。二重の常駐は、排他のポートと台帳の所有で後発が終わります。
 
 ### 5-4. 初回の接続
 
-1. `status` を照会します（5-5）。`ready` が `true`、`reason` が `discovery` なら、4-3 の手順 3 と同じくプラグインの発見を確かめます。
+起動中は `status` の `ready` と `business` がともに `false`、`reason` が `client` です。転送元を認証した初期化と疎通確認だけが成功します。固定版の `server/discover` の 400 と GET の 405 は想定どおりです。
+
+1. `status` を照会します（5-5）。専用 client の `/readyz` は認証要求や時間切れでも 200 になり得ます。通常の ready 本文と polling を確認し、監督の `ready` が `true`、`reason` が `discovery` なら、4-3 の手順 3 と同じくプラグインの発見を確かめます。
 2. `arm`、`reserve manual`、普段用の A0（付録 A-6）を Dot に一度だけ送り、購読と `subscription_until` を確かめ、`attach` します。管理の入力は `--admin-b` の標準入力に1行ずつ書きます。
    ```sh
    printf '%s\n' '{"command":"arm"}' | node <中継>/src/main.ts --admin-b <専用ディレクトリ>/trial.json
