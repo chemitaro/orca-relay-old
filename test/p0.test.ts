@@ -49,6 +49,7 @@ async function setup(t: TestContext, reads = 0, timing = { end: sample.end, due:
               headersDistinct: Object.fromEntries([...r.headers].map(([k, v]) => [k, [v]])),
             },
             Buffer.from(await r.arrayBuffer()),
+            port,
           ),
         ),
       );
@@ -489,6 +490,7 @@ test("T-12 HTTP conversion refuses duplicate credentials", () => {
     asRequest(
       { url: "/mcp", method: "POST", headersDistinct: { "x-relay-forwarder": ["one", "two"] } },
       Buffer.alloc(0),
+      sample.dotPort,
     ),
   );
 });

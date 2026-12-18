@@ -12,6 +12,7 @@ import { network } from "./webhook.ts";
 export function asRequest(
   req: Pick<import("node:http").IncomingMessage, "headersDistinct" | "url" | "method">,
   bytes: Buffer,
+  port: number,
 ) {
   const headers = new Headers();
   for (const [k, v] of Object.entries(req.headersDistinct)) {
@@ -19,7 +20,7 @@ export function asRequest(
     headers.set(k, v[0]);
   }
   check(req.url?.startsWith("/") && !req.url.startsWith("//") && bytes.length <= 131072);
-  return new Request(`http://${[127, 0, 0, 1].join(".")}${req.url}`, {
+  return new Request(`http://${[127, 0, 0, 1].join(".")}:${port}${req.url}`, {
     headers,
     method: req.method,
     body: req.method === "POST" ? new Uint8Array(bytes) : undefined,
@@ -50,7 +51,7 @@ async function listen(port: number, handle: (request: Request) => Promise<Respon
         }
         chunks.push(chunk);
       }
-      const request = asRequest(req, Buffer.concat(chunks));
+      const request = asRequest(req, Buffer.concat(chunks), port);
       requests.set(request, res);
       res.once("close", () => disconnected(request));
       const response = await handle(request);

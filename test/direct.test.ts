@@ -3,6 +3,7 @@ import { lstatSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import test, { type TestContext } from "node:test";
 import { localHost } from "../src/bridge.ts";
 import { startDirect } from "../src/direct.ts";
+import { asRequest } from "../src/main.ts";
 import { sub, transport, unsub } from "./hooks.ts";
 import { compatible } from "./preflight.test.ts";
 import { directFiles, now, sample } from "./trial.ts";
@@ -33,7 +34,20 @@ function setup(t: TestContext, profile = "trial", patch = {}) {
     network: net,
     listen: async (port: number, handler: (r: Request) => Promise<Response>) => {
       assert.ok(!ports.has(port));
-      ports.set(port, handler);
+      ports.set(port, async (request) => {
+        const url = new URL(request.url);
+        return handler(
+          asRequest(
+            {
+              method: request.method,
+              url: url.pathname + url.search,
+              headersDistinct: Object.fromEntries([...request.headers].map(([k, v]) => [k, [v]])),
+            },
+            Buffer.from(await request.arrayBuffer()),
+            port,
+          ),
+        );
+      });
       return () => {
         ports.delete(port);
       };
