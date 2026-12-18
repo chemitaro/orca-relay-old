@@ -42,15 +42,15 @@ test("T-08 a lost claim and a lost post recover only the immediate successor", (
   directCases(db, "daily", () => true);
   const tools = dailyTools(db, Buffer.alloc(32, 3));
   const { message_id, task_ref } = db.post("orca", { ...msg, kind: "request" });
-  const first = tools.get({ message_id }).reply_via?.request_ref;
+  const first = tools.get({ message_id }).metadata.reply_via?.request_ref;
   assert.ok(first);
-  assert.equal(tools.get({ message_id }).reply_via?.request_ref, first);
+  assert.equal(tools.get({ message_id }).metadata.reply_via?.request_ref, first);
   const initial = tools.claim({ request_ref: first });
   assert.equal(initial.granted, true);
   const ref = initial.request_ref;
   assert.ok(ref);
   assert.equal(tools.claim({ request_ref: first }).request_ref, ref);
-  assert.equal(tools.get({ message_id }).reply_via?.request_ref, undefined);
+  assert.equal(tools.get({ message_id }).metadata.reply_via?.request_ref, undefined);
   assert.throws(() => tools.claim({ task_ref, message_id, processing_generation: 1 }));
   const post = { request_ref: ref, kind: "progress", text: "same" };
   db.reserve = () => {
@@ -91,7 +91,10 @@ test("T-08 a lost claim and a lost post recover only the immediate successor", (
   });
   const result = { request_ref: q.request_ref, kind: "result", text: "done" };
   assert.throws(() => tools.post(result));
+  assert.throws(() => tools.post({ ...result, kind: "progress" }));
   tools.get({ message_id: answer.message_id });
+  assert.throws(() => tools.post(result));
+  assert.throws(() => tools.post({ ...result, kind: "progress" }));
   assert.equal(tools.claim({ request_ref: q.request_ref }).state, "started");
   assert.equal(tools.post(result).request_ref, undefined);
   config.generation++;
@@ -179,4 +182,42 @@ test("daily task expiry excludes supplements and answers but keeps the request r
     assert.throws(() => db.get("dot", id));
   }
   assert.equal(db.get("dot", message_id).message_id, message_id);
+});
+
+test("T-07 rejected daily envelopes roll back fetch and first reference", (t) => {
+  const { db, clock } = fixture(t, "daily");
+  directCases(db, "daily", () => true);
+  const tools = dailyTools(db, Buffer.alloc(32, 1));
+  const { message_id } = db.post("orca", { ...msg, kind: "request" });
+  const original = db.find("id=?", message_id);
+  assert.ok(original);
+  for (const patch of [
+    { envelopeVersion: undefined },
+    { envelopeVersion: 1 },
+    { envelopeVersion: "2" },
+    { envelopeVersion: 3 },
+    { firstProgress: true },
+    { message_id: "z".repeat(32) },
+    { input: { ...original.input, kind: "question" } },
+    { input: { ...original.input, text: "a".repeat(8193) } },
+  ]) {
+    db.sql
+      .prepare("UPDATE messages SET data=? WHERE id=?")
+      .run(JSON.stringify({ ...original, ...patch }), message_id);
+    assert.throws(() => tools.get({ message_id }), /denied/);
+    for (const table of ["refs", "evidence"])
+      assert.equal(
+        db.sql
+          .prepare(`SELECT 1 FROM ${table} WHERE ${table === "refs" ? "1" : "kind='fetch'"}`)
+          .get(),
+        undefined,
+      );
+  }
+  db.sql.prepare("UPDATE messages SET data=? WHERE id=?").run(JSON.stringify(original), message_id);
+  const first = tools.get({ message_id });
+  clock.ms += 1000;
+  assert.deepEqual(tools.get({ message_id }), {
+    ...first,
+    metadata: { ...first.metadata, now_jst: "1970-01-01 09:00:02 JST" },
+  });
 });

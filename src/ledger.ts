@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
+import { type EnvelopeFields, envelope, estimateTime } from "./envelope.ts";
 import type { Side } from "./mcp.ts";
 import { type Post, post, tools } from "./schema.ts";
 import { openStorage, type Verify } from "./storage.ts";
@@ -26,7 +27,7 @@ export type Registration = {
   orca: Party;
   dot: Party;
 };
-export type Message = {
+export type Message = EnvelopeFields & {
   message_id: string;
   seq: number;
   from: Side;
@@ -39,6 +40,7 @@ export type Message = {
   in_reply_to?: string;
   generation?: number;
 };
+export type PostOptions = { estimateAt?: string };
 export const opaque = () => randomBytes(24).toString("base64url");
 export function check(value: unknown): asserts value {
   if (!value) throw Error("denied");
@@ -341,8 +343,16 @@ export class Ledger {
     const row = this.sql.prepare(`SELECT data FROM messages WHERE ${where}`).get(...values);
     if (row) return JSON.parse(String(row.data));
   }
-  post(side: Side, input: unknown, confirm?: (message: Message) => void) {
+  post(
+    side: Side,
+    input: unknown,
+    confirm?: (message: Message) => void,
+    { estimateAt }: PostOptions = {},
+  ) {
     const p = post.parse(input);
+    if (estimateAt !== undefined)
+      check(this.profile === "daily" && side === "dot" && p.kind === "progress");
+    const estimate = estimateAt === undefined ? undefined : estimateTime(estimateAt);
     return this.tx(() => {
       const r = this.current();
       check(r.active && r[side].write && r[side].read && this.now() < r.until);
@@ -360,6 +370,7 @@ export class Ledger {
         p.response_due_at ? Date.parse(p.response_due_at) : r.due,
         p.processing_generation,
         p.claim_ref,
+        ...(estimateAt === undefined ? [] : [estimateAt]),
       ]);
       const old = this.sql
         .prepare("SELECT * FROM messages WHERE tenant=? AND producer=? AND key=?")
@@ -468,6 +479,27 @@ export class Ledger {
         in_reply_to: parent?.message_id,
         generation: slot && !controlDue ? Number(slot.generation) : undefined,
       };
+      if (this.profile === "daily") {
+        m.envelopeVersion = 2;
+        if (p.kind === "progress") {
+          m.firstProgress = !this.sql
+            .prepare(`SELECT 1 FROM messages WHERE seq<?
+            AND json_extract(data,'$.task_ref')=? AND json_extract(data,'$.generation')=?
+            AND json_extract(data,'$.from')='dot' AND json_extract(data,'$.input.kind')='progress'`)
+            .get(seq, m.task_ref ?? null, m.generation ?? null);
+          if (estimate !== undefined) {
+            check(
+              slot &&
+                typeof slot.expires === "number" &&
+                m.created < estimate &&
+                estimate < Math.min(r.due, r.until, slot.expires),
+            );
+            m.estimateAt = estimateAt;
+          }
+        }
+        // The actual display number is issued on receipt and has the same byte length.
+        envelope(m, { number: "0".repeat(32) });
+      }
       if (slot && !controlDue) {
         if (p.kind === "progress" && slot.state === "queued")
           this.sql.prepare("UPDATE tasks SET state='started' WHERE id=?").run(slot.id);

@@ -142,6 +142,16 @@ test("T-08 only daily Dot advertises and accepts a single request reference", as
     const { result } = await call("tools/list");
     assert.equal(result.tools.length, 5);
     assert.equal(JSON.stringify(result.tools).includes("request_ref"), profile === "daily");
+    const advertised = JSON.stringify(result.tools);
+    for (const term of [
+      "estimate_at",
+      "YYYY-MM-DDTHH:mm:ss+09:00",
+      "structuredContent",
+      "2025-03-26",
+      "BEGIN",
+      "END",
+    ])
+      assert.equal(advertised.includes(term), profile === "daily", term);
     for (const name of ["get_receipt", "claim_task", "post_message"]) {
       const args = {
         request_ref: "one",

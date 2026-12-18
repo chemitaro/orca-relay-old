@@ -1,5 +1,6 @@
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:crypto";
-import { check, type Ledger, opaque } from "./ledger.ts";
+import { envelope, estimateTime } from "./envelope.ts";
+import { check, type Ledger, opaque, type PostOptions } from "./ledger.ts";
 import { dailySchemas, tools } from "./schema.ts";
 
 const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
@@ -93,7 +94,20 @@ export function dailyTools(db: Ledger, seal: Buffer) {
         const task = result.task_ref;
         if (!slot(task).row.claim) request_ref = current(task, 0) ?? issue(task, 0);
       }
-      return { ...result, reply_via: result.reply_via && { ...result.reply_via, request_ref } };
+      const m = db.find("id=?", result.message_id);
+      check(
+        m &&
+          m.message_id === result.message_id &&
+          m.from === "orca" &&
+          m.input.kind === result.kind &&
+          m.input.text === result.text,
+      );
+      const { metadata, lines } = envelope(m, { now: db.now() });
+      const { text: _body, reply_via, ...fields } = result;
+      return {
+        metadata: { ...fields, ...metadata, reply_via: reply_via && { ...reply_via, request_ref } },
+        lines,
+      };
     });
   }
   function claim(input: unknown) {
@@ -149,34 +163,52 @@ export function dailyTools(db: Ledger, seal: Buffer) {
         : current(task, n + 1);
     return { ...result, request_ref };
   }
-  function post(input: unknown) {
+  function post(input: unknown, options: PostOptions = {}) {
     return db.tx(() => {
-      const p = dailySchemas.post_message.parse(input);
+      const parsed = dailySchemas.post_message.parse(input);
+      const { estimate_at, ...p } = { estimate_at: undefined as string | undefined, ...parsed };
+      if (estimate_at !== undefined) {
+        check(options.estimateAt === undefined);
+        options = { estimateAt: estimate_at };
+      }
+      if (options.estimateAt !== undefined) {
+        check(p.kind === "progress");
+        estimateTime(options.estimateAt);
+      }
       if (!("request_ref" in p)) {
         check(p.task_ref);
         mode(p.task_ref, "explicit");
-        return { ...db.post("dot", p), request_ref: undefined };
+        return { ...db.post("dot", p, undefined, options), request_ref: undefined };
       }
       const { task, n, row, a, generation, ref } = lookup(p.request_ref);
       check(n > 0);
       mode(task, "simple");
-      const intent = digest([p.kind, p.text]);
+      const intent = digest([
+        p.kind,
+        p.text,
+        ...(options.estimateAt === undefined ? [] : [options.estimateAt]),
+      ]);
       if (ref.message) {
         if (ref.intent !== intent) throw Error("id_conflict");
         return { ...receipt({ request_ref: p.request_ref }), replayed: true };
       }
       check(row.state !== "completed");
-      const saved = db.post("dot", {
-        kind: p.kind,
-        text: p.text,
-        context_ref: a.registration.id,
-        task_ref: task,
-        scope_ref: a.registration.scope,
-        reply_ref: a.reply,
-        processing_generation: generation,
-        claim_ref: row.claim,
-        client_msg_id: opaque(),
-      });
+      const saved = db.post(
+        "dot",
+        {
+          kind: p.kind,
+          text: p.text,
+          context_ref: a.registration.id,
+          task_ref: task,
+          scope_ref: a.registration.scope,
+          reply_ref: a.reply,
+          processing_generation: generation,
+          claim_ref: row.claim,
+          client_msg_id: opaque(),
+        },
+        undefined,
+        options,
+      );
       consume(p.request_ref, saved.message_id, intent);
       return { ...saved, request_ref: p.kind === "result" ? undefined : issue(task, n + 1) };
     });

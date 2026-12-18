@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto";
 import type { Raw } from "./automation.ts";
 import { historyRow, latestRun, readChat } from "./capabilities.ts";
-import { check, type Ledger, opaque } from "./ledger.ts";
+import { envelope } from "./envelope.ts";
+import { check, type Ledger, type Message, opaque } from "./ledger.ts";
 import { observe } from "./orca.ts";
 import { quote } from "./receiver.ts";
 import { type Attachment, directPrompt, type directTarget, resultOf } from "./target.ts";
@@ -35,11 +36,17 @@ export function directDelivery(
       .run(reason, id);
     halt(reason, id);
   }
+  function render(x: Message, number: string) {
+    return db.profile === "daily"
+      ? envelope(x, { number }).lines.join("\n")
+      : quote(x.message_id, x.input.kind, number, x.input.text);
+  }
   function message(id: string) {
     const x = db.find("id=?", id);
     check(
       !failed &&
         x &&
+        x.message_id === id &&
         x.from === "dot" &&
         db.valid(x) &&
         x.registration.id === m.trial &&
@@ -47,6 +54,7 @@ export function directDelivery(
         x.registration.range === m.range &&
         db.now() < x.registration.due,
     );
+    if (db.profile === "daily") render(x, "0".repeat(32));
     if (x.task_ref) {
       const expires = sql.prepare("SELECT expires FROM tasks WHERE id=?").get(x.task_ref)?.expires;
       check(typeof expires === "number" && db.now() < expires);
@@ -124,6 +132,19 @@ export function directDelivery(
       running = false;
     }
   }
+  const timeout = new Error("display_timeout");
+  function checkTime(admitted: unknown, at: number) {
+    check(at >= Number(admitted));
+    if (at >= Number(admitted) + 120000) throw timeout;
+  }
+  function checkEvidenceTime(x: Message, admitted: unknown, at: number) {
+    checkTime(admitted, at);
+    check(at < x.registration.due);
+    if (x.task_ref) {
+      const task = sql.prepare("SELECT expires FROM tasks WHERE id=?").get(x.task_ref);
+      check(task && at < Number(task.expires));
+    }
+  }
   function current(id: string, run: string) {
     const row = pending(),
       x = message(id);
@@ -135,10 +156,9 @@ export function directDelivery(
         row.generation === m.generation &&
         row.task === (x.task_ref ?? null) &&
         row.chat === m.chat &&
-        row.actor === m.bot &&
-        db.now() >= Number(row.admitted) &&
-        db.now() < Number(row.admitted) + 120000,
+        row.actor === m.bot,
     );
+    checkTime(row.admitted, db.now());
     return { row, x };
   }
   async function receive(
@@ -162,8 +182,9 @@ export function directDelivery(
           const { row, x } = current(id, run);
           check(row.fetched === null);
           const number = opaque(),
-            block = quote(id, x.input.kind, number, x.input.text),
+            block = render(x, number),
             at = db.now();
+          checkEvidenceTime(x, row.admitted, at);
           check(
             sql
               .prepare(
@@ -181,6 +202,7 @@ export function directDelivery(
                 latest.row.fetched === at &&
                 latest.row.expected === digest(block) &&
                 latest.x.generation === x.generation &&
+                render(latest.x, number) === block &&
                 !!sql
                   .prepare(
                     "SELECT 1 FROM evidence WHERE id=? AND kind='fetch' AND actor=? AND at=? AND generation=?",
@@ -194,8 +216,8 @@ export function directDelivery(
           return { block };
         });
       });
-    } catch {
-      fail("mismatch", id);
+    } catch (error) {
+      fail(error === timeout ? "display_timeout" : "mismatch", id);
       throw Error("denied");
     } finally {
       receiving = false;
@@ -230,6 +252,7 @@ export function directDelivery(
         );
         const page = await readChat(m, execute);
         valid();
+        checkTime(row.admitted, db.now());
         if (page.state === "working") return;
         const [start, call, end] = page.entries;
         check(
@@ -252,9 +275,10 @@ export function directDelivery(
               proof.expected === row.expected &&
               proof.number === row.number &&
               typeof proof.number === "string" &&
-              quote(id, x.input.kind, proof.number, x.input.text) === snap.content,
+              render(x, proof.number) === snap.content,
           );
           const at = db.now();
+          checkEvidenceTime(x, proof.admitted, at);
           check(
             sql.prepare("UPDATE displays SET shown=? WHERE id=? AND shown IS NULL").run(at, id)
               .changes,
@@ -272,8 +296,8 @@ export function directDelivery(
           valid();
         });
       });
-    } catch {
-      fail("mismatch", id);
+    } catch (error) {
+      fail(error === timeout ? "display_timeout" : "mismatch", id);
     } finally {
       polling = false;
     }
