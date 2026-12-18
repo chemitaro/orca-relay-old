@@ -27,10 +27,12 @@ test("T-10 SQLite idle recovery preserves cumulative usage and a durable stop wi
   };
   const initial = residentState(db, config, control, true);
   initial.acquire(() => false);
+  initial.child(123);
   assert.throws(() => residentState(open(), config, control).acquire(() => true));
   const restored = open();
   const state = residentState(restored, config, control);
   state.acquire(() => false);
+  state.attempt();
   assert.equal(
     directBudget(
       restored,
@@ -93,6 +95,7 @@ test("T-10 ready loss closes business before stopping the owned child and retrie
   state.acquire(() => false);
   const order: string[] = [];
   let ready = true;
+  const observed: unknown[] = [];
   const supervisor = supervise(
     state,
     () => clock.ms,
@@ -107,6 +110,7 @@ test("T-10 ready loss closes business before stopping the owned child and retrie
         order.push("exited");
       },
     }),
+    (...event) => observed.push(event),
   );
   await supervisor.start();
   await supervisor.tick();
@@ -115,6 +119,13 @@ test("T-10 ready loss closes business before stopping the owned child and retrie
   clock.ms += 5000;
   await supervisor.tick();
   assert.deepEqual(order, ["closed", "exited"]);
+  assert.deepEqual(observed.slice(-5), [
+    ["tick", null, 4000],
+    ["age", null, 5000],
+    ["probe", "unknown", 0],
+    ["closure", "probe"],
+    ["idle", true],
+  ]);
   assert.equal(supervisor.ready(), false);
   assert.throws(() => state.attempt());
   for (let i = 0; i < 2; i++) {
@@ -742,4 +753,257 @@ test("failed permit write still blocks resident restart", (t) => {
   assert.throws(() => app.state.stop(), /interrupted/);
   app.db.close();
   assert.throws(() => first.open(false));
+});
+
+test("T-19 separate child streams retain only exact poll classifications", async () => {
+  const { pollLines } = await import("../src/daemon.ts");
+  const seen: string[] = [];
+  const [out, err] = [0, 1].map(() => pollLines((value) => seen.push(value)));
+  const line = (msg: string) =>
+    JSON.stringify({ msg, error: "secret https://example.invalid ID header body" });
+  const timeout = line("poll timed out; backing off"),
+    failed = line("poll failed; backing off"),
+    recovered = line("poller recovered; polling operational");
+  out(Buffer.from(timeout.slice(0, 4)));
+  err(Buffer.from(`${failed}\n${recovered}\n`));
+  out(
+    Buffer.from(
+      `${timeout.slice(4)}\n${timeout.padEnd(16384)}\n${failed.padEnd(16385)}\n${recovered}\n`,
+    ),
+  );
+  err(
+    Buffer.concat([
+      Buffer.from(failed.slice(0, -2)),
+      Buffer.from([255]),
+      Buffer.from(
+        `"}\n${failed.slice(0, -1)},"msg":"poll failed; backing off"}\n${line("poll failed; backing off ")}\n${timeout}`,
+      ),
+    ]),
+  );
+  assert.deepEqual(seen, ["failure", "recovered", "timeout", "timeout", "recovered"]);
+});
+
+test("T-19 daily observations rotate in two groups and mark overload and failed writes", async (t) => {
+  const { db } = fixture(t, "daily");
+  residentState(
+    db,
+    prepareDirect(directFiles({ profile: "daily" }), now).config,
+    { allowed: () => true, disable() {} },
+    true,
+  );
+  const { observations } = await import("../src/observe.ts");
+  const log = observations(
+    db.sql,
+    () => now,
+    () => 27,
+  );
+  const read = () =>
+    db.sql
+      .prepare("SELECT data FROM observations ORDER BY seq")
+      .all()
+      .map((r) => JSON.parse(String(r.data)));
+  for (let batch = 0; batch < 8; batch++) {
+    for (let n = 0; n < 257; n++) log.record("poll", "failure");
+    log.flush();
+  }
+  assert.equal(read().length, 2048);
+  db.sql.exec(
+    "CREATE TRIGGER fail BEFORE INSERT ON observations BEGIN SELECT RAISE(FAIL,'hidden'); END",
+  );
+  log.record("poll", "timeout");
+  log.flush();
+  db.sql.exec("DROP TRIGGER fail");
+  log.record("poll", "recovered");
+  log.flush();
+  const rows = read();
+  assert.equal(rows.length, 1025);
+  assert.ok(rows.every((r) => Buffer.byteLength(JSON.stringify(r)) <= 512));
+  assert.deepEqual(rows.at(-1), {
+    utc: now,
+    mono: 27,
+    event: "poll",
+    value: "recovered",
+    ms: null,
+    missing: true,
+  });
+});
+
+import { EventEmitter } from "node:events";
+import type { Socket } from "node:net";
+
+class Wire extends EventEmitter {
+  destroyed = false;
+  output = "";
+  end(raw: string) {
+    this.output = raw;
+    this.emit("finish");
+    return this;
+  }
+  destroy() {
+    this.destroyed = true;
+    this.emit("close");
+    return this;
+  }
+}
+test("T-20 absolute receive and processing deadlines survive partial data and stale timers", async () => {
+  const { adminConnection } = await import("../src/daemon.ts");
+  for (const receive of [9999, 10000, 10001])
+    for (const duration of [29999, 30000, 30001]) {
+      let now = 0,
+        calls = 0;
+      const timers: (() => void)[] = [];
+      const wire = new Wire();
+      const done = Promise.withResolvers<void>();
+      adminConnection(
+        wire as unknown as Socket,
+        "secret",
+        async () => {
+          calls++;
+          await done.promise;
+        },
+        () => {},
+        {
+          now: () => now,
+          alarm: (fn) => {
+            timers.push(fn);
+            return () => {};
+          },
+        },
+      );
+      wire.emit("data", Buffer.from('{"credential":"secret",'));
+      now = receive;
+      wire.emit("data", Buffer.from('"command":"stop"}'));
+      wire.emit("end");
+      timers[0]();
+      assert.equal(calls, Number(receive < 10000));
+      if (calls) assert.equal(wire.destroyed, false);
+      now += duration;
+      done.resolve();
+      await new Promise((r) => setImmediate(r));
+      assert.equal(wire.output, calls && duration < 30000 ? '{"result":"ok"}' : "");
+    }
+});
+test("T-20 attach response loss returns only its own lookup token, without retry", async () => {
+  const { adminClient } = await import("../src/daemon.ts");
+  for (const raw of [
+    "",
+    "{}",
+    '{"result":"ok"',
+    '{"result":"ok","result":"ok"}',
+    '{"result":"denied"}',
+    '{"result":"ok"}',
+  ])
+    for (const delay of [14999, 15000, 15001]) {
+      const wire = new Wire();
+      let now = 0,
+        calls = 0;
+      const result = adminClient("unused", '{"command":"attach","data":{"saved":true}}', {
+        credential: () => "secret",
+        connect: () => {
+          calls++;
+          return wire as unknown as Socket;
+        },
+        now: () => now,
+        alarm: () => () => {},
+      });
+      now = delay;
+      wire.emit("data", Buffer.from(raw));
+      wire.emit("end");
+      wire.destroy();
+      const response = await result;
+      assert.equal(calls, 1);
+      const { attempt } = JSON.parse(wire.output).data;
+      assert.match(attempt, /^[a-f0-9]{32}$/);
+      assert.deepEqual(
+        response,
+        delay < 15000 && ['{"result":"ok"}', '{"result":"denied"}'].includes(raw)
+          ? JSON.parse(raw)
+          : { result: "unknown", attempt },
+      );
+    }
+});
+test("T-20 a lost operation, missing management state or failed commit prevents recovery", (t) => {
+  for (const fault of ["pending", "missing", "table", "commit"]) {
+    const { db, clock, open } = fixture(t, "daily");
+    clock.ms = now;
+    const { config } = prepareDirect(directFiles({ profile: "daily" }), now);
+    const control = { allowed: () => true, disable() {} };
+    directBudget(
+      db,
+      config,
+      () => 0,
+      () => true,
+    );
+    const state = residentState(db, config, control, true);
+    state.acquire(() => false);
+    state.attempt();
+    const finish = state.begin("a".repeat(32));
+    if (fault === "missing") db.sql.exec("DELETE FROM management");
+    if (fault === "table") db.sql.exec("DROP TABLE management");
+    if (fault === "commit") {
+      db.sql.exec(
+        "CREATE TRIGGER fail BEFORE UPDATE ON management BEGIN SELECT RAISE(FAIL,'failed'); END",
+      );
+      assert.throws(() => finish("succeeded", () => {}));
+      assert.equal(db.sql.prepare("SELECT attempts FROM resident").get()?.attempts, 1);
+    }
+    assert.throws(() => residentState(open(), config, control).acquire(() => false));
+  }
+});
+test("T-20 incomplete, invalid and oversized requests never invoke", async () => {
+  const { adminConnection } = await import("../src/daemon.ts");
+  for (const fault of ["close", "oversize", "invalid"]) {
+    const wire = new Wire();
+    let calls = 0;
+    adminConnection(
+      wire as unknown as Socket,
+      "secret",
+      async () => {
+        calls++;
+      },
+      () => {},
+    );
+    wire.emit("data", Buffer.from('{"credential":"secret","command":"stop"}'));
+    if (fault === "close") wire.destroy();
+    else wire.emit("data", fault === "invalid" ? Buffer.from([255]) : Buffer.alloc(65536, 32));
+    wire.emit("end");
+    assert.equal(calls, 0);
+  }
+});
+test("T-20 management success must match the requested command and complete payload", async () => {
+  const { adminClient } = await import("../src/daemon.ts");
+  for (const [command, value] of [
+    ...["status", "usage", "reserve", "receipt", "jobs", "notices", "other"].map((name) => [
+      name,
+      { result: "ok" },
+    ]),
+    ["jobs", [{}]],
+    ["notices", [{}]],
+    [
+      "status",
+      {
+        phase: "active",
+        ready: true,
+        attached: true,
+        business: true,
+        attaching: false,
+        attach_result: "succeeded",
+        subscription: "active",
+        reason: "ready",
+        launches: 0,
+      },
+    ],
+    ["receipt", { phase: "stop", delivery: "held", missing: [] }],
+  ]) {
+    const wire = new Wire();
+    const result = adminClient("unused", JSON.stringify({ command }), {
+      credential: () => "secret",
+      connect: () => wire as unknown as Socket,
+      now: () => 0,
+      alarm: () => () => {},
+    });
+    wire.emit("data", Buffer.from(JSON.stringify(value)));
+    wire.emit("end");
+    assert.deepEqual(await result, { result: "unknown" }, String(command));
+  }
 });

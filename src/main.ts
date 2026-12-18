@@ -82,11 +82,17 @@ async function listen(port: number, handle: (request: Request) => Promise<Respon
   });
   await new Promise<void>((ok, fail) => server.once("error", fail).listen(port, host, ok));
   return (reply?: Request) => {
-    server.close();
+    const closed = new Promise<void>((resolve, reject) =>
+      server.close((error) => (error ? reject(error) : resolve())),
+    );
     const last = reply && requests.get(reply);
-    if (!last) return server.closeAllConnections();
+    if (!last) {
+      server.closeAllConnections();
+      return closed;
+    }
     last.setHeader("connection", "close");
     for (const socket of sockets) if (socket !== last.socket) socket.destroy();
+    return closed;
   };
 }
 
@@ -321,7 +327,7 @@ async function serve(
   root: string,
   admin: string,
 ) {
-  const end = await adminServer(root, admin, app.admin);
+  const end = await adminServer(root, admin, app.admin, app.record);
   try {
     await new Promise<void>((resolve, reject) => {
       const finish = () => {
@@ -459,7 +465,7 @@ async function trialMain(args: string[]) {
         const result = await adminClient(root, line);
         process.stdout.write(JSON.stringify(result) + "\n");
       } catch {
-        process.stdout.write('{"result":"denied"}\n');
+        process.stdout.write('{"result":"unknown"}\n');
       }
     }
     return;
@@ -550,9 +556,9 @@ async function trialMain(args: string[]) {
             return control.allowed() && daemon().stamp === d.stamp;
           },
         },
-        launch: () => {
+        launch: (record) => {
           check(control.allowed() && daemon().stamp === d.stamp);
-          return launchClient(root, d);
+          return launchClient(root, d, record);
         },
       });
       if (app)

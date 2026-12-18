@@ -2,6 +2,7 @@ import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import type { Raw } from "./automation.ts";
 import { check } from "./ledger.ts";
+import type { RecordEvent } from "./observe.ts";
 import { ref } from "./start.ts";
 
 export const directPrompt =
@@ -71,31 +72,48 @@ export const attachment = z
       m.expected.workspaceId === m.workspaceId,
   );
 export type Attachment = z.infer<typeof attachment>;
+// Parse the CLI shape before comparing it with the stricter saved attachment.
 const show = z.strictObject({
-  owner: z.strictObject({ selector: z.strictObject({ kind: z.literal("self") }) }),
+  owner: z.strictObject({ selector: z.strictObject({ kind: z.string() }) }),
   automation: expected.extend({
+    prompt: z.string(),
+    executionTargetType: z.string(),
+    executionTargetId: z.string(),
+    schedulerOwner: z.string(),
+    projectId: z.string(),
+    workspaceMode: z.string(),
+    baseBranch: z.string().nullable(),
+    reuseSession: z.boolean(),
+    enabled: z.boolean(),
+    precheck: z.record(z.string(), z.unknown()).nullable(),
+    on: z.array(z.unknown()).optional(),
+    agentArgs: z.array(z.string()).nullable().optional(),
+    launchSetup: z.record(z.string(), z.unknown()).optional(),
+    runContext: z.record(z.string(), z.unknown()).nullable().optional(),
+    sourceContext: z.record(z.string(), z.unknown()).nullable().optional(),
+    surface: z.string().optional(),
+    missedRunPolicy: z.string(),
     updatedAt: z.int(),
     lastRunAt: z.int().optional(),
     nextRunAt: z.int(),
-    bot: bot.extend({ chat: chat.extend({ title: z.string().optional() }) }),
+    bot: bot.extend({
+      runsIn: z.string(),
+      resultsTo: z.string(),
+      chat: chat.extend({ title: z.string().optional() }),
+    }),
   }),
 });
+const chatList = z.object({
+  bot: ref,
+  chats: z.array(
+    z.object({ id: ref, home: z.boolean(), closed: z.boolean(), self: z.boolean() }).passthrough(),
+  ),
+});
 export function checkChats(m: Attachment, value: unknown, self = false) {
-  const { chats } = z
-    .object({
-      bot: z.literal(m.name),
-      chats: z.array(
-        z
-          .object({
-            id: ref,
-            home: z.boolean(),
-            closed: z.boolean(),
-            self: z.boolean(),
-          })
-          .passthrough(),
-      ),
-    })
-    .parse(value);
+  compareChats(m, chatList.parse(value), self);
+}
+function compareChats(m: Attachment, { bot, chats }: z.infer<typeof chatList>, self = false) {
+  check(bot === m.name);
   const rows = chats.filter((c) => c.id === m.chat);
   check(
     rows.length === 1 &&
@@ -135,33 +153,75 @@ export function resultOf(raw: string, m: Attachment) {
     .object({
       id: ref,
       ok: z.literal(true),
-      _meta: z.object({ runtimeId: z.literal(m.runtimeId) }),
+      _meta: z.object({ runtimeId: z.string().pipe(z.literal(m.runtimeId)) }),
       result: z.record(z.string(), z.unknown()),
     })
     .parse(uniqueJson(raw)).result;
 }
-export function directTarget(read: () => unknown, execute: Raw, epoch: () => unknown) {
+export function directTarget(
+  read: () => unknown,
+  execute: Raw,
+  epoch: () => unknown,
+  record: RecordEvent = () => {},
+  mono = Date.now,
+) {
   const m = attachment.parse(read());
   function guard() {
     const initial = structuredClone(epoch());
     check(initial != null && initial !== false);
-    return () => check(isDeepStrictEqual(epoch(), initial) && isDeepStrictEqual(read(), m));
+    return () => check(isDeepStrictEqual(read(), m) && isDeepStrictEqual(epoch(), initial));
   }
-  async function verify(valid: () => void) {
+  async function verify(valid: () => void, between?: () => Promise<void>) {
     valid();
-    const raw = await execute(["automations", "show", m.automation, "--json"]);
-    valid();
-    const { automation } = show.parse(resultOf(raw, m));
-    const { updatedAt, lastRunAt, nextRunAt, bot, ...fixed } = automation;
-    check(
-      isDeepStrictEqual(
-        { ...fixed, bot: { ...bot, chat: { sessionId: bot.chat.sessionId } } },
-        m.expected,
-      ),
-    );
-    const chats = await execute(["bot", "chats", "--bot", m.bot, "--json"]);
-    valid();
-    checkChats(m, resultOf(chats, m));
+    let stage: "show" | "chats" | undefined = "show",
+      start = mono(),
+      parsed = false;
+    try {
+      const raw = await execute(["automations", "show", m.automation, "--json"]);
+      valid();
+      const { owner, automation } = show.parse(resultOf(raw, m));
+      parsed = true;
+      check(owner.selector.kind === "self");
+      const { updatedAt, lastRunAt, nextRunAt, bot, ...fixed } = automation;
+      check(
+        isDeepStrictEqual(
+          { ...fixed, bot: { ...bot, chat: { sessionId: bot.chat.sessionId } } },
+          m.expected,
+        ),
+      );
+      record(stage, true, mono() - start);
+      stage = undefined;
+      if (between) {
+        await between();
+        valid();
+      }
+      stage = "chats";
+      start = mono();
+      parsed = false;
+      const chats = await execute(["bot", "chats", "--bot", m.bot, "--json"]);
+      valid();
+      const result = chatList.parse(resultOf(chats, m));
+      parsed = true;
+      compareChats(m, result);
+      record(stage, true, mono() - start);
+    } catch (e) {
+      if (stage)
+        record(
+          stage,
+          parsed ||
+            (e instanceof z.ZodError &&
+              e.issues.some(
+                (issue) =>
+                  issue.path.join(".") === "_meta.runtimeId" && issue.code === "invalid_value",
+              ))
+            ? "mismatch"
+            : e instanceof Error && e.name === "TimeoutError"
+              ? "timeout"
+              : "unknown",
+          mono() - start,
+        );
+      throw e;
+    }
   }
   async function perform<T>(operation: (valid: () => void) => Promise<T>, after = false) {
     const valid = guard();
@@ -182,5 +242,5 @@ export function directTarget(read: () => unknown, execute: Raw, epoch: () => unk
     valid();
     return result;
   }
-  return { perform };
+  return { perform, guard, verify };
 }

@@ -1090,3 +1090,801 @@ for (const lost of [true, false])
     await app.tick();
     assert.equal(calls.length, 3);
   });
+
+const attempt = "a".repeat(32);
+async function managed(t: TestContext) {
+  const end = now + 6600000;
+  const env = setup(t, "daily", {
+    due: now + 3300000,
+    keyUntil: end,
+    approvalUntil: end,
+    end,
+    reconciliation: { approved: true, from: now, until: end },
+  });
+  let permit = false,
+    stops = 0,
+    launches = 0;
+  const child = {
+    pid: 123,
+    alive: () => true,
+    ready: async (): Promise<boolean | import("../src/observe.ts").Probe> => true,
+    stop: async () => {
+      stops++;
+    },
+  };
+  const boundary = {
+    ...env.b,
+    control: {
+      allowed: () => permit,
+      init: () => {
+        permit = true;
+      },
+      disable: () => {
+        permit = false;
+      },
+    },
+    alive: () => false,
+    launch: async () => {
+      launches++;
+      return child;
+    },
+  };
+  await startDirect("--init-b", boundary);
+  async function open() {
+    const app = await startDirect("--serve-b", boundary);
+    assert.ok(app);
+    t.after(() => app.close());
+    await app.tick();
+    await env.dot("tools/list");
+    await env.dot("events/list");
+    return app;
+  }
+  const app = await open();
+  await app.admin("arm");
+  await env.dot("events/subscribe", { ...sub(), arguments: { context_ref: sample.context } });
+  const status = async (id = attempt, instance = app) =>
+    (await instance.admin("status", { attempt: id })) as {
+      attaching: boolean;
+      attach_result: string;
+      business: boolean;
+      subscription: string;
+      phase: string;
+      ready: boolean;
+    };
+  return {
+    ...env,
+    app,
+    boundary,
+    open,
+    child,
+    status,
+    counts: () => ({ permit, stops, launches }),
+    attach: () => app.admin("attach", { saved: true, attempt }),
+  };
+}
+test("T-20 accepted attach is queryable during listen and after recovery", async (t) => {
+  const { app, attach, status, boundary, advance, open } = await managed(t);
+  const pending = Promise.withResolvers<void>(),
+    release = Promise.withResolvers<void>();
+  const listen = boundary.listen;
+  boundary.listen = async (...args) => {
+    pending.resolve();
+    await release.promise;
+    return listen(...args);
+  };
+  const run = attach();
+  await pending.promise;
+  assert.equal((await status()).attach_result, "pending");
+  assert.equal((await status()).attaching, true);
+  await assert.rejects(app.admin("attach", { saved: true, attempt: "b".repeat(32) }));
+  assert.equal((await status("b".repeat(32))).attach_result, "unknown");
+  for (let n = 0; n < 16; n++) {
+    advance(1000);
+    await app.tick();
+  }
+  release.resolve();
+  await run;
+  assert.equal((await status()).attach_result, "succeeded");
+  await app.close();
+  advance(60000);
+  const next = await open();
+  await next.tick();
+  assert.equal((await status(attempt, next)).attach_result, "succeeded");
+  assert.equal((await status(attempt, next)).business, true);
+});
+for (const ms of [29999, 30000, 30001])
+  test(`T-20 listen completing at ${ms} cannot extend processing`, async (t) => {
+    const { advance, app, boundary, attach, status, counts, ports } = await managed(t);
+    const listen = boundary.listen;
+    boundary.listen = async (...args) => {
+      for (let n = 0; n < 7; n++) {
+        advance(4000);
+        await app.tick();
+      }
+      advance(ms - 28000);
+      return listen(...args);
+    };
+    if (ms < 30000) await attach();
+    else await assert.rejects(attach());
+    assert.equal((await status()).attach_result, ms < 30000 ? "succeeded" : "stopped");
+    assert.equal(counts().permit, ms < 30000);
+    assert.equal(ports.size, ms < 30000 ? 2 : 0);
+  });
+for (const outcome of [
+  "200",
+  "timeout",
+  "connect_error",
+  "503",
+  "other",
+  "unknown",
+  "child_exit",
+] as const)
+  test(`T-21 join a running probe at expired entry: ${outcome}`, async (t) => {
+    const { app, child, advance, boundary, attach, ports, status, counts } = await managed(t);
+    const probe = Promise.withResolvers<typeof outcome>();
+    let calls = 0;
+    child.ready = () => {
+      calls++;
+      return probe.promise;
+    };
+    const checks: string[] = [];
+    boundary.execute = async (args) => {
+      checks.push(args[1]);
+      return compatible(args);
+    };
+    advance(4000);
+    const checking = app.tick();
+    const duplicate = app.tick();
+    advance(1000);
+    const work = attach();
+    assert.equal((await status()).attaching, true);
+    assert.equal(calls, 1);
+    assert.deepEqual(checks, []);
+    probe.resolve(outcome);
+    await Promise.all([checking, duplicate]);
+    await Promise.allSettled([work]);
+    const rows = await savedEvents(boundary.file);
+    const last = (event: string) => rows.findLast((r) => r.event === event);
+    assert.equal(last("probe")?.value, outcome);
+    assert.equal(last("probe")?.ms, 1000);
+    assert.equal(last("age")?.ms, 4000);
+    assert.ok(rows.some((r) => r.event === "tick" && r.ms === 3000));
+    if (outcome !== "200") {
+      assert.equal(
+        rows.some(
+          (r) => r.event === "closure" && r.value === (outcome === "child_exit" ? "exit" : "probe"),
+        ),
+        true,
+      );
+      assert.equal(last("idle")?.value, true);
+    }
+
+    if (outcome === "200") {
+      await work;
+      assert.equal(ports.size, 2);
+      assert.equal((await status()).business, true);
+    } else if (outcome === "timeout" || outcome === "connect_error") {
+      assert.deepEqual(await work, { result: "idle_closed" });
+      assert.deepEqual(checks, ["show", "chats"]);
+      assert.equal((await status()).subscription, "active");
+      assert.equal(ports.size, 0);
+      assert.deepEqual(counts(), { permit: true, stops: 1, launches: 1 });
+    } else {
+      await assert.rejects(work);
+      assert.equal(counts().permit, false);
+      assert.equal((await status()).subscription, "off");
+    }
+  });
+
+import { EventEmitter } from "node:events";
+import type { Socket } from "node:net";
+import { adminClient, adminConnection } from "../src/daemon.ts";
+
+for (const order of ["stale", "fail", "pass", "fresh"])
+  for (const lost of [false, true])
+    test(`T-21 socket-${order} lost=${lost} shares one decision`, async (t) => {
+      const { app, advance, boundary, status, counts, ports, child } = await managed(t);
+      const entered = Promise.withResolvers<void>(),
+        release = Promise.withResolvers<void>();
+      const probe = Promise.withResolvers<boolean | "timeout">();
+      let opens = 0,
+        requests = 0;
+      const listen = boundary.listen;
+      boundary.listen = async (...args) => {
+        opens++;
+        return listen(...args);
+      };
+      boundary.execute = async (args) => {
+        if (args[1] === "chats") {
+          entered.resolve();
+          await release.promise;
+        }
+        return compatible(args);
+      };
+      const client = new EventEmitter(),
+        server = new EventEmitter();
+      const timers: (() => void)[] = [];
+      const time = {
+        now: boundary.mono,
+        alarm: (fn: () => void) => {
+          timers.push(fn);
+          return () => {};
+        },
+      };
+      const done = Promise.withResolvers<void>();
+      let token = "";
+      const peer = Object.assign(server, {
+        destroyed: false,
+        destroy() {
+          this.destroyed = true;
+          server.emit("close");
+        },
+        end(raw: string) {
+          client.emit("data", Buffer.from(raw));
+          client.emit("end");
+          server.emit("finish");
+        },
+      });
+      adminConnection(
+        peer as unknown as Socket,
+        "fixture",
+        async (...args) => {
+          requests++;
+          try {
+            return await app.admin(...args);
+          } finally {
+            done.resolve();
+          }
+        },
+        app.record,
+        time,
+      );
+      const socket = Object.assign(client, {
+        destroy() {
+          client.emit("close");
+          peer.destroy();
+        },
+        end(raw: string) {
+          token = JSON.parse(raw).data.attempt;
+          server.emit("data", Buffer.from(raw));
+          server.emit("end");
+        },
+      });
+      const reply = adminClient("unused", '{"command":"attach","data":{"saved":true}}', {
+        ...time,
+        connect: () => socket as unknown as Socket,
+        credential: () => "fixture",
+      });
+      await entered.promise;
+      for (let n = 0; n < 5; n++) {
+        advance(1000);
+        await app.tick();
+      }
+      advance(4000);
+      child.ready = () => probe.promise;
+      const tick = app.tick();
+      advance(order === "fresh" ? 999 : 1000);
+      timers[0]();
+      assert.equal(peer.destroyed, false);
+      if (lost) socket.destroy();
+      if (order === "stale") {
+        release.resolve();
+        await new Promise((r) => setImmediate(r));
+      }
+      probe.resolve(order === "fail" ? "timeout" : true);
+      await tick;
+      release.resolve();
+      await done.promise;
+      const success = order === "fresh";
+      assert.deepEqual(
+        await reply,
+        lost ? { result: "unknown", attempt: token } : { result: success ? "ok" : "idle_closed" },
+      );
+      assert.equal((await status(token)).attach_result, success ? "succeeded" : "idle_closed");
+      const rows = await savedEvents(boundary.file);
+      assert.deepEqual(
+        rows.filter((r) => r.event === "admin").map((r) => r.value),
+        ["received", lost ? "disconnect" : "sent"],
+      );
+      for (const stage of [
+        "owner",
+        "hash",
+        "show",
+        "chats",
+        ...(success ? ["listen", "commit"] : ["close"]),
+      ]) {
+        assert.ok(
+          rows.some((r) => r.event === stage && r.value === true && r.ms !== null),
+          stage,
+        );
+      }
+      assert.ok(!JSON.stringify(rows).includes(token));
+      assert.equal(requests, 1);
+      assert.equal(opens, Number(success));
+      assert.equal(ports.size, success ? 2 : 0);
+      assert.equal(counts().permit, true);
+    });
+for (const fault of ["show", "chats", "read", "timeout"])
+  test(`T-21 failed join still verifies fixed target: ${fault}`, async (t) => {
+    const { app, boundary, attach, child, status, counts, ports } = await managed(t);
+    const checks: string[] = [];
+    boundary.execute = async (args) => {
+      checks.push(args[1]);
+      if (fault === "read") throw Error("unavailable");
+      if (fault === "timeout") throw Object.assign(Error("unknown"), { name: "TimeoutError" });
+      const raw = compatible(args);
+      if (args[1] !== fault) return raw;
+      const value = JSON.parse(raw);
+      if (fault === "show") value.result.automation.name = "changed";
+      else value.result.chats = [];
+      return JSON.stringify(value);
+    };
+    child.ready = async () => "timeout";
+    const tick = app.tick();
+    await assert.rejects(attach());
+    await tick;
+    const rows = await savedEvents(boundary.file);
+    assert.equal(
+      rows.findLast((r) => r.event === (fault === "chats" ? "chats" : "show"))?.value,
+      fault === "read" ? "unknown" : fault === "timeout" ? "timeout" : "mismatch",
+    );
+    assert.deepEqual(checks, fault === "chats" ? ["show", "chats"] : ["show"]);
+    assert.equal(counts().permit, false);
+    assert.equal(ports.size, 0);
+    assert.equal((await status()).subscription, "off");
+  });
+test("T-21 stale without an in-flight probe rejects entry until a successful tick", async (t) => {
+  const { app, advance, attach, status, counts } = await managed(t);
+  advance(5000);
+  await assert.rejects(attach());
+  assert.equal((await status()).attach_result, "denied");
+  assert.equal(counts().permit, true);
+  await app.tick();
+  assert.equal((await status()).ready, true);
+});
+for (const stage of ["show", "chats", "listen"])
+  for (const fault of ["timeout", "stop", "change", "clock", "broken", "exit", "expiry"])
+    test(`T-21 ${stage} loss with ${fault} takes the safest outcome`, async (t) => {
+      const { app, attach, boundary, child, counts, status, ports, advance } = await managed(t);
+      const listen = boundary.listen;
+      let opens = 0;
+      let stopping: Promise<unknown> | undefined;
+      async function interrupt() {
+        child.ready = async () => "timeout";
+        await app.tick();
+        if (fault === "stop") stopping = app.admin("stop");
+        if (fault === "change") boundary.files.executableHash = () => "changed";
+        if (fault === "clock") {
+          advance(100);
+          await status();
+          advance(-1);
+        }
+        if (fault === "broken") throw Error("unavailable");
+        if (fault === "exit") child.alive = () => false;
+        if (fault === "expiry") advance(3300000);
+      }
+      boundary.execute = async (args) => {
+        if (args[1] === stage) await interrupt();
+        return compatible(args);
+      };
+      boundary.listen = async (...args) => {
+        opens++;
+        await interrupt();
+        return listen(...args);
+      };
+      if (fault === "timeout") assert.deepEqual(await attach(), { result: "idle_closed" });
+      else await assert.rejects(attach());
+      await stopping;
+      assert.equal(opens, Number(stage === "listen"));
+      assert.equal(counts().permit, fault === "timeout");
+      assert.equal((await status()).subscription, fault === "timeout" ? "active" : "off");
+      assert.equal(ports.size, 0);
+    });
+for (const duration of [1499, 1500])
+  test(`T-21 probe elapsed ${duration} at automatic recovery`, async (t) => {
+    const { app, advance, open, child, status, counts } = await managed(t);
+    await app.close();
+    advance(60000);
+    const next = await open();
+    const release = Promise.withResolvers<void>(),
+      started = Promise.withResolvers<void>();
+    child.ready = async () => {
+      started.resolve();
+      await release.promise;
+      return true;
+    };
+    const tick = next.tick();
+    await started.promise;
+    const manual = next.admin("attach", { saved: true, attempt });
+    advance(duration);
+    release.resolve();
+    await tick;
+    await manual;
+    assert.equal((await status(attempt, next)).business, duration === 1499);
+    assert.equal(counts().launches, 2);
+  });
+test("T-21 slow ownership verification loses freshness after starting without a non-200", async (t) => {
+  const { boundary, advance, attach, counts, ports } = await managed(t);
+  boundary.control.allowed = () => {
+    advance(500);
+    return true;
+  };
+  assert.deepEqual(await attach(), { result: "idle_closed" });
+  assert.equal(counts().permit, true);
+  assert.equal(ports.size, 0);
+});
+for (const mode of ["single", "attached-idle", "work"])
+  test(`T-21 regular probe timeout: ${mode}`, async (t) => {
+    const env = await managed(t);
+    const { app, attach, counts, ports, child, status, boundary } = env;
+    if (mode !== "single") await attach();
+    if (mode === "work")
+      await conversation({ ...env, b: boundary }).send(app, "Dot 依頼", "計算", "daily", true);
+    child.ready = async () => "timeout";
+    await app.tick();
+    assert.equal(ports.size, 0);
+    assert.equal(counts().permit, mode !== "work");
+    assert.equal((await status()).subscription, mode === "work" ? "off" : "active");
+  });
+test("T-21 a provisional receiver never admits a request accepted before commit", async (t) => {
+  const { attach, boundary, app, ports } = await managed(t);
+  const listen = boundary.listen;
+  let dispatch: ((req: Request) => Promise<Response>) | undefined;
+  boundary.listen = async (port, handler) => {
+    dispatch = (handler as typeof handler & { accept: () => typeof handler }).accept();
+    assert.equal((await handler(new Request("https://example.invalid"))).status, 503);
+    return listen(port, handler);
+  };
+  await attach();
+  assert.ok(dispatch);
+  assert.equal((await dispatch(new Request("https://example.invalid"))).status, 503);
+  assert.equal(ports.size, 2);
+  await app.admin("stop");
+  assert.equal(ports.size, 0);
+});
+test("T-21 shutdown and explicit stop invalidate a late listen before ownership is released", async (t) => {
+  const { app, boundary, attach, ports, counts } = await managed(t);
+  const started = Promise.withResolvers<void>(),
+    release = Promise.withResolvers<void>();
+  const listen = boundary.listen;
+  boundary.listen = async (...args) => {
+    started.resolve();
+    await release.promise;
+    return listen(...args);
+  };
+  const run = attach();
+  await started.promise;
+  let confirmed = false;
+  const stopping = app.admin("stop").then(() => {
+    confirmed = true;
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+  const early = confirmed;
+  assert.equal(counts().permit, false);
+  const closing = app.close();
+  release.resolve();
+  await assert.rejects(run);
+  await Promise.all([closing, stopping]);
+  assert.equal(early, false);
+  assert.equal(ports.size, 0);
+  assert.equal(counts().stops, 1);
+});
+test("T-21 idle closure requires confirmed port shutdown before resolving", async (t) => {
+  const { boundary, child, attach, app, status } = await managed(t);
+  const listen = boundary.listen;
+  const closing = Promise.withResolvers<void>(),
+    release = Promise.withResolvers<void>();
+  boundary.listen = async (...args) => {
+    const close = await listen(...args);
+    child.ready = async () => "timeout";
+    await app.tick();
+    return async () => {
+      closing.resolve();
+      await release.promise;
+      close();
+    };
+  };
+  const result = attach();
+  await closing.promise;
+  await new Promise((r) => setImmediate(r));
+  const during = await status();
+  release.resolve();
+  assert.equal(during.attach_result, "pending");
+  assert.deepEqual(await result, { result: "idle_closed" });
+});
+for (const automatic of [false, true])
+  for (const fault of ["renew", "credentials", "stale", "manual", "broken"])
+    test(`T-21 ${automatic ? "automatic" : "manual"} attach while checking chats: ${fault}`, async (t) => {
+      const { app, open, advance, boundary, counts, ports, child, dot, status } = await managed(t);
+      if (automatic) {
+        await app.close();
+        advance(60000);
+      }
+      const current = automatic ? await open() : app;
+      const started = Promise.withResolvers<void>(),
+        resume = Promise.withResolvers<void>();
+      boundary.execute = async (args) => {
+        if (args[1] === "chats") {
+          started.resolve();
+          await resume.promise;
+          if (fault === "broken") return "{";
+        }
+        return compatible(args);
+      };
+      const run = automatic ? current.tick() : current.admin("attach", { saved: true, attempt });
+      await started.promise;
+      await assert.rejects(current.admin("attach", { saved: true, attempt: "b".repeat(32) }));
+      if (fault === "renew")
+        await dot("events/subscribe", { ...sub(25), arguments: { context_ref: sample.context } });
+      if (fault === "credentials") boundary.files.values.set("receiver", "changed");
+      const stopping = fault === "manual" ? current.admin("stop") : undefined;
+      if (fault === "stale") advance(5000);
+      else {
+        child.ready = async () => "timeout";
+        await current.tick();
+      }
+      resume.resolve();
+      if (fault === "stale") await run;
+      else await assert.rejects(run);
+      await stopping;
+      assert.equal(ports.size, 0);
+      assert.equal(counts().permit, fault === "stale");
+      assert.equal(
+        (await status(attempt, current)).subscription,
+        fault === "stale" ? "active" : "off",
+      );
+    });
+test("T-21 idle recovery waits 60000 ms and preserves the manual result through automatic attach", async (t) => {
+  const { app, child, advance, open, counts, attach, boundary, status } = await managed(t);
+  const execute = boundary.execute;
+  boundary.execute = async (args) => {
+    if (args[1] === "show") {
+      child.ready = async () => "timeout";
+      await app.tick();
+    }
+    return execute(args);
+  };
+  assert.deepEqual(await attach(), { result: "idle_closed" });
+  await app.close();
+  advance(59999);
+  await assert.rejects(open());
+  assert.equal(counts().launches, 1);
+  advance(1);
+  boundary.execute = execute;
+  child.ready = async () => true;
+  const next = await open();
+  await next.tick();
+  assert.equal((await status(attempt, next)).attach_result, "idle_closed");
+  assert.equal((await status(attempt, next)).business, true);
+  assert.equal(counts().launches, 2);
+});
+test("T-21 a changed child owner cannot qualify a transient failure", async (t) => {
+  const { app, attach, boundary, child, counts } = await managed(t);
+  const { DatabaseSync } = await import("node:sqlite");
+  boundary.execute = async (args) => {
+    if (args[1] === "show") {
+      const sql = new DatabaseSync(boundary.file);
+      try {
+        sql.exec("UPDATE resident SET child=777");
+      } finally {
+        sql.close();
+      }
+      child.ready = async () => "timeout";
+      await app.tick();
+    }
+    return compatible(args);
+  };
+  await assert.rejects(attach());
+  assert.equal(counts().permit, false);
+});
+test("T-21 show resumes into an outstanding check before chats", async (t) => {
+  const { app, child, attach, boundary } = await managed(t);
+  const entered = Promise.withResolvers<void>(),
+    release = Promise.withResolvers<void>();
+  const probe = Promise.withResolvers<boolean>();
+  const calls: string[] = [];
+  boundary.execute = async (args) => {
+    calls.push(args[1]);
+    if (args[1] === "show") {
+      entered.resolve();
+      await release.promise;
+    }
+    return compatible(args);
+  };
+  const running = attach();
+  await entered.promise;
+  child.ready = () => probe.promise;
+  const tick = app.tick();
+  release.resolve();
+  await new Promise((r) => setImmediate(r));
+  const before = [...calls];
+  probe.resolve(true);
+  await tick;
+  await running;
+  assert.deepEqual(before, ["show"]);
+  assert.deepEqual(calls, ["show", "chats"]);
+});
+test("T-20 status separates historical success from freshness lost during lookup", async (t) => {
+  const { attach, status, advance, boundary } = await managed(t);
+  await attach();
+  advance(3500);
+  boundary.control.allowed = () => {
+    advance(500);
+    return true;
+  };
+  const result = await status();
+  assert.equal(result.attach_result, "succeeded");
+  assert.equal(result.business, false);
+  assert.equal(result.ready, false);
+});
+test("T-20 accepted attach with lost management evidence cannot confirm denial", async (t) => {
+  const { attach, boundary, counts, status } = await managed(t);
+  const { DatabaseSync } = await import("node:sqlite");
+  boundary.execute = async (args) => {
+    using sql = new DatabaseSync(boundary.file);
+    sql.exec("DELETE FROM management");
+    return compatible(args);
+  };
+  await assert.rejects(attach(), { message: "unknown" });
+  assert.equal(counts().permit, false);
+  const result = await status();
+  assert.equal(result.attach_result, "unknown");
+  assert.equal(result.business, false);
+});
+
+test("T-20 status cannot keep business open with a missing management table", async (t) => {
+  const { attach, boundary, counts, status } = await managed(t);
+  await attach();
+  const { DatabaseSync } = await import("node:sqlite");
+  using sql = new DatabaseSync(boundary.file);
+  sql.exec("DROP TABLE management");
+  const result = await status();
+  assert.equal(result.attach_result, "unknown");
+  assert.equal(result.business, false);
+  assert.equal(counts().permit, false);
+});
+
+test("T-20 plain status stops business when the management table is missing", async (t) => {
+  const { app, attach, boundary, counts } = await managed(t);
+  await attach();
+  const { DatabaseSync } = await import("node:sqlite");
+  using sql = new DatabaseSync(boundary.file);
+  sql.exec("DROP TABLE management");
+  const result = (await app.admin("status")) as { attach_result: string; business: boolean };
+  assert.equal(result.attach_result, "unknown");
+  assert.equal(result.business, false);
+  assert.equal(counts().permit, false);
+});
+
+for (const [field, value, outcome] of [
+  ["enabled", true, "mismatch"],
+  ["prompt", "different instruction", "mismatch"],
+  ["reuseSession", true, "mismatch"],
+  ["enabled", "true", "unknown"],
+  ["prompt", undefined, "unknown"],
+  ["closed", undefined, "unknown"],
+  ["closed", "false", "unknown"],
+  ["closed", true, "mismatch"],
+] as const)
+  test(`T-19 fixed target ${field}=${value} is ${outcome}`, async (t) => {
+    const { boundary, attach, counts } = await managed(t);
+    const stage = field === "closed" ? "chats" : "show";
+    boundary.execute = async (args) => {
+      const raw = JSON.parse(compatible(args));
+      if (args[1] === stage) {
+        const target = stage === "show" ? raw.result.automation : raw.result.chats[0];
+        target[field] = value;
+      }
+      return JSON.stringify(raw);
+    };
+    await assert.rejects(attach());
+    const rows = await savedEvents(boundary.file);
+    assert.deepEqual(
+      rows.filter((r) => r.event === stage).map((r) => r.value),
+      [outcome],
+    );
+    assert.equal(counts().permit, false);
+    assert.ok(!JSON.stringify(rows).includes("different instruction"));
+  });
+
+async function savedEvents(file: string) {
+  await new Promise((resolve) => setImmediate(resolve));
+  const { DatabaseSync } = await import("node:sqlite");
+  using sql = new DatabaseSync(file, { readOnly: true });
+  const rows = sql
+    .prepare("SELECT data FROM observations ORDER BY seq")
+    .all()
+    .map(
+      ({ data }) =>
+        JSON.parse(String(data)) as {
+          utc: number;
+          mono: number;
+          event: string;
+          value: string | boolean | null;
+          ms: number | null;
+          missing: boolean;
+        },
+    );
+  assert.ok(rows.length);
+  for (const row of rows) {
+    assert.equal(row.utc, now + row.mono);
+    assert.equal(row.missing, false);
+  }
+  return rows;
+}
+for (const mode of ["runtime", "missing", "stop"])
+  test(`T-19 show records one outcome before ${mode} interruption`, async (t) => {
+    const { app, boundary, child, attach, advance } = await managed(t);
+    const probe = Promise.withResolvers<boolean>();
+    let tick: Promise<unknown> | undefined;
+    boundary.execute = async (args) => {
+      const value = JSON.parse(compatible(args));
+      if (mode === "missing") delete value._meta.runtimeId;
+      else if (mode === "runtime") value._meta.runtimeId = "wrong-runtime";
+      else {
+        child.ready = () => probe.promise;
+        tick = app.tick();
+      }
+      advance(17);
+      return JSON.stringify(value);
+    };
+    const run = assert.rejects(attach());
+    await new Promise((resolve) => setImmediate(resolve));
+    if (mode === "stop") {
+      const stopping = app.admin("stop");
+      probe.resolve(true);
+      await Promise.all([tick, stopping]);
+    }
+    await run;
+    const rows = await savedEvents(boundary.file);
+    assert.deepEqual(
+      rows.filter((r) => r.event === "show").map((r) => [r.value, r.ms]),
+      [[mode === "runtime" ? "mismatch" : mode === "missing" ? "unknown" : true, 17]],
+    );
+    assert.ok(
+      rows.some((r) => r.event === "stop" && r.value === (mode === "stop" ? "manual" : "attach")),
+    );
+  });
+test("T-19 admin deadline is recorded without the request and T-20 preserves status", async (t) => {
+  const { app, boundary, advance, attach } = await managed(t);
+  await attach();
+  const value = JSON.parse(JSON.stringify(await app.admin("status", { attempt })));
+  for (const status of [
+    value,
+    { ...value, phase: "receipt_only", reason: "receipt_only", business: false, attached: false },
+  ]) {
+    const wire = Object.assign(new EventEmitter(), { end() {}, destroy() {} });
+    const response = adminClient("unused", '{"command":"status"}', {
+      credential: () => "fixture",
+      connect: () => wire as unknown as Socket,
+      now: boundary.mono,
+      alarm: () => () => {},
+    });
+    wire.emit("data", Buffer.from(JSON.stringify(status)));
+    wire.emit("end");
+    assert.deepEqual(await response, status);
+  }
+  const peer = Object.assign(new EventEmitter(), {
+    destroyed: false,
+    destroy() {
+      this.destroyed = true;
+      peer.emit("close");
+    },
+  });
+  adminConnection(peer as unknown as Socket, "fixture", app.admin, app.record, {
+    now: boundary.mono,
+    alarm: () => () => {},
+  });
+  peer.emit("data", Buffer.from("fixture-private"));
+  advance(10000);
+  peer.emit("end");
+  const rows = await savedEvents(boundary.file);
+  assert.deepEqual(
+    rows.filter((r) => r.event === "admin").map((r) => [r.value, r.mono]),
+    [
+      ["timeout", 10000],
+      ["disconnect", 10000],
+    ],
+  );
+  assert.ok(!JSON.stringify(rows).includes("fixture"));
+});

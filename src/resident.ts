@@ -3,9 +3,10 @@ import { dirname, resolve } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import type { approvalLock } from "./approval.ts";
 import { ensureDisplays } from "./display.ts";
-import { check, type Ledger } from "./ledger.ts";
+import { check, type Ledger, opaque } from "./ledger.ts";
 import type { Config } from "./limits.ts";
 import { ensureNotices } from "./monitor.ts";
+import type { Probe, RecordEvent } from "./observe.ts";
 import { registration } from "./p0.ts";
 import { ensureTransitions } from "./receipt.ts";
 import { ensureReferences } from "./references.ts";
@@ -20,7 +21,43 @@ type Control = {
 };
 type Alive = (pid: number) => boolean;
 const fingerprint = (c: Config) => createHash("sha256").update(JSON.stringify(c)).digest("hex");
+const format = "attach-v1";
+function management(sql: DatabaseSync, legacy = false) {
+  const marker =
+    sql.prepare("SELECT 1 FROM sqlite_schema WHERE name='originals'").get() &&
+    sql.prepare("SELECT fingerprint FROM originals WHERE name='attach-format'").get();
+  const current = sql
+    .prepare("SELECT 1 FROM pragma_table_info('resident') WHERE name='format'")
+    .get();
+  if (
+    legacy &&
+    !marker &&
+    !current &&
+    !sql.prepare("SELECT 1 FROM sqlite_schema WHERE name='management'").get()
+  )
+    return;
+  check(current && sql.prepare("SELECT 1 FROM resident WHERE format=?").get(format));
+  if (sql.prepare("SELECT 1 FROM sqlite_schema WHERE name='originals'").get())
+    check(marker?.fingerprint === hash(format));
+  const row = sql.prepare("SELECT * FROM management WHERE singleton=1").get();
+  check(
+    row &&
+      ((row.digest === null && row.result === null) ||
+        (typeof row.digest === "string" &&
+          /^[0-9a-f]{64}$/.test(row.digest) &&
+          ["pending", "succeeded", "denied", "idle_closed", "stopped"].includes(
+            String(row.result),
+          ))),
+  );
+  check(
+    row.running === null
+      ? row.result !== "pending"
+      : typeof row.running === "string" && row.running.length > 0,
+  );
+  return row;
+}
 export function idle(sql: DatabaseSync, transfer = false) {
+  if (transfer) check(management(sql, true)?.running == null);
   const any = (table: string, condition: string) =>
     sql.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(table) &&
     sql.prepare(`SELECT 1 FROM ${table} WHERE ${condition} LIMIT 1`).get();
@@ -118,6 +155,7 @@ export function verifyResident(
   seal?: string,
 ) {
   verifyHistory(sql, c, seal);
+  check(management(sql)?.running === null);
   check(!sql.prepare("SELECT 1 FROM subscriptions WHERE until<=?").get(now));
   const row = sql.prepare("SELECT * FROM resident WHERE singleton=1").get();
   const usage = sql.prepare("SELECT * FROM usage WHERE approval=?").get(c.approval);
@@ -169,17 +207,24 @@ export function residentState(db: Ledger, c: Config, control: Control, init = fa
       ])
         setup(db);
       sql.exec(
-        "CREATE TABLE resident(singleton INTEGER PRIMARY KEY CHECK(singleton=1),config TEXT,epoch INTEGER,owner INTEGER,child INTEGER,stopped INTEGER,attempts INTEGER,attempted INTEGER,last INTEGER)",
+        "CREATE TABLE management(singleton INTEGER PRIMARY KEY CHECK(singleton=1),running TEXT,digest TEXT,result TEXT); INSERT INTO management VALUES(1,NULL,NULL,NULL)",
+      );
+      if (sql.prepare("SELECT 1 FROM sqlite_schema WHERE name='originals'").get())
+        sql.prepare("INSERT INTO originals VALUES('attach-format',?)").run(hash(format));
+      sql.exec(
+        "CREATE TABLE observations(seq INTEGER PRIMARY KEY,data TEXT NOT NULL CHECK(length(CAST(data AS BLOB))<=512));CREATE TABLE resident(singleton INTEGER PRIMARY KEY CHECK(singleton=1),config TEXT,epoch INTEGER,owner INTEGER,child INTEGER,stopped INTEGER,attempts INTEGER,attempted INTEGER,last INTEGER,format TEXT NOT NULL)",
       );
       sql
-        .prepare("INSERT INTO resident VALUES(1,?,0,0,NULL,0,0,NULL,?)")
-        .run(fingerprint(c), db.now());
+        .prepare("INSERT INTO resident VALUES(1,?,0,0,NULL,0,0,NULL,?,?)")
+        .run(fingerprint(c), db.now(), format);
     });
   let epoch = -1;
+  let ownedChild: number | null = null;
   function acquire(alive: Alive, bind = () => {}) {
     db.tx(() => {
       const row = verifyResident(sql, c, control, db.now(), alive);
       bind();
+      ownedChild = null;
       epoch = Number(row.epoch) + 1;
       check(
         sql
@@ -200,7 +245,11 @@ export function residentState(db: Ledger, c: Config, control: Control, init = fa
       .prepare("SELECT * FROM resident WHERE epoch=? AND owner=? AND stopped=?")
       .get(epoch, process.pid, Number(stopped));
     check(
-      row && control.allowed() === !stopped && db.now() >= Number(row.last) && db.now() < until,
+      row &&
+        row.child === ownedChild &&
+        control.allowed() === !stopped &&
+        db.now() >= Number(row.last) &&
+        db.now() < until,
     );
     return row;
   }
@@ -246,34 +295,92 @@ export function residentState(db: Ledger, c: Config, control: Control, init = fa
       .run(now, now, epoch);
   }
   function child(pid: number | null) {
-    check(sql.prepare("UPDATE resident SET child=? WHERE epoch=?").run(pid, epoch).changes === 1);
+    const changed = sql
+      .prepare("UPDATE resident SET child=? WHERE epoch=? AND owner=? AND child IS ?")
+      .run(pid, epoch, process.pid, ownedChild).changes;
+    if (pid !== null) check(changed === 1);
+    ownedChild = pid;
   }
-  function available() {
-    own();
-    sql
-      .prepare("UPDATE resident SET attempts=0,attempted=NULL,last=? WHERE epoch=?")
-      .run(db.now(), epoch);
+  function begin(attempt?: string) {
+    const token = opaque();
+    const digest = attempt ? hash(attempt) : null;
+    db.tx(() => {
+      own();
+      check(management(sql)?.running === null);
+      check(
+        sql
+          .prepare(
+            "UPDATE management SET running=?,digest=coalesce(?,digest),result=CASE WHEN ? IS NULL THEN result ELSE 'pending' END WHERE running IS NULL",
+          )
+          .run(token, digest, digest).changes === 1,
+      );
+    });
+    return (result: "succeeded" | "idle_closed" | "denied" | "stopped", guard: () => void) => {
+      db.tx(() => {
+        const row = management(sql);
+        check(
+          row?.running === token &&
+            (!digest || (row.digest === digest && row.result === "pending")),
+        );
+        check(
+          sql.prepare("SELECT 1 FROM resident WHERE epoch=? AND owner=?").get(epoch, process.pid),
+        );
+        if (result === "succeeded")
+          check(
+            sql
+              .prepare("UPDATE resident SET attempts=0,attempted=NULL,last=? WHERE epoch=?")
+              .run(db.now(), epoch).changes === 1,
+          );
+        check(
+          sql
+            .prepare(
+              "UPDATE management SET running=NULL,result=CASE WHEN result='pending' THEN ? ELSE result END WHERE running=?",
+            )
+            .run(result, token).changes === 1,
+        );
+        guard();
+      });
+    };
   }
-  return { acquire, own, monitorOwner, stop, attempt, child, available, idle: () => idle(sql) };
+  function lookup(attempt?: string) {
+    const row = management(sql);
+    if (!attempt) return "unknown";
+    return row?.digest === hash(attempt) ? row.result : "unknown";
+  }
+  function safeIdle() {
+    verifyHistory(sql, c);
+    return (
+      idle(sql) &&
+      !sql
+        .prepare(
+          "SELECT 1 FROM sender WHERE NOT EXISTS(SELECT 1 FROM messages WHERE messages.key=sender.key) LIMIT 1",
+        )
+        .get()
+    );
+  }
+  return { acquire, own, monitorOwner, stop, attempt, child, begin, lookup, idle: safeIdle };
 }
 type Child = {
   pid: number;
   alive: () => boolean;
-  ready: () => Promise<boolean>;
+  ready: () => Promise<boolean | Probe>;
   stop: () => Promise<void>;
 };
 export function supervise(
   state: ReturnType<typeof residentState>,
   now: () => number,
   close: () => void,
-  launch: () => Promise<Child>,
+  launch: (record: RecordEvent) => Promise<Child>,
+  record: RecordEvent = () => {},
+  mono = now,
 ) {
   let child: Child | undefined,
     ready = false,
     stopped = false,
-    checking = false,
     startTime: number | undefined,
     last = 0;
+  let checking: Promise<void> | undefined;
+  let attaching: { started: boolean; lost: boolean; fail: () => void } | undefined;
   let shutdown: Promise<void> | undefined;
   function closeAll() {
     shutdown ??= shutdownChild();
@@ -298,7 +405,7 @@ export function supervise(
     state.child(-1);
     startTime = now();
     try {
-      child = await launch();
+      child = await launch(record);
     } catch (error) {
       startTime = undefined;
       throw error;
@@ -319,35 +426,96 @@ export function supervise(
       now() < Math.min(startTime + 60000, until)
     );
   }
-  async function tick() {
-    if (stopped || checking || !child) return;
-    checking = true;
+  let due: number | undefined;
+  function tick() {
+    const at = mono();
+    record("tick", null, due === undefined ? null : at - due);
+    due = at + 1000;
+    if (checking) return checking;
+    if (stopped || !child || attaching?.lost) return Promise.resolve();
+    checking = probe(child).finally(() => {
+      checking = undefined;
+    });
+    return checking;
+  }
+  function fresh() {
+    const age = now() - last;
+    return ready && !stopped && !attaching?.lost && age >= 0 && age < 5000;
+  }
+  function invalidate() {
+    if (!attaching || attaching.lost) return;
+    attaching.lost = true;
+    record("closure", "stale");
+    close();
+  }
+  async function probe(current: Child) {
     try {
       state.monitorOwner();
-      const ok = child.alive() && (await child.ready());
+      record("age", null, ready ? now() - last : null);
+      const begin = mono();
+      const result = current.alive()
+        ? await current.ready().catch(() => "unknown" as const)
+        : "child_exit";
+      const duration = mono() - begin;
+      const code = !current.alive()
+        ? "child_exit"
+        : result === true
+          ? "200"
+          : result === false
+            ? "unknown"
+            : result;
+      const status = code === "200" && duration >= 1500 ? "timeout" : code;
+      record("probe", status, duration);
       if (stopped) return;
       state.monitorOwner();
-      if (ok && child.alive() && (ready || starting())) {
-        ready = true;
-        last = now();
+      if (status === "200" && current.alive() && (ready || starting())) {
+        if (attaching?.started && !fresh()) invalidate();
+        if (!attaching?.lost) {
+          ready = true;
+          last = now();
+        }
         return;
       }
       if (starting()) return;
-      if (!state.idle()) state.stop();
+      const idle = state.idle();
+      record("closure", status === "child_exit" ? "exit" : "probe");
+      record("idle", idle);
+      if (attaching) {
+        if (idle && (status === "timeout" || status === "connect_error") && current.alive()) {
+          attaching.lost = true;
+          close();
+          return;
+        }
+        attaching.fail();
+      } else if (!idle) {
+        record("stop", "supervisor");
+        state.stop();
+      }
       await closeAll();
     } catch {
+      if (!stopped) {
+        record("closure", "unknown");
+        if (attaching) attaching.fail();
+        else state.stop();
+      }
       await closeAll();
-    } finally {
-      checking = false;
     }
   }
   return {
     start,
     tick,
-    close: closeAll,
+    bind: (operation: typeof attaching) => {
+      attaching = operation;
+    },
+    checking: () => checking,
+    alive: () => !!child && child.alive() && !stopped,
+    invalidate,
+    close: () => {
+      if (!stopped) record("closure", "stop");
+      return closeAll();
+    },
     starting,
-    ready: (until = Infinity) =>
-      !!child && child.alive() && ready && !stopped && now() < Math.min(last + 5000, until),
+    ready: (until = Infinity) => !!child && child.alive() && fresh() && now() < until,
     closed: () => stopped,
   };
 }
