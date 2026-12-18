@@ -787,6 +787,24 @@ export async function startDirect(mode: string, b: Boundary) {
       if (command === "jobs") return db.jobs();
       if (command === "status")
         return () => {
+          let attach_result: unknown = "unknown";
+          if (state) {
+            const attempt = z
+              .strictObject({
+                attempt: z
+                  .string()
+                  .regex(/^[a-f0-9]{32}$/)
+                  .optional(),
+              })
+              .optional()
+              .parse(data)?.attempt;
+            try {
+              attach_result = state.lookup(attempt);
+            } catch {
+              // A damaged ledger cannot establish a denial or authorize continued use.
+              if (life.state() !== "stop") stop("attach");
+            }
+          }
           const business = enabled(),
             fresh = ready(),
             row = h.row(),
@@ -821,18 +839,7 @@ export async function startDirect(mode: string, b: Boundary) {
             ...(state
               ? {
                   attaching,
-                  attach_result: state.lookup(
-                    z
-                      .object({
-                        attempt: z
-                          .string()
-                          .regex(/^[a-f0-9]{32}$/)
-                          .optional(),
-                      })
-                      .strict()
-                      .optional()
-                      .parse(data)?.attempt,
-                  ),
+                  attach_result,
                 }
               : {}),
             subscription: row?.state ?? "none",

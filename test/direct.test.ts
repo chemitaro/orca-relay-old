@@ -1718,7 +1718,7 @@ test("T-20 status separates historical success from freshness lost during lookup
   assert.equal(result.ready, false);
 });
 test("T-20 accepted attach with lost management evidence cannot confirm denial", async (t) => {
-  const { attach, boundary, counts } = await managed(t);
+  const { attach, boundary, counts, status } = await managed(t);
   const { DatabaseSync } = await import("node:sqlite");
   boundary.execute = async (args) => {
     using sql = new DatabaseSync(boundary.file);
@@ -1727,7 +1727,53 @@ test("T-20 accepted attach with lost management evidence cannot confirm denial",
   };
   await assert.rejects(attach(), { message: "unknown" });
   assert.equal(counts().permit, false);
+  const result = await status();
+  assert.equal(result.attach_result, "unknown");
+  assert.equal(result.business, false);
 });
+
+test("T-20 status cannot keep business open with a missing management table", async (t) => {
+  const { attach, boundary, counts, status } = await managed(t);
+  await attach();
+  const { DatabaseSync } = await import("node:sqlite");
+  using sql = new DatabaseSync(boundary.file);
+  sql.exec("DROP TABLE management");
+  const result = await status();
+  assert.equal(result.attach_result, "unknown");
+  assert.equal(result.business, false);
+  assert.equal(counts().permit, false);
+});
+
+for (const [field, value, outcome] of [
+  ["enabled", true, "mismatch"],
+  ["prompt", "different instruction", "mismatch"],
+  ["reuseSession", true, "mismatch"],
+  ["enabled", "true", "unknown"],
+  ["prompt", undefined, "unknown"],
+  ["closed", undefined, "unknown"],
+  ["closed", "false", "unknown"],
+  ["closed", true, "mismatch"],
+] as const)
+  test(`T-19 fixed target ${field}=${value} is ${outcome}`, async (t) => {
+    const { boundary, attach, counts } = await managed(t);
+    const stage = field === "closed" ? "chats" : "show";
+    boundary.execute = async (args) => {
+      const raw = JSON.parse(compatible(args));
+      if (args[1] === stage) {
+        const target = stage === "show" ? raw.result.automation : raw.result.chats[0];
+        target[field] = value;
+      }
+      return JSON.stringify(raw);
+    };
+    await assert.rejects(attach());
+    const rows = await savedEvents(boundary.file);
+    assert.deepEqual(
+      rows.filter((r) => r.event === stage).map((r) => r.value),
+      [outcome],
+    );
+    assert.equal(counts().permit, false);
+    assert.ok(!JSON.stringify(rows).includes("different instruction"));
+  });
 
 async function savedEvents(file: string) {
   await new Promise((resolve) => setImmediate(resolve));

@@ -72,31 +72,48 @@ export const attachment = z
       m.expected.workspaceId === m.workspaceId,
   );
 export type Attachment = z.infer<typeof attachment>;
+// Parse the CLI shape before comparing it with the stricter saved attachment.
 const show = z.strictObject({
-  owner: z.strictObject({ selector: z.strictObject({ kind: z.literal("self") }) }),
+  owner: z.strictObject({ selector: z.strictObject({ kind: z.string() }) }),
   automation: expected.extend({
+    prompt: z.string(),
+    executionTargetType: z.string(),
+    executionTargetId: z.string(),
+    schedulerOwner: z.string(),
+    projectId: z.string(),
+    workspaceMode: z.string(),
+    baseBranch: z.string().nullable(),
+    reuseSession: z.boolean(),
+    enabled: z.boolean(),
+    precheck: z.record(z.string(), z.unknown()).nullable(),
+    on: z.array(z.unknown()).optional(),
+    agentArgs: z.array(z.string()).nullable().optional(),
+    launchSetup: z.record(z.string(), z.unknown()).optional(),
+    runContext: z.record(z.string(), z.unknown()).nullable().optional(),
+    sourceContext: z.record(z.string(), z.unknown()).nullable().optional(),
+    surface: z.string().optional(),
+    missedRunPolicy: z.string(),
     updatedAt: z.int(),
     lastRunAt: z.int().optional(),
     nextRunAt: z.int(),
-    bot: bot.extend({ chat: chat.extend({ title: z.string().optional() }) }),
+    bot: bot.extend({
+      runsIn: z.string(),
+      resultsTo: z.string(),
+      chat: chat.extend({ title: z.string().optional() }),
+    }),
   }),
 });
+const chatList = z.object({
+  bot: ref,
+  chats: z.array(
+    z.object({ id: ref, home: z.boolean(), closed: z.boolean(), self: z.boolean() }).passthrough(),
+  ),
+});
 export function checkChats(m: Attachment, value: unknown, self = false) {
-  const { chats } = z
-    .object({
-      bot: z.literal(m.name),
-      chats: z.array(
-        z
-          .object({
-            id: ref,
-            home: z.boolean(),
-            closed: z.boolean(),
-            self: z.boolean(),
-          })
-          .passthrough(),
-      ),
-    })
-    .parse(value);
+  compareChats(m, chatList.parse(value), self);
+}
+function compareChats(m: Attachment, { bot, chats }: z.infer<typeof chatList>, self = false) {
+  check(bot === m.name);
   const rows = chats.filter((c) => c.id === m.chat);
   check(
     rows.length === 1 &&
@@ -162,8 +179,9 @@ export function directTarget(
     try {
       const raw = await execute(["automations", "show", m.automation, "--json"]);
       valid();
-      const { automation } = show.parse(resultOf(raw, m));
+      const { owner, automation } = show.parse(resultOf(raw, m));
       parsed = true;
+      check(owner.selector.kind === "self");
       const { updatedAt, lastRunAt, nextRunAt, bot, ...fixed } = automation;
       check(
         isDeepStrictEqual(
@@ -182,9 +200,9 @@ export function directTarget(
       parsed = false;
       const chats = await execute(["bot", "chats", "--bot", m.bot, "--json"]);
       valid();
-      const result = resultOf(chats, m);
-      parsed = Array.isArray(result.chats);
-      checkChats(m, result);
+      const result = chatList.parse(resultOf(chats, m));
+      parsed = true;
+      compareChats(m, result);
       record(stage, true, mono() - start);
     } catch (e) {
       if (stage)
