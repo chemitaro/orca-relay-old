@@ -39,7 +39,9 @@ export function localCli(file: string, caller?: string): Raw {
             check(!err);
             resolve(new TextDecoder("utf-8", { fatal: true }).decode(out));
           } catch {
-            reject(Error("unknown"));
+            const failure = Error("unknown");
+            if (err?.killed) failure.name = "TimeoutError";
+            reject(failure);
           }
         },
       ).stdin?.end(),

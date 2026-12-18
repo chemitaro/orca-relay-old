@@ -321,7 +321,7 @@ async function serve(
   root: string,
   admin: string,
 ) {
-  const end = await adminServer(root, admin, app.admin);
+  const end = await adminServer(root, admin, app.admin, app.record);
   try {
     await new Promise<void>((resolve, reject) => {
       const finish = () => {
@@ -550,9 +550,9 @@ async function trialMain(args: string[]) {
             return control.allowed() && daemon().stamp === d.stamp;
           },
         },
-        launch: () => {
+        launch: (record) => {
           check(control.allowed() && daemon().stamp === d.stamp);
-          return launchClient(root, d);
+          return launchClient(root, d, record);
         },
       });
       if (app)

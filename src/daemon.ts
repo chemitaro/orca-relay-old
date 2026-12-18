@@ -19,6 +19,7 @@ import { z } from "zod";
 import { localHost } from "./bridge.ts";
 import { check, opaque } from "./ledger.ts";
 import { equal } from "./mcp.ts";
+import type { Probe, RecordEvent } from "./observe.ts";
 import { privateRead, ref } from "./start.ts";
 import { uniqueJson } from "./target.ts";
 import { key } from "./trial.ts";
@@ -134,6 +135,7 @@ export async function adminServer(
   root: string,
   credential: string,
   invoke: (cmd: string, data: unknown) => Promise<unknown>,
+  record: RecordEvent,
 ) {
   const path = join(root, "admin.sock");
   const prior = lstatSync(path, { throwIfNoEntry: false });
@@ -143,7 +145,14 @@ export async function adminServer(
   }
   const server: Server = createServer({ allowHalfOpen: true }, (socket) => {
     socket.on("error", () => socket.destroy());
-    socket.setTimeout(10000, () => socket.destroy());
+    socket.once("finish", () => record("admin", "sent"));
+    socket.once("close", () => {
+      if (!socket.writableFinished) record("admin", "disconnect");
+    });
+    socket.setTimeout(10000, () => {
+      record("admin", "timeout");
+      socket.destroy();
+    });
     let size = 0;
     const chunks: Buffer[] = [];
     socket.on("data", (chunk) => {
@@ -152,6 +161,7 @@ export async function adminServer(
       else chunks.push(Buffer.from(chunk));
     });
     socket.once("end", async () => {
+      record("admin", "received");
       try {
         const input = adminRequest(
           new TextDecoder("utf8", { fatal: true }).decode(Buffer.concat(chunks)),
@@ -182,13 +192,28 @@ export async function adminClient(root: string, raw: string) {
   for await (const chunk of socket) chunks.push(chunk);
   return uniqueJson(Buffer.concat(chunks).toString());
 }
-export async function launchClient(root: string, d: ReturnType<typeof daemonFiles>) {
-  const child = spawn(d.client, ["run", "--config", join(root, "client.json")], {
-    shell: false,
-    env: {},
-    stdio: "ignore",
-    cwd: root,
-  });
+export async function launchClient(
+  root: string,
+  d: ReturnType<typeof daemonFiles>,
+  record: RecordEvent,
+) {
+  const child = spawn(
+    d.client,
+    ["run", "--log.format=json", "--config", join(root, "client.json")],
+    {
+      shell: false,
+      env: {},
+      stdio: ["ignore", "pipe", "pipe"],
+      cwd: root,
+    },
+  );
+  for (const stream of [child.stdout, child.stderr]) {
+    stream.on("error", () => record("poll", "unknown"));
+    stream.on(
+      "data",
+      pollLines((value) => record("poll", value)),
+    );
+  }
   await once(child, "spawn");
   check(child.pid);
   const exited = once(child, "exit");
@@ -196,21 +221,62 @@ export async function launchClient(root: string, d: ReturnType<typeof daemonFile
   return {
     pid: child.pid,
     alive,
-    ready: async () => {
+    ready: async (): Promise<Probe> => {
       try {
         const res = await fetch(`http://${localHost(d.health)}/readyz`, {
           signal: AbortSignal.timeout(1500),
           redirect: "error",
         });
         await res.body?.cancel();
-        return res.status === 200;
-      } catch {
-        return false;
+        return res.status === 200 ? "200" : res.status === 503 ? "503" : "other";
+      } catch (e) {
+        if (e instanceof Error && e.name === "TimeoutError") return "timeout";
+        const code = (e as { cause?: NodeJS.ErrnoException })?.cause?.code;
+        return code && ["ECONNREFUSED", "ECONNRESET", "ETIMEDOUT"].includes(code)
+          ? "connect_error"
+          : "unknown";
       }
     },
     stop: async () => {
       if (alive()) child.kill("SIGTERM");
       await exited;
     },
+  };
+}
+
+type Poll = "timeout" | "failure" | "recovered";
+export function pollLines(record: (value: Poll) => void) {
+  const line = Buffer.alloc(16384);
+  let length = 0;
+  return (chunk: Buffer) => {
+    for (const byte of chunk) {
+      if (byte !== 10) {
+        if (length < line.length) line[length] = byte;
+        if (length <= line.length) length++;
+        continue;
+      }
+      try {
+        if (length > line.length) continue;
+        const value = uniqueJson(
+          new TextDecoder("utf8", { fatal: true }).decode(line.subarray(0, length)),
+        );
+        if (!value || typeof value !== "object" || !("msg" in value)) continue;
+        switch (value.msg) {
+          case "poll timed out; backing off":
+            record("timeout");
+            break;
+          case "poll failed; backing off":
+            record("failure");
+            break;
+          case "poller recovered; polling operational":
+            record("recovered");
+            break;
+        }
+      } catch {
+        /* Ignore malformed lines and keep draining. */
+      } finally {
+        length = 0;
+      }
+    }
   };
 }

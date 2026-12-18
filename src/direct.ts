@@ -10,6 +10,7 @@ import { check, Ledger, opaque } from "./ledger.ts";
 import { directBudget, trialWindow } from "./limits.ts";
 import { handle } from "./mcp.ts";
 import { monitor } from "./monitor.ts";
+import { observations, type RecordEvent } from "./observe.ts";
 import { guardReply, registration } from "./p0.ts";
 import { readReceipt, receiptJournal, receiptResult } from "./receipt.ts";
 import { receiverPort } from "./receiver.ts";
@@ -56,12 +57,15 @@ export async function startDirect(mode: string, b: Boundary) {
   const identity = files.identity;
   const names = ["trial.json", "attach.json", "forwarder", "bot", "receiver", "seal"];
   const ids = new Map(names.map((name) => [name, identity(name)]));
+  let record: RecordEvent = () => {};
   function unchanged() {
-    return (
+    const start = b.mono();
+    const ok =
       files.executableHash?.(c.executable) === c.executableHash &&
       Array.from(ids).every(([name, id]) => identity(name) === id) &&
-      !backward
-    );
+      !backward;
+    record("hash", ok, b.mono() - start);
+    return ok;
   }
   const r = registration(c);
   let resident: ReturnType<typeof openResident>;
@@ -73,6 +77,22 @@ export async function startDirect(mode: string, b: Boundary) {
   } else await checkCapabilities(m, execute, () => unchanged() && files.fresh() && now() < c.due);
   const state = resident?.state;
   const db = resident?.db ?? new Ledger(b.file, () => r, now, undefined, undefined, c.profile);
+  const log = state ? observations(db.sql, b.now, b.mono) : undefined;
+  if (log) record = log.record;
+  function release() {
+    log?.flush();
+    db.close();
+  }
+  function owner() {
+    const start = b.mono();
+    let ok = false;
+    try {
+      ok = !!state?.monitorOwner();
+      return ok;
+    } finally {
+      record("owner", ok, b.mono() - start);
+    }
+  }
   let closeBot: (() => void) | undefined, closeDot: (() => void) | undefined;
   function detach() {
     closeBot?.();
@@ -92,6 +112,8 @@ export async function startDirect(mode: string, b: Boundary) {
             disconnect();
           },
           b.launch,
+          record,
+          b.mono,
         )
       : undefined;
   try {
@@ -103,13 +125,7 @@ export async function startDirect(mode: string, b: Boundary) {
         .prepare("INSERT INTO transitions(kind,stage,reason) VALUES('phase',?,?)")
         .run(life.state(), reason);
     }
-    const quota = directBudget(
-      db,
-      c,
-      b.mono,
-      () => unchanged() && (!state || !!state.monitorOwner()),
-      resume,
-    );
+    const quota = directBudget(db, c, b.mono, () => unchanged() && (!state || owner()), resume);
     const daily = resume ? dailyTools(db, Buffer.from(trial.seal, "base64")) : undefined;
     const ready = () => !supervisor || supervisor.ready();
     const window = trialWindow(db, c);
@@ -334,6 +350,23 @@ export async function startDirect(mode: string, b: Boundary) {
     }
     function stop(reason = "stop") {
       const changed = life.state() !== "stop";
+      if (changed)
+        record(
+          "stop",
+          reason === "manual"
+            ? "manual"
+            : reason === "limit_or_invalid"
+              ? "limit"
+              : reason === "subscription_or_deadline" || reason === "renewal_failed"
+                ? "subscription"
+                : reason === "attach"
+                  ? "attach"
+                  : reason === "shutdown"
+                    ? "shutdown"
+                    : reason === "stop"
+                      ? "other"
+                      : "delivery",
+        );
       try {
         disable();
       } finally {
@@ -392,7 +425,7 @@ export async function startDirect(mode: string, b: Boundary) {
       } finally {
         pending--;
         if (closing) {
-          if (released && !pending) db.close();
+          if (released && !pending) release();
         } else sync();
       }
     }
@@ -400,19 +433,34 @@ export async function startDirect(mode: string, b: Boundary) {
       check(!attaching && !closeBot && tools && events && connected());
       attaching = true;
       try {
-        await target.perform(async (valid) => {
-          const close = await b.listen(c.botPort, receiver());
+        const attachment = directTarget(
+          () => uniqueJson(files.read("attach.json")),
+          execute,
+          () => connected() && h.row()?.revision,
+          record,
+          b.mono,
+        );
+        await attachment.perform(async (valid) => {
+          const start = b.mono();
+          const close = await b.listen(c.botPort, receiver()).catch((e) => {
+            record("listen", false, b.mono() - start);
+            throw e;
+          });
+          record("listen", true, b.mono() - start);
+          const commit = b.mono();
           try {
             valid();
             closeBot = close;
             state?.available();
+            record("commit", true, b.mono() - commit);
           } catch (e) {
+            record("commit", false, b.mono() - commit);
             close();
             throw e;
           }
         });
       } catch (e) {
-        stop();
+        stop("attach");
         throw e;
       } finally {
         attaching = false;
@@ -638,6 +686,7 @@ export async function startDirect(mode: string, b: Boundary) {
     sync();
     check(life.state() === "active");
     return {
+      record,
       admin: (cmd: string, data?: unknown) => track(() => admin(cmd, data)),
       tick: () => track(tick),
       closed: () => !!supervisor?.closed(),
@@ -646,12 +695,12 @@ export async function startDirect(mode: string, b: Boundary) {
         closing = true;
         try {
           if (supervisor) {
-            if (!state?.idle()) stop();
+            if (!state?.idle()) stop("shutdown");
             await (shutdown ?? supervisor.close());
           } else stop();
         } finally {
           released = true;
-          if (!pending) db.close();
+          if (!pending) release();
         }
       },
     };
@@ -661,7 +710,7 @@ export async function startDirect(mode: string, b: Boundary) {
     try {
       await supervisor?.close();
     } finally {
-      db.close();
+      release();
     }
     throw e;
   }

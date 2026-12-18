@@ -93,6 +93,7 @@ test("T-10 ready loss closes business before stopping the owned child and retrie
   state.acquire(() => false);
   const order: string[] = [];
   let ready = true;
+  const observed: unknown[] = [];
   const supervisor = supervise(
     state,
     () => clock.ms,
@@ -107,6 +108,7 @@ test("T-10 ready loss closes business before stopping the owned child and retrie
         order.push("exited");
       },
     }),
+    (...event) => observed.push(event),
   );
   await supervisor.start();
   await supervisor.tick();
@@ -115,6 +117,13 @@ test("T-10 ready loss closes business before stopping the owned child and retrie
   clock.ms += 5000;
   await supervisor.tick();
   assert.deepEqual(order, ["closed", "exited"]);
+  assert.deepEqual(observed.slice(-5), [
+    ["tick", null, 4000],
+    ["age", null, 5000],
+    ["probe", "unknown", 0],
+    ["closure", "probe"],
+    ["idle", true],
+  ]);
   assert.equal(supervisor.ready(), false);
   assert.throws(() => state.attempt());
   for (let i = 0; i < 2; i++) {
@@ -742,4 +751,77 @@ test("failed permit write still blocks resident restart", (t) => {
   assert.throws(() => app.state.stop(), /interrupted/);
   app.db.close();
   assert.throws(() => first.open(false));
+});
+
+test("T-19 separate child streams retain only exact poll classifications", async () => {
+  const { pollLines } = await import("../src/daemon.ts");
+  const seen: string[] = [];
+  const [out, err] = [0, 1].map(() => pollLines((value) => seen.push(value)));
+  const line = (msg: string) =>
+    JSON.stringify({ msg, error: "secret https://example.invalid ID header body" });
+  const timeout = line("poll timed out; backing off"),
+    failed = line("poll failed; backing off"),
+    recovered = line("poller recovered; polling operational");
+  out(Buffer.from(timeout.slice(0, 4)));
+  err(Buffer.from(`${failed}\n${recovered}\n`));
+  out(
+    Buffer.from(
+      `${timeout.slice(4)}\n${timeout.padEnd(16384)}\n${failed.padEnd(16385)}\n${recovered}\n`,
+    ),
+  );
+  err(
+    Buffer.concat([
+      Buffer.from(failed.slice(0, -2)),
+      Buffer.from([255]),
+      Buffer.from(
+        `"}\n${failed.slice(0, -1)},"msg":"poll failed; backing off"}\n${line("poll failed; backing off ")}\n${timeout}`,
+      ),
+    ]),
+  );
+  assert.deepEqual(seen, ["failure", "recovered", "timeout", "timeout", "recovered"]);
+});
+
+test("T-19 daily observations rotate in two groups and mark overload and failed writes", async (t) => {
+  const { db } = fixture(t, "daily");
+  residentState(
+    db,
+    prepareDirect(directFiles({ profile: "daily" }), now).config,
+    { allowed: () => true, disable() {} },
+    true,
+  );
+  const { observations } = await import("../src/observe.ts");
+  const log = observations(
+    db.sql,
+    () => now,
+    () => 27,
+  );
+  const read = () =>
+    db.sql
+      .prepare("SELECT data FROM observations ORDER BY seq")
+      .all()
+      .map((r) => JSON.parse(String(r.data)));
+  for (let batch = 0; batch < 8; batch++) {
+    for (let n = 0; n < 257; n++) log.record("poll", "failure");
+    log.flush();
+  }
+  assert.equal(read().length, 2048);
+  db.sql.exec(
+    "CREATE TRIGGER fail BEFORE INSERT ON observations BEGIN SELECT RAISE(FAIL,'hidden'); END",
+  );
+  log.record("poll", "timeout");
+  log.flush();
+  db.sql.exec("DROP TRIGGER fail");
+  log.record("poll", "recovered");
+  log.flush();
+  const rows = read();
+  assert.equal(rows.length, 1025);
+  assert.ok(rows.every((r) => Buffer.byteLength(JSON.stringify(r)) <= 512));
+  assert.deepEqual(rows.at(-1), {
+    utc: now,
+    mono: 27,
+    event: "poll",
+    value: "recovered",
+    ms: null,
+    missing: true,
+  });
 });

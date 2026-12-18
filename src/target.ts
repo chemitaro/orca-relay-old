@@ -2,6 +2,7 @@ import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import type { Raw } from "./automation.ts";
 import { check } from "./ledger.ts";
+import type { RecordEvent } from "./observe.ts";
 import { ref } from "./start.ts";
 
 export const directPrompt =
@@ -140,7 +141,13 @@ export function resultOf(raw: string, m: Attachment) {
     })
     .parse(uniqueJson(raw)).result;
 }
-export function directTarget(read: () => unknown, execute: Raw, epoch: () => unknown) {
+export function directTarget(
+  read: () => unknown,
+  execute: Raw,
+  epoch: () => unknown,
+  record: RecordEvent = () => {},
+  mono = Date.now,
+) {
   const m = attachment.parse(read());
   function guard() {
     const initial = structuredClone(epoch());
@@ -149,19 +156,43 @@ export function directTarget(read: () => unknown, execute: Raw, epoch: () => unk
   }
   async function verify(valid: () => void) {
     valid();
-    const raw = await execute(["automations", "show", m.automation, "--json"]);
-    valid();
-    const { automation } = show.parse(resultOf(raw, m));
-    const { updatedAt, lastRunAt, nextRunAt, bot, ...fixed } = automation;
-    check(
-      isDeepStrictEqual(
-        { ...fixed, bot: { ...bot, chat: { sessionId: bot.chat.sessionId } } },
-        m.expected,
-      ),
-    );
-    const chats = await execute(["bot", "chats", "--bot", m.bot, "--json"]);
-    valid();
-    checkChats(m, resultOf(chats, m));
+    let stage: "show" | "chats" = "show",
+      start = mono(),
+      parsed = false;
+    try {
+      const raw = await execute(["automations", "show", m.automation, "--json"]);
+      valid();
+      const { automation } = show.parse(resultOf(raw, m));
+      parsed = true;
+      const { updatedAt, lastRunAt, nextRunAt, bot, ...fixed } = automation;
+      check(
+        isDeepStrictEqual(
+          { ...fixed, bot: { ...bot, chat: { sessionId: bot.chat.sessionId } } },
+          m.expected,
+        ),
+      );
+      record(stage, true, mono() - start);
+      stage = "chats";
+      start = mono();
+      parsed = false;
+      const chats = await execute(["bot", "chats", "--bot", m.bot, "--json"]);
+      valid();
+      const result = resultOf(chats, m);
+      parsed = Array.isArray(result.chats);
+      checkChats(m, result);
+      record(stage, true, mono() - start);
+    } catch (e) {
+      record(
+        stage,
+        parsed
+          ? "mismatch"
+          : e instanceof Error && e.name === "TimeoutError"
+            ? "timeout"
+            : "unknown",
+        mono() - start,
+      );
+      throw e;
+    }
   }
   async function perform<T>(operation: (valid: () => void) => Promise<T>, after = false) {
     const valid = guard();

@@ -6,6 +6,7 @@ import { ensureDisplays } from "./display.ts";
 import { check, type Ledger } from "./ledger.ts";
 import type { Config } from "./limits.ts";
 import { ensureNotices } from "./monitor.ts";
+import type { Probe, RecordEvent } from "./observe.ts";
 import { registration } from "./p0.ts";
 import { ensureTransitions } from "./receipt.ts";
 import { ensureReferences } from "./references.ts";
@@ -169,7 +170,7 @@ export function residentState(db: Ledger, c: Config, control: Control, init = fa
       ])
         setup(db);
       sql.exec(
-        "CREATE TABLE resident(singleton INTEGER PRIMARY KEY CHECK(singleton=1),config TEXT,epoch INTEGER,owner INTEGER,child INTEGER,stopped INTEGER,attempts INTEGER,attempted INTEGER,last INTEGER)",
+        "CREATE TABLE observations(seq INTEGER PRIMARY KEY,data TEXT NOT NULL CHECK(length(CAST(data AS BLOB))<=512));CREATE TABLE resident(singleton INTEGER PRIMARY KEY CHECK(singleton=1),config TEXT,epoch INTEGER,owner INTEGER,child INTEGER,stopped INTEGER,attempts INTEGER,attempted INTEGER,last INTEGER)",
       );
       sql
         .prepare("INSERT INTO resident VALUES(1,?,0,0,NULL,0,0,NULL,?)")
@@ -259,14 +260,16 @@ export function residentState(db: Ledger, c: Config, control: Control, init = fa
 type Child = {
   pid: number;
   alive: () => boolean;
-  ready: () => Promise<boolean>;
+  ready: () => Promise<boolean | Probe>;
   stop: () => Promise<void>;
 };
 export function supervise(
   state: ReturnType<typeof residentState>,
   now: () => number,
   close: () => void,
-  launch: () => Promise<Child>,
+  launch: (record: RecordEvent) => Promise<Child>,
+  record: RecordEvent = () => {},
+  mono = now,
 ) {
   let child: Child | undefined,
     ready = false,
@@ -298,7 +301,7 @@ export function supervise(
     state.child(-1);
     startTime = now();
     try {
-      child = await launch();
+      child = await launch(record);
     } catch (error) {
       startTime = undefined;
       throw error;
@@ -319,12 +322,29 @@ export function supervise(
       now() < Math.min(startTime + 60000, until)
     );
   }
+  let due: number | undefined;
   async function tick() {
+    const at = mono();
+    record("tick", null, due === undefined ? null : at - due);
+    due = at + 1000;
     if (stopped || checking || !child) return;
     checking = true;
     try {
       state.monitorOwner();
-      const ok = child.alive() && (await child.ready());
+      record("age", null, ready ? now() - last : null);
+      const begin = mono();
+      const result = child.alive()
+        ? await child.ready().catch(() => "unknown" as const)
+        : "child_exit";
+      const probe = !child.alive()
+        ? "child_exit"
+        : result === true
+          ? "200"
+          : result === false
+            ? "unknown"
+            : result;
+      record("probe", probe, mono() - begin);
+      const ok = probe === "200";
       if (stopped) return;
       state.monitorOwner();
       if (ok && child.alive() && (ready || starting())) {
@@ -333,7 +353,10 @@ export function supervise(
         return;
       }
       if (starting()) return;
-      if (!state.idle()) state.stop();
+      const idle = state.idle();
+      record("closure", probe === "child_exit" ? "exit" : "probe");
+      record("idle", idle);
+      if (!idle) state.stop();
       await closeAll();
     } catch {
       await closeAll();
@@ -344,7 +367,10 @@ export function supervise(
   return {
     start,
     tick,
-    close: closeAll,
+    close: () => {
+      if (!stopped) record("closure", "stop");
+      return closeAll();
+    },
     starting,
     ready: (until = Infinity) =>
       !!child && child.alive() && ready && !stopped && now() < Math.min(last + 5000, until),
