@@ -195,3 +195,213 @@ test("T-03 UTF-8 limits include fences and separators", () => {
     else assert.equal(Buffer.byteLength(render(text)), n);
   }
 });
+
+import type { TestContext } from "node:test";
+import { directCases } from "../src/case.ts";
+import { dailyTools } from "../src/references.ts";
+import { fixture, msg } from "./fixture.ts";
+
+function setup(t: TestContext, simple: boolean, limits = {}) {
+  const { db, clock, config } = fixture(t, "daily");
+  Object.assign(config, limits);
+  directCases(db, "daily", () => true);
+  const tools = dailyTools(db, Buffer.alloc(32, 1));
+  const { message_id, task_ref } = db.post("orca", { ...msg, kind: "request" });
+  const via = tools.get({ message_id }).reply_via;
+  assert.ok(via?.request_ref);
+  const claim = tools.claim(
+    simple ? { request_ref: via.request_ref } : { message_id, task_ref, processing_generation: 1 },
+  );
+  const key = simple
+    ? { request_ref: claim.request_ref }
+    : {
+        context_ref: config.id,
+        client_msg_id: "start",
+        task_ref,
+        reply_ref: via.reply_ref,
+        processing_generation: 1,
+        claim_ref: "claim_ref" in claim ? claim.claim_ref : undefined,
+        scope_ref: config.scope,
+      };
+  const input = { ...key, kind: "progress", text: "予定は明日" };
+  return { db, tools, clock, config, input, claim, message_id };
+}
+const eta = "1970-01-01T09:00:04+09:00";
+const later = "1970-01-01T09:00:05+09:00";
+for (const simple of [true, false]) {
+  test(`T-05 daily progress identity and classification simple=${simple}`, (t) => {
+    const { db, tools, clock, input, message_id } = setup(t, simple);
+    const saved = tools.post(input, { estimateAt: eta });
+    const first = db.find("id=?", saved.message_id);
+    assert.ok(first);
+    assert.equal(first.envelopeVersion, 2);
+    assert.equal(db.find("id=?", message_id)?.envelopeVersion, 2);
+    assert.equal(first.firstProgress, true);
+    assert.equal(first.estimateAt, eta);
+    assert.equal(first.input.text, input.text);
+    assert.ok(!("estimate_at" in first.input));
+    clock.ms = 5000;
+    assert.equal(tools.post(input, { estimateAt: eta }).message_id, first.message_id);
+    for (const estimateAt of [later, undefined])
+      assert.throws(() => tools.post(input, { estimateAt }), /id_conflict/);
+    db.record(first, "display", "bot");
+    const next = simple
+      ? { ...input, request_ref: tools.receipt({ request_ref: input.request_ref }).request_ref }
+      : { ...input, client_msg_id: "second" };
+    const second = tools.post(next);
+    const m = db.find("id=?", second.message_id);
+    assert.ok(m);
+    assert.equal(m.firstProgress, false);
+    assert.ok(!("estimateAt" in m));
+    assert.equal(tools.post(next).message_id, m.message_id);
+    assert.throws(() => tools.post(next, { estimateAt: later }), /id_conflict/);
+    assert.equal(db.jobs().length, 3);
+  });
+}
+
+for (const simple of [true, false]) {
+  test(`T-04 invalid estimates, oversized displays and late failures roll back simple=${simple}`, (t) => {
+    const { db, tools, input, claim } = setup(t, simple);
+    const snapshot = () =>
+      ["messages", "tasks", "jobs", "answers", "refs", "modes", "evidence"].map((table) =>
+        db.sql.prepare(`SELECT * FROM ${table}`).all(),
+      );
+    const before = snapshot();
+    for (const estimateAt of [
+      "",
+      null,
+      4,
+      "明日",
+      "0000-01-01T09:00:04+09:00",
+      "1970-02-29T09:00:04+09:00",
+      "1970-01-01T24:00:00+09:00",
+      `${eta}\n`,
+      eta.replace("+09", "+08"),
+      eta.replace(":04+", ":04.0+"),
+      eta.replace(":04+", "+"),
+      eta.replace(":04+", ":00+"),
+      eta.replace(":04+", ":01+"),
+      "1970-01-01T09:30:01+09:00",
+      "1970-01-01T09:30:02+09:00",
+    ]) {
+      assert.throws(() => tools.post(input, { estimateAt: estimateAt as string }), /denied/);
+    }
+    assert.throws(() => tools.post({ ...input, kind: "question" }, { estimateAt: eta }), /denied/);
+    assert.throws(() => tools.post({ ...input, estimate_at: eta }));
+    for (const text of ["`".repeat(8192), "\x1b", "\r", "\ud800", "あ".repeat(2731)])
+      assert.throws(() => tools.post({ ...input, text }));
+    assert.deepEqual(snapshot(), before);
+    db.reserve = () => {
+      throw Error("abort");
+    };
+    assert.throws(() => tools.post(input, { estimateAt: eta }), /abort/);
+    db.reserve = undefined;
+    assert.deepEqual(snapshot(), before);
+    const saved = tools.post(input, { estimateAt: "1970-01-01T09:30:00+09:00" });
+    assert.equal(db.sql.prepare("SELECT expires FROM tasks").get()?.expires, claim.expires);
+    assert.ok(db.find("id=?", saved.message_id));
+  });
+}
+test("T-04 earliest due or registration end is exclusive", (t) => {
+  for (const limits of [{ due: 5000 }, { until: 5000 }]) {
+    const { tools, input } = setup(t, true, limits);
+    for (const estimateAt of [later, "1970-01-01T09:00:06+09:00"])
+      assert.throws(() => tools.post(input, { estimateAt }), /denied/);
+    tools.post(input, { estimateAt: eta });
+  }
+});
+test("T-04 estimates are exact Gregorian JST even on recomposition", () => {
+  const render = (estimateAt: string) =>
+    envelope(
+      { ...sample(2, "progress", "x"), firstProgress: true, estimateAt },
+      { number: number(2) },
+    );
+  for (const year of ["0001", "2000", "9999"]) render(`${year}-01-01T00:00:00+09:00`);
+  render("2000-02-29T23:59:59+09:00");
+  for (const bad of [
+    "1900-02-29T23:59:59+09:00",
+    "2000-02-30T23:59:59+09:00",
+    `${eta}\n`,
+    "",
+    eta.replace("+09:00", "Z"),
+  ])
+    assert.throws(() => render(bad), /denied/);
+});
+
+import { createHash } from "node:crypto";
+
+test("T-05 omitted estimates preserve legacy intents and versionless replay", (t) => {
+  for (const simple of [true, false]) {
+    const { db, tools, input, config } = setup(t, simple);
+    const saved = tools.post(input);
+    const m = db.find("id=?", saved.message_id);
+    assert.ok(m);
+    const p = m.input;
+    const legacy = JSON.stringify([
+      config.conversation,
+      1,
+      config.id,
+      m.task_ref,
+      p.reply_ref,
+      "progress",
+      input.text,
+      config.scope,
+      config.range,
+      config.due,
+      1,
+      p.claim_ref,
+    ]);
+    assert.equal(
+      db.sql.prepare("SELECT intent FROM messages WHERE id=?").get(m.message_id)?.intent,
+      legacy,
+    );
+    if (simple)
+      assert.equal(
+        db.sql.prepare("SELECT intent FROM refs WHERE message=?").get(m.message_id)?.intent,
+        createHash("sha256")
+          .update(JSON.stringify(["progress", input.text]))
+          .digest("hex"),
+      );
+    db.sql
+      .prepare(
+        "UPDATE messages SET data=json_remove(data,'$.envelopeVersion','$.firstProgress') WHERE id=?",
+      )
+      .run(m.message_id);
+    assert.equal(tools.post(input).message_id, m.message_id);
+    assert.equal(db.find("id=?", m.message_id)?.envelopeVersion, undefined);
+    assert.equal(db.jobs().length, 2);
+  }
+});
+test("T-05 failure issuing a successor leaves the original reference unconsumed", (t) => {
+  const { db, tools, input } = setup(t, true);
+  db.sql.exec(
+    "CREATE TRIGGER abort_issue BEFORE INSERT ON refs BEGIN SELECT RAISE(ABORT,'abort_issue'); END",
+  );
+  assert.throws(() => tools.post(input, { estimateAt: eta }), /abort_issue/);
+  assert.equal(db.jobs().length, 1);
+  assert.throws(() => tools.receipt({ request_ref: input.request_ref }));
+  db.sql.exec("DROP TRIGGER abort_issue");
+  let request_ref = input.request_ref;
+  for (const estimateAt of ["1970-01-01T09:00:02+09:00", later, eta]) {
+    const saved = tools.post({ ...input, request_ref }, { estimateAt });
+    const m = db.find("id=?", saved.message_id);
+    assert.ok(m);
+    assert.equal(m.estimateAt, estimateAt);
+    db.record(m, "display", "bot");
+    request_ref = saved.request_ref;
+  }
+});
+test("T-03 rejected requests leave no tasks, permits consumed or jobs", (t) => {
+  const { db } = fixture(t, "daily");
+  let confirmed = 0;
+  const request = { ...msg, kind: "request" };
+  for (const text of ["\0", "a".repeat(8193), "\r"]) {
+    assert.throws(() => db.post("orca", { ...request, text }, () => confirmed++));
+  }
+  assert.throws(() => db.post("orca", request, undefined, { estimateAt: eta }), /denied/);
+  assert.equal(confirmed, 0);
+  assert.equal(db.jobs().length, 0);
+  assert.equal(db.sql.prepare("SELECT 1 FROM tasks").get(), undefined);
+  db.post("orca", request, () => confirmed++);
+  assert.equal(confirmed, 1);
+});
