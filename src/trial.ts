@@ -155,6 +155,10 @@ export const directSchema = schema.omit({ version: true }).extend({
     until: z.int().positive(),
   }),
 });
+export const inspectionSchema = schema
+  .extend({ version: z.enum(["1.4.312", "1.4.313"]) })
+  .or(directSchema);
+
 export function prepareDirect(files: Files, now: number, existing = false) {
   const raw = files.read("trial.json"),
     config = directSchema.parse(uniqueJson(raw)),

@@ -49,6 +49,10 @@ export function directDelivery(
         x.registration.range === m.range &&
         db.now() < x.registration.due,
     );
+    if (x.task_ref) {
+      const expires = sql.prepare("SELECT expires FROM tasks WHERE id=?").get(x.task_ref)?.expires;
+      check(typeof expires === "number" && db.now() < expires);
+    }
     return x;
   }
   function matches(row: Awaited<ReturnType<typeof latestRun>>, id: string) {

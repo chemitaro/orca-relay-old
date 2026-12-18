@@ -84,3 +84,18 @@ test("T-05 expiry at renewal transaction cannot create a fresh life", async (t) 
   assert.equal(h.active(), undefined);
   assert.equal(calls.length, 1);
 });
+
+test("initial challenge must finish within five minutes of arm", async (t) => {
+  const { db, clock } = fixture(t);
+  const { net } = transport();
+  const h = new TrialSubscriptions(db, Buffer.alloc(32), net);
+  h.arm();
+  clock.ms += 299000;
+  net.send = async (_u, ip, p, before) => {
+    before(ip);
+    clock.ms += 2000;
+    return { status: 200, body: p.body };
+  };
+  await assert.rejects(h.subscribe(sub()));
+  assert.equal(h.active(), undefined);
+});

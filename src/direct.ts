@@ -177,6 +177,12 @@ export async function startDirect(mode: string, b: Boundary) {
       execute,
       () => connected() && h.row()?.revision,
     );
+    // A renewal retains the destination life. The write itself still requires its exact revision.
+    const notificationTarget = directTarget(
+      () => uniqueJson(files.read("attach.json")),
+      execute,
+      () => active() && h.row()?.life,
+    );
     async function business<T>(action: (valid: () => void) => T) {
       // Invalid inputs are ordinary tool errors. A failed target check closes the route.
       let rejected = false;
@@ -242,7 +248,20 @@ export async function startDirect(mode: string, b: Boundary) {
         now,
         valid,
         source.pendingKey,
-        async (op, key) => {
+        async (op, key, messageId) => {
+          if (op === "receipt" && messageId) {
+            const msg = db.find("id=?", messageId);
+            const latest = db.find("room=? ORDER BY seq DESC LIMIT 1", db.current().conversation);
+            check(
+              msg?.task_ref &&
+                msg.task_ref === latest?.task_ref &&
+                (msg.from === "orca" ||
+                  db.sql
+                    .prepare("SELECT 1 FROM evidence WHERE id=? AND kind='fetch'")
+                    .get(messageId)),
+            );
+            return readReceipt(db, "orca", { message_id: messageId });
+          }
           if (op === "receive") return delivery.receive();
           check(key);
           if (op === "receipt") return readReceipt(db, "orca", { client_msg_id: key });
@@ -274,13 +293,15 @@ export async function startDirect(mode: string, b: Boundary) {
           if (msg.from === "dot") await delivery.dispatch(id);
           else {
             retry = Number(db.sql.prepare("SELECT n FROM events WHERE id=?").get(id)?.n) > 0;
-            await target.perform(async (valid) => {
+            await notificationTarget.perform(async (valid) => {
+              if (!enabled()) return;
+              const revision = h.row()?.revision;
               await deliver(
                 h,
                 id,
                 (slot) => {
                   valid();
-                  return active(slot) && enabled();
+                  return active(slot) && (enabled() || h.row()?.revision !== revision);
                 },
                 sync,
               );
@@ -330,7 +351,11 @@ export async function startDirect(mode: string, b: Boundary) {
       if (closing || life.state() === "stop" || supervisor?.closed()) return;
       now();
       const phase = quota.state();
-      if (phase === "drain" && life.state() === "drain" && now() < c.due) return;
+      if (phase === "drain") {
+        if (only()) return stop("limit_or_invalid");
+        if (life.state() === "active") drain();
+        return;
+      }
       if (phase !== "active") return stop("limit_or_invalid");
       const row = h.active();
       quota.warn(row?.until);

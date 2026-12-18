@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { preflight } from "../src/trial.ts";
+import { inspectionSchema, preflight } from "../src/trial.ts";
 import { directFiles, files, now } from "./trial.ts";
 
 test("T-01 valid offline trial needs only reads", () => {
@@ -14,6 +14,9 @@ import { readFileSync } from "node:fs";
 import { sample } from "./trial.ts";
 
 test("T-01 legacy profiles are inspection-only for every version", () => {
+  for (const version of ["1.4.312", "1.4.313"])
+    assert.deepEqual(inspectionSchema.parse({ ...sample, version }), { ...sample, version });
+  assert.throws(() => inspectionSchema.parse({ ...sample, version: "unknown" }));
   const run = (version: string) =>
     preflight(["--preflight", "trial.json"], () => files({ ...sample, version }), now);
   assert.deepEqual([run("1.4.313"), run("1.4.312")], [1, 1]);

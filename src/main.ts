@@ -287,10 +287,10 @@ import { uniqueJson } from "./target.ts";
 import {
   databaseFiles,
   directSchema,
+  inspectionSchema,
   preflight,
   prepareDirect,
   privateFiles,
-  schema,
 } from "./trial.ts";
 
 function processAlive(pid: number) {
@@ -343,7 +343,7 @@ async function trialMain(args: string[]) {
   process.umask(0o077);
   if (args[0] === "--inspect") {
     const raw = files.read("trial.json");
-    const config = schema.or(directSchema).parse(uniqueJson(raw));
+    const config = inspectionSchema.parse(uniqueJson(raw));
     const names = [
       "forwarder",
       "bot",

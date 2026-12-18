@@ -33,7 +33,9 @@ type Boundary = {
     handle: (r: Request) => Promise<Response>,
   ) => Promise<(reply?: Request) => void>;
 };
-export function registration(c: Trial | z.infer<typeof directSchema>): Registration {
+export function registration(
+  c: Omit<Trial, "version"> | z.infer<typeof directSchema>,
+): Registration {
   const party = (s: string, connection: string) => ({
     connection,
     producer: `${c.trial}-${s}`,

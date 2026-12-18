@@ -1,5 +1,5 @@
 import { createHash, createHmac } from "node:crypto";
-import { existsSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { setTimeout as wait } from "node:timers/promises";
 import { z } from "zod";
@@ -44,7 +44,7 @@ export function receiverPort(
   now: () => number,
   valid: () => boolean,
   pending: () => unknown,
-  invoke: (op: Operation, key?: string) => Promise<unknown>,
+  invoke: (op: Operation, key?: string, messageId?: string) => Promise<unknown>,
 ) {
   const tokens = new Map<string, number>();
   return async (r: Request) => {
@@ -80,12 +80,20 @@ export function receiverPort(
           now() < at + 30000 &&
           equal(r.headers.get("x-signature") ?? "", proof(s, nonce, op, body)),
       );
-      const key =
+      const selector = op === "receive" ? {} : uniqueJson(body);
+      check(op !== "receive" || body === "");
+      const byKey = z.strictObject({ client_msg_id: ref });
+      const query =
         op === "receive"
           ? undefined
-          : z.strictObject({ client_msg_id: ref }).parse(uniqueJson(body)).client_msg_id;
-      check(op !== "receive" || body === "");
-      const result = await invoke(op, key);
+          : op === "receipt"
+            ? byKey.or(z.strictObject({ message_id: ref })).parse(selector)
+            : byKey.parse(selector);
+      const result = await invoke(
+        op,
+        query && "client_msg_id" in query ? query.client_msg_id : undefined,
+        query && "message_id" in query ? query.message_id : undefined,
+      );
       check(valid());
       return Response.json(result);
     } catch {
@@ -100,6 +108,7 @@ export async function receiverCall(
   send: (r: Request) => Promise<Response>,
   op: Operation | "check",
   saved: (trialKey?: string) => string,
+  messageId?: string,
 ) {
   check(chat === s.mapping.chat);
   checkChats(s.mapping, resultOf(await self(["bot", "chats", "--json"]), s.mapping), true);
@@ -120,7 +129,15 @@ export async function receiverCall(
   const { nonce, key } = z
     .strictObject({ nonce: ref, key: ref.optional() })
     .parse(await call("nonce", ""));
-  const body = op === "receive" ? "" : JSON.stringify({ client_msg_id: saved(key) });
+  check(messageId === undefined || op === "receipt");
+  const body =
+    op === "receive"
+      ? ""
+      : JSON.stringify(
+          messageId === undefined
+            ? { client_msg_id: saved(key) }
+            : { message_id: ref.parse(messageId) },
+        );
   return call(op, body, { "x-nonce": nonce, "x-signature": proof(s, nonce, op, body) });
 }
 export function quote(message_id: string, kind: string, number: string, text: string) {
@@ -137,7 +154,8 @@ export function quote(message_id: string, kind: string, number: string, text: st
 async function main() {
   const [path, name, ...extra] = process.argv.slice(2);
   const op = z.enum(["check", "send", "receive", "receipt"]).parse(name);
-  check(path && !extra.length);
+  const byId = op === "receipt" && extra.length === 1 && extra[0] === "--by-id";
+  check(path && (!extra.length || byId));
   const files = privateFiles(path),
     c = directSchema.parse(uniqueJson(files.read("trial.json"))),
     m = attachment.parse(uniqueJson(files.read("attach.json")));
@@ -181,9 +199,10 @@ async function main() {
       })
       .parse(uniqueJson(privateRead(pathKey, true))).value;
   }
+  const messageId = byId ? ref.parse(readFileSync(0, "utf8").trim()) : undefined;
   const start = performance.now();
   for (;;) {
-    const result = await receiverCall(settings, chat, self, local, op, saved);
+    const result = await receiverCall(settings, chat, self, local, op, saved, messageId);
     if (op === "receive") {
       const value = z
         .union([
@@ -201,6 +220,7 @@ async function main() {
       continue;
     }
     if (
+      !byId &&
       op === "receipt" &&
       z.object({ message_id: ref, queued: z.int() }).safeParse(result).success
     )

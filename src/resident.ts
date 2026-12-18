@@ -94,19 +94,19 @@ export function residentState(db: Ledger, c: Config, control: Control, init = fa
     });
   }
   let draining = false;
-  function owner(stopped: boolean) {
+  function owner(stopped: boolean, until = c.due) {
     const row = sql
       .prepare("SELECT * FROM resident WHERE epoch=? AND owner=? AND stopped=?")
       .get(epoch, process.pid, Number(stopped));
     check(
-      row && control.allowed() === !stopped && db.now() >= Number(row.last) && db.now() < c.due,
+      row && control.allowed() === !stopped && db.now() >= Number(row.last) && db.now() < until,
     );
     return row;
   }
   const own = () => owner(false);
   function monitorOwner() {
     if (draining && control.resources) verifyOriginal(sql, control.resources, "operation.json");
-    return owner(draining);
+    return owner(draining, c.end);
   }
   function stop(drain = false) {
     try {

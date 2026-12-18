@@ -97,3 +97,50 @@ test("T-08 a lost claim and a lost post recover only the immediate successor", (
   config.generation++;
   assert.throws(() => tools.receipt({ request_ref: ref }));
 });
+
+import { directDelivery } from "../src/display.ts";
+import { attachment, directTarget } from "../src/target.ts";
+import { directCli, directMapping } from "./raw.ts";
+
+test("saved result cannot launch after the processing lease expires", async (t) => {
+  const { db, clock, config } = fixture(t, "daily");
+  directCases(db, "daily", () => true);
+  const { message_id, task_ref } = db.post("orca", { ...msg, kind: "request" });
+  const reply_ref = db.get("dot", message_id).reply_via?.reply_ref;
+  const processing_generation = 1;
+  const { claim_ref, expires } = db.claim("dot", { message_id, task_ref, processing_generation });
+  const work = { ...msg, reply_ref, claim_ref, processing_generation, task_ref };
+  const start = db.post("dot", { ...work, kind: "progress", client_msg_id: "start" });
+  const first = db.find("id=?", start.message_id);
+  assert.ok(first);
+  db.record(first, "display", "bot");
+  const saved = db.post("dot", {
+    ...work,
+    kind: "result",
+    scope_ref: config.scope,
+    client_msg_id: "result",
+  });
+  const m = attachment.parse(directMapping);
+  let launches = 0;
+  const execute = async (args: string[]) => JSON.stringify(directCli(args));
+  const delivery = directDelivery(
+    db,
+    m,
+    "shell",
+    execute,
+    directTarget(
+      () => m,
+      execute,
+      () => true,
+    ),
+    (_id, launch) => {
+      launches++;
+      return launch();
+    },
+    () => {},
+  );
+  clock.ms = expires;
+  await delivery.dispatch(saved.message_id);
+  assert.equal(launches, 0);
+  assert.equal(db.receipt("dot", { message_id: saved.message_id }).delivery, "held");
+});

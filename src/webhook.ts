@@ -312,7 +312,8 @@ export class Subscriptions {
       const current = this.row();
       check(
         this.permitted() &&
-          (!(this instanceof TrialSubscriptions) || !old || this.db.now() < old.until) &&
+          (!(this instanceof TrialSubscriptions) ||
+            (old ? this.db.now() < old.until : !this.expired())) &&
           current?.revision === row.revision &&
           current.id === id &&
           current.state === "checking" &&
@@ -402,7 +403,12 @@ export class TrialSubscriptions extends Subscriptions {
     this.deadline = this.db.now() + 300000;
   }
   expired() {
-    return !!this.deadline && !this.row() && this.db.now() >= this.deadline;
+    const row = this.row();
+    return (
+      !!this.deadline &&
+      (!row || (row.state === "checking" && row.revision === 1)) &&
+      this.db.now() >= this.deadline
+    );
   }
   override async subscribe(input: unknown) {
     const p = subscribe.parse(input);

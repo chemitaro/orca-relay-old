@@ -74,7 +74,7 @@ Dot と、依頼元の固定会話を、カスタム MCP（Secure MCP Tunnel の
 
 - 対象、契約、承認した版（SHA）、検証先（専用の Dot、専用の固定会話、専用の Tunnel）
 - 合成の文（付録 A）と、許容する書込（宛先・種別・親・許可範囲）
-- 読む履歴（固定会話の末尾3行と、その Automation の最新の run 一件だけ）
+- 読み取る範囲は、固定会話の末尾3行、専用 Automation の設定と最新の run 一件、自己照合と固定先検査の `bot chats`（Bot 指定あり・なし）の内部一覧取得と各会話の抜粋を含む全対象です。一覧から後で絞り込む場合も、取得する全範囲の許可と専有を事前に確認します。他の会話が混ざる、または範囲を特定できない場合は実行しません。
 - 操作、上限（時間・起動・費用）、残すものと削除の対象、撤回と復旧の方法
 
 本人に頼む操作は、関門の前に次の形でまとめて一度に出します（例）。
@@ -141,13 +141,7 @@ done
 
 1. 依頼元の全権のエージェントを持つ Orca の Bot に、Home でない専用の会話を一つ用意します。普段用は試験と別の会話です。ほかの稼働会話との共有、他の自動入力、外部連携を持たないこと。
 2. その会話の Bot に、付録 B-2 の使い方を準備の段で設定します。登録のあとは、本人の直接の入力と固定の Automation 以外を、その会話に入れません。
-3. 会話の中で、受信クライアントの自己照合を一度行います。
-   ```sh
-   node <中継>/src/receiver.ts <専用ディレクトリ>/trial.json check
-   ```
-   - 期待：`{"verified":true}`。会話の ID（`ORCA_AGENT_SESSION_ID`）が `attach.json` の `chat` と同じで、`bot chats --json` の `self=true` の行が一つ、非 Home、開いていること。
-   - 失敗：標準エラーに `denied`、exit 1。別の会話、`/clear` で交代した会話、識別できない会話では使いません。
-4. 同じ会話で `orca agent read orca_session_id:<会話ID> --limit 3 --json` を一度読み、上の `check` の呼出しの tool の名前を控え、`trial.json` の `tool` に入れます。中継は、送信と表示の照合で、この名前と一致する呼出しだけを受け付けます。
+3. 固定会話でコマンドを実行するツールの登録名を控えます。自己照合は 3-8 で行います。
 
 ### 3-5. Automation
 
@@ -187,7 +181,7 @@ orca automations create --name <別名> --bot <Bot の名前> --runs-in chat:<�
 | `dotPort` / `botPort` | 異なる2つのポート（1024〜65535） |
 | `origin` | 許可する HTTPS の Origin（パスなし） |
 | `executable` / `executableHash` | Orca の CLI の絶対パス（名前が `orca`）と、その実体の SHA-256 |
-| `tool` | 3-4 で控えた tool の名前 |
+| `tool` | 3-4 で控えた登録名。3-8 の自己照合後に実測値で確定 |
 | `reconciliation` | `{"approved":true,"from":<照合の開始>,"until":<照合の終わり>}`。`approved ≤ from < until ≤ end`。停止後の照会（6-4）ができる期間 |
 | `cleanupOwner` | 撤収の担当の別名 |
 | `forwarder` / `bot` / `seal` / `receiver` | そのまま（資格ファイルの固定の名前） |
@@ -196,7 +190,15 @@ orca automations create --name <別名> --bot <Bot の名前> --runs-in chat:<�
 
 ### 3-8. 事前検査と機能の検査
 
-台帳がまだない状態で、順に行います。
+3-6 と 3-7 のファイルをそろえた後、固定会話の中で、受信クライアントの自己照合を一度行います。
+   ```sh
+   node <中継>/src/receiver.ts <専用ディレクトリ>/trial.json check
+   ```
+   - 期待：`{"verified":true}`。会話の ID（`ORCA_AGENT_SESSION_ID`）が `attach.json` の `chat` と同じで、`bot chats --json` の `self=true` の行が一つ、非 Home、開いていること。
+   - 失敗：標準エラーに `denied`、exit 1。別の会話、`/clear` で交代した会話、識別できない会話では使いません。
+担当が同じ会話を `orca agent read orca_session_id:<会話ID> --limit 3 --json` で一度読み、直前の `check` の呼出しの tool 名を確定して `trial.json` の `tool` を更新します。名前を識別できなければ中止します。中継は、送信と表示の照合で、この名前と一致する呼出しだけを受け付けます。
+
+台帳がまだない状態で、確定した設定に対して順に行います。
 
 ```sh
 node <中継>/src/main.ts --preflight <専用ディレクトリ>/trial.json
@@ -307,6 +309,7 @@ node <中継>/src/main.ts --check-b <専用ディレクトリ>/trial.json
 ### 4-4. 照会（確認だけが失われたとき）
 
 - 固定会話の側：送信の応答が失われたら、`send` を繰り返さず `receipt` だけを呼びます。保存したキー（`pending.json`）で同じ投稿を引きます。`send` は控えが残っている間は新しい送信を拒否します。`receipt` が `message_id` と `queued` を返すと控えは消えます。
+- 固定会話で現在の案件の送信済み・取得済み発言を再照会するには、`node <中継>/src/receiver.ts <専用ディレクトリ>/trial.json receipt --by-id` を使い、標準入力に確認済みの `message_id` 一つを渡して入力を閉じます。本文や ID をコマンドに埋め込みません。未取得の相手の発言と別案件は拒否されます。この操作は `pending.json` を変更しません。
 - Dot の側：`get_receipt` を `message_id` か `client_msg_id` で引きます。8秒以上あけ、受理から120秒と実効期限を越えません。一時的なエラーは同じキーで照会だけを続けます。見つからないことを未送信の証明にしません。
 - `queued`（保存と予約）、`target_admitted`（受付）、`fetch`（取得）、`display`（表示）、未確認（`missing`）を混同しません。`target_observed` を表示の代わりにしません。
 
@@ -386,6 +389,8 @@ printf '%s\n' '{"command":"status"}' '{"command":"notices"}' | node <中継>/src
 | `remaining` / `launches` / `cents` / `forecast` | 起動の残り、累計、費用 |
 | `key_until` / `approval_until` / `subscription_until` | 各期限（購読は `active` のときだけ） |
 
+表示の失敗は運転中と停止後（6-4）の `notices` で確認します。`kind=display` の `id` が対象発言です。`action=display_timeout` は表示待ちの超過、`action=mismatch` は照合の不一致です。取得済みでも表示成功には数えません。
+
 期限の予告は、鍵と承認の24時間前と1時間前、購読の残り10分に、`status` と `notices` へ一度ずつ出ます。閾値の内で始めたときは直ちに出ます。`notices` にはほかに、到達・回答・成果・定期の progress の期限の超過が出ます。
 
 ### 5-6. 再起動と復帰
@@ -425,7 +430,7 @@ launchctl print gui/$(id -u)/<別名>
 
 ### 6-2. 緊急の停止
 
-最終期限、明示の `stop`、撤回、上限、時計の異常、照合の失敗、シグナル、標準入力の終了で、中継は直ちに全口と client を閉じます。中継を再起動しません。担当が Dot の画面で監視を解除し、待受が閉じていることを確かめます。確かめられなければ「未確認」として 7-2 に書きます。
+最終期限、明示の `stop`、撤回、上限、時計の異常、照合の失敗、シグナル、標準入力の終了で、中継は直ちに全口を閉じます。試験では、担当が 4-3 で別に起動した専用 tunnel-client を直ちにその端末で停止し、当該プロセスの終了と polling の停止を確認します。普段用では監督が専用 client を停止し、担当が終了を確認します。中継を再起動しません。担当が Dot の画面で監視を解除し、待受が閉じていることを確かめます。確かめられなければ「未確認」として 7-2 に書きます。
 
 ### 6-3. 照会専用（receipt_only）
 

@@ -176,6 +176,7 @@ function conversation(env: ReturnType<typeof setup>) {
     op: "send" | "receive" | "receipt",
     key = "",
     secret = b.files.read("receiver"),
+    messageId?: string,
   ) {
     const handler = ports.get(sample.botPort);
     assert.ok(handler);
@@ -196,6 +197,7 @@ function conversation(env: ReturnType<typeof setup>) {
       handler,
       op,
       () => key,
+      messageId,
     ) as Promise<Record<string, string>>;
   }
   async function tool(name: string, args: unknown) {
@@ -208,6 +210,10 @@ function conversation(env: ReturnType<typeof setup>) {
     await assert.rejects(receiver("send", key, "invalid"));
     const sent = await receiver("send", key);
     assert.ok(sent.message_id);
+    assert.equal(
+      (await receiver("receipt", "", undefined, sent.message_id)).message_id,
+      sent.message_id,
+    );
     assert.equal((await receiver("receipt", key)).message_id, sent.message_id);
     await app.tick();
     const packet = env.calls.at(-1);
@@ -224,7 +230,7 @@ function conversation(env: ReturnType<typeof setup>) {
   async function display(app: App, args: unknown) {
     const saved = await tool("post_message", args);
     assert.ok(saved.message_id, JSON.stringify(saved));
-    if ((args as { kind: string }).kind === "question") {
+    if ((args as { client_msg_id?: string }).client_msg_id === "q") {
       env.lose();
       await assert.rejects(tool("get_receipt", { client_msg_id: "q" }), /lost response/);
       advance(8000);
@@ -235,6 +241,7 @@ function conversation(env: ReturnType<typeof setup>) {
     const count = runs;
     await app.tick();
     assert.equal(runs, count + 1);
+    await assert.rejects(receiver("receipt", "", undefined, saved.message_id));
     const received = await receiver("receive");
     assert.ok(received.block.includes(saved.message_id));
     block = received.block;
@@ -243,6 +250,9 @@ function conversation(env: ReturnType<typeof setup>) {
     await app.tick();
     const receipt = await tool("get_receipt", { message_id: saved.message_id });
     assert.equal(receipt.display, b.now());
+    const observed = await receiver("receipt", "", undefined, saved.message_id);
+    assert.equal(observed.display, b.now());
+    assert.equal(observed.message_id, saved.message_id);
     assert.equal(runs, count + 1);
     return saved;
   }
@@ -303,9 +313,14 @@ test("T-11 trial reconciles the same question despite lost receipt and clock dri
   );
 });
 
-test("T-11 daily reopens idle SQLite, discovers the same subscription and stops before shutting down its client", async (t) => {
+for (const automatic of [false, true])
+  test(`T-11 daily reopens idle SQLite and drains before client shutdown (automatic=${automatic})`, (t) =>
+    dailyRoundTrip(t, automatic));
+
+async function dailyRoundTrip(t: TestContext, automatic: boolean) {
   const deadline = now + 6600000;
   const env = setup(t, "daily", {
+    due: now + 3300000,
     keyUntil: deadline,
     approvalUntil: deadline,
     end: deadline,
@@ -384,8 +399,22 @@ test("T-11 daily reopens idle SQLite, discovers the same subscription and stops 
     kind: "progress",
     text: "開始",
   });
+  let next = start.request_ref;
+  for (const n of [1, 2]) {
+    const question = await chat.display(app, {
+      request_ref: next,
+      kind: "question",
+      text: "質問" + n,
+    });
+    const note = await chat.send(app, "Dot 補足", "補足" + n, "note-" + n, true);
+    assert.equal(note.in_reply_to, question.message_id);
+    const answer = await chat.send(app, "Dot 回答", "回答" + n, "answer-" + n, true);
+    assert.equal(answer.in_reply_to, question.message_id);
+    next = question.request_ref;
+    assert.equal((await chat.tool("claim_task", { request_ref: next })).state, "started");
+  }
   const result = await chat.display(app, {
-    request_ref: start.request_ref,
+    request_ref: next,
     kind: "result",
     text: "成果",
   });
@@ -399,7 +428,9 @@ test("T-11 daily reopens idle SQLite, discovers the same subscription and stops 
   ];
   assert.deepEqual(await warnings(app), expected);
   assert.deepEqual(await warnings(app), expected);
-  await app.admin("drain");
+  if (!automatic) await app.admin("drain");
+  advance(now + 3300000 - b.now());
+  await app.tick();
   assert.equal(permit, false);
   advance(6000);
   await app.tick();
@@ -424,7 +455,7 @@ test("T-11 daily reopens idle SQLite, discovers the same subscription and stops 
   await app.close();
   await assert.rejects(startDirect("--serve-b", daily));
   assert.equal(children, 2);
-});
+}
 
 test("T-11 unknown run admission leaves only bounded receipts, never a second launch", async (t) => {
   const env = await attached(t);
@@ -571,3 +602,39 @@ test("T-11 authorization does not survive a target change at send", async (t) =>
   assert.equal(ports.size, 0);
   assert.deepEqual(await app.admin("jobs"), []);
 });
+
+for (const pause of [false, true])
+  test(`renewal during notification DNS retains the unwritten job (checking=${pause})`, async (t) => {
+    const env = await attached(t);
+    const { app, b, dot, ports, calls } = env;
+    const { receiver } = conversation(env);
+    await app.admin("authorize", { kind: "request", text: "計算", client_msg_id: "a" });
+    const sent = await receiver("send", "a");
+    const resolve = b.network.resolve;
+    const gate = Promise.withResolvers<void>();
+    const checking = Promise.withResolvers<void>();
+    let renewal: Promise<unknown> | undefined;
+    b.network.resolve = async (...args) => {
+      b.network.resolve = async (...challenge) => {
+        checking.resolve();
+        await gate.promise;
+        return resolve(...challenge);
+      };
+      renewal = dot("events/subscribe", { ...sub(25), arguments: { context_ref: sample.context } });
+      await checking.promise;
+      if (!pause) {
+        gate.resolve();
+        await renewal;
+      }
+      return resolve(...args);
+    };
+    await app.tick();
+    gate.resolve();
+    await renewal;
+    assert.equal(ports.size, 2);
+    assert.equal(calls.length, 2);
+    assert.equal(((await app.admin("jobs")) as { state: string }[])[0].state, "queued");
+    await app.tick();
+    assert.equal(calls.length, 3);
+    assert.equal(JSON.parse(calls[2].body.toString()).data.message_id, sent.message_id);
+  });

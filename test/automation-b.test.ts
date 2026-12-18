@@ -363,6 +363,7 @@ test("T-03 a completed or superseded operation cannot lend its permission", asyn
 });
 
 import { directDelivery } from "../src/display.ts";
+import { monitor } from "../src/monitor.ts";
 import { attachment } from "../src/target.ts";
 
 for (const mode of [
@@ -486,6 +487,15 @@ for (const mode of [
     const state = db.receipt("dot", { message_id });
     assert.equal(state.display, mode === "pass" ? 6000 : null);
     assert.equal(state.fetch, 1000);
+    if (mode === "expired" || mode === "truncated")
+      assert.ok(
+        monitor(db).some(
+          (n) =>
+            n.id === message_id &&
+            n.kind === "display" &&
+            n.action === (mode === "expired" ? "display_timeout" : "mismatch"),
+        ),
+      );
     assert.equal(!!stopped, mode !== "pass");
     assert.equal(runs, 1);
   });
