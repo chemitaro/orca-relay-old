@@ -3,9 +3,9 @@
   "id": "t-r0rm",
   "title": "普段用の中継を朝に起動してよいか（新しい世代、LaunchAgent の登録、初回の接続）",
   "kind": "decide",
-  "status": "open",
+  "status": "done",
   "created_at": "2026-12-18T16:01:50Z",
-  "updated_at": "2026-12-18T23:35:45Z",
+  "updated_at": "2026-12-18T23:47:40Z",
   "origin": {
     "by": "agent",
     "role": "coordinator"
@@ -42,7 +42,14 @@
   "links": [],
   "tags": [],
   "subtasks": [],
-  "resolution": null,
+  "resolution": {
+    "at": "2026-12-18T23:47:40Z",
+    "by": "agent",
+    "role": null,
+    "choice": null,
+    "note": null,
+    "record": "orca-relay coordinator report msg_01b846104331 (2026-12-19 08:45 JST launch, generation 2)"
+  },
   "history": [
     {
       "at": "2026-12-18T16:01:50Z",
@@ -91,6 +98,15 @@
       "note": null,
       "fields": [],
       "collection_id": "bb6733d0-eac7-4dca-b803-f1f6c964dfd4"
+    },
+    {
+      "at": "2026-12-18T23:47:40Z",
+      "by": "agent",
+      "role": null,
+      "action": "done",
+      "target": null,
+      "note": null,
+      "fields": []
     }
   ]
 }
