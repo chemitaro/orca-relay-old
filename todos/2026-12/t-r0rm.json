@@ -3,9 +3,9 @@
   "id": "t-r0rm",
   "title": "普段用の中継を朝に起動してよいか（新しい世代、LaunchAgent の登録、初回の接続）",
   "kind": "decide",
-  "status": "open",
+  "status": "answered",
   "created_at": "2026-12-18T16:01:50Z",
-  "updated_at": "2026-12-18T17:00:33Z",
+  "updated_at": "2026-12-18T23:25:48Z",
   "origin": {
     "by": "agent",
     "role": "coordinator"
@@ -71,6 +71,15 @@
       "action": "updated",
       "target": null,
       "note": "起動する版：main 6797eb2 以降。常駐の直し（PR #20・#21）と包み v2（PR #22）を含み、3件とも CTO がマージ済み。直しの PR の番号とマージの有無はこれで埋まった。朝に書き足すのは、Mac の負荷の判定（mac-resources）だけ。",
+      "fields": []
+    },
+    {
+      "at": "2026-12-18T23:25:48Z",
+      "by": "human",
+      "role": null,
+      "action": "answered",
+      "target": null,
+      "note": "A（負荷が ok か caution で直しがマージ済みなら起動する）",
       "fields": []
     }
   ]
