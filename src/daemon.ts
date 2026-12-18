@@ -242,19 +242,38 @@ export async function adminServer(
   chmodSync(path, 0o600);
   return () => server.close();
 }
+const phase = z.enum(["active", "drain", "stop"]);
+const count = z.int().nonnegative();
+const warning = z.strictObject({
+  kind: z.enum(["key", "approval", "subscription"]),
+  deadline: count,
+  lead: count,
+});
+const receipt = z.strictObject({
+  phase: z.literal("stop"),
+  delivery: z.enum(["accepted", "held"]),
+  held_reason: z.string().nullable(),
+  queued: count,
+  fetch: count.nullable(),
+  question: z.enum(["answered", "unanswered"]).nullable(),
+  missing: z.array(z.enum(["target_admitted", "callback_accepted", "fetch", "display"])),
+});
 function response(command: string, raw: string) {
   const value = uniqueJson(raw);
-  if (value && typeof value === "object" && "result" in value)
-    return z
-      .strictObject({
-        result: z.enum(command === "attach" ? ["ok", "denied", "idle_closed"] : ["denied", "ok"]),
-      })
-      .parse(value);
+  if (value && typeof value === "object" && "result" in value) {
+    const result =
+      command === "attach"
+        ? z.enum(["ok", "denied", "idle_closed"])
+        : ["arm", "stop", "drain"].includes(command)
+          ? z.enum(["ok", "denied"])
+          : z.literal("denied");
+    return z.strictObject({ result }).parse(value);
+  }
   switch (command) {
     case "status":
       return z
-        .object({
-          phase: z.string(),
+        .strictObject({
+          phase: z.enum(["active", "drain", "stop", "receipt_only"]),
           ready: z.boolean(),
           attached: z.boolean(),
           business: z.boolean(),
@@ -267,27 +286,75 @@ function response(command: string, raw: string) {
             "succeeded",
             "idle_closed",
           ]),
-          subscription: z.string(),
-          reason: z.string(),
-          launches: z.int(),
+          subscription: z.enum(["none", "checking", "active", "off"]),
+          subscription_until: z.iso.datetime().nullable(),
+          reason: z.enum([
+            "receipt_only",
+            "drain",
+            "stop",
+            "client",
+            "discovery",
+            "subscription",
+            "attachment",
+            "ready",
+          ]),
+          launches: count,
+          retries: count,
+          cents: count,
+          forecast: count,
+          last: count,
+          reported: count,
+          reads: z.literal(0),
+          display_pending: z.boolean(),
+          remaining: z.int(),
+          tools: z.boolean(),
+          events: z.boolean(),
+          warnings: z.array(warning),
+          key_until: count,
+          approval_until: count,
+          pending: count,
+          challenges: count,
         })
-        .passthrough()
+        .refine((row) => (row.subscription === "active") === (row.subscription_until !== null))
         .parse(value);
     case "jobs":
+      return z
+        .array(
+          z.strictObject({
+            id: ref,
+            state: z.enum(["queued", "sending", "accepted", "held", "unsubscribed"]),
+            reason: z.string().nullable(),
+          }),
+        )
+        .parse(value);
     case "notices":
-      return z.array(z.record(z.string(), z.unknown())).parse(value);
+      return z
+        .array(
+          z.union([
+            warning,
+            z.strictObject({
+              id: ref,
+              kind: z.string(),
+              due: count,
+              detected: count,
+              action: z.string(),
+              last_kind: z.string(),
+              last_at: count,
+              missing: z.array(z.string()),
+            }),
+          ]),
+        )
+        .parse(value);
     case "usage":
-      return z.enum(["active", "drain", "stop"]).parse(value);
+      return phase.parse(value);
     case "reserve":
       return z.strictObject({ reserved: z.literal(true) }).parse(value);
     case "receipt":
       return z
-        .object({
-          phase: z.literal("stop"),
-          delivery: z.enum(["accepted", "held"]),
-          missing: z.array(z.string()),
-        })
-        .passthrough()
+        .union([
+          receipt.extend({ callback_accepted: count.nullable() }),
+          receipt.extend({ target_admitted: count.nullable(), display: count.nullable() }),
+        ])
         .parse(value);
     default:
       throw Error("unknown");

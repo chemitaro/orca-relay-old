@@ -136,7 +136,7 @@ export function resultOf(raw: string, m: Attachment) {
     .object({
       id: ref,
       ok: z.literal(true),
-      _meta: z.object({ runtimeId: z.literal(m.runtimeId) }),
+      _meta: z.object({ runtimeId: z.string().pipe(z.literal(m.runtimeId)) }),
       result: z.record(z.string(), z.unknown()),
     })
     .parse(uniqueJson(raw)).result;
@@ -156,7 +156,7 @@ export function directTarget(
   }
   async function verify(valid: () => void, between?: () => Promise<void>) {
     valid();
-    let stage: "show" | "chats" = "show",
+    let stage: "show" | "chats" | undefined = "show",
       start = mono(),
       parsed = false;
     try {
@@ -172,6 +172,7 @@ export function directTarget(
         ),
       );
       record(stage, true, mono() - start);
+      stage = undefined;
       if (between) {
         await between();
         valid();
@@ -186,15 +187,21 @@ export function directTarget(
       checkChats(m, result);
       record(stage, true, mono() - start);
     } catch (e) {
-      record(
-        stage,
-        parsed
-          ? "mismatch"
-          : e instanceof Error && e.name === "TimeoutError"
-            ? "timeout"
-            : "unknown",
-        mono() - start,
-      );
+      if (stage)
+        record(
+          stage,
+          parsed ||
+            (e instanceof z.ZodError &&
+              e.issues.some(
+                (issue) =>
+                  issue.path.join(".") === "_meta.runtimeId" && issue.code === "invalid_value",
+              ))
+            ? "mismatch"
+            : e instanceof Error && e.name === "TimeoutError"
+              ? "timeout"
+              : "unknown",
+          mono() - start,
+        );
       throw e;
     }
   }

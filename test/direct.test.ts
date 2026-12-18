@@ -1242,6 +1242,23 @@ for (const outcome of [
     assert.deepEqual(checks, []);
     probe.resolve(outcome);
     await Promise.all([checking, duplicate]);
+    await Promise.allSettled([work]);
+    const rows = await savedEvents(boundary.file);
+    const last = (event: string) => rows.findLast((r) => r.event === event);
+    assert.equal(last("probe")?.value, outcome);
+    assert.equal(last("probe")?.ms, 1000);
+    assert.equal(last("age")?.ms, 4000);
+    assert.ok(rows.some((r) => r.event === "tick" && r.ms === 3000));
+    if (outcome !== "200") {
+      assert.equal(
+        rows.some(
+          (r) => r.event === "closure" && r.value === (outcome === "child_exit" ? "exit" : "probe"),
+        ),
+        true,
+      );
+      assert.equal(last("idle")?.value, true);
+    }
+
     if (outcome === "200") {
       await work;
       assert.equal(ports.size, 2);
@@ -1364,6 +1381,24 @@ for (const order of ["stale", "fail", "pass", "fresh"])
         lost ? { result: "unknown", attempt: token } : { result: success ? "ok" : "idle_closed" },
       );
       assert.equal((await status(token)).attach_result, success ? "succeeded" : "idle_closed");
+      const rows = await savedEvents(boundary.file);
+      assert.deepEqual(
+        rows.filter((r) => r.event === "admin").map((r) => r.value),
+        ["received", lost ? "disconnect" : "sent"],
+      );
+      for (const stage of [
+        "owner",
+        "hash",
+        "show",
+        "chats",
+        ...(success ? ["listen", "commit"] : ["close"]),
+      ]) {
+        assert.ok(
+          rows.some((r) => r.event === stage && r.value === true && r.ms !== null),
+          stage,
+        );
+      }
+      assert.ok(!JSON.stringify(rows).includes(token));
       assert.equal(requests, 1);
       assert.equal(opens, Number(success));
       assert.equal(ports.size, success ? 2 : 0);
@@ -1388,6 +1423,11 @@ for (const fault of ["show", "chats", "read", "timeout"])
     const tick = app.tick();
     await assert.rejects(attach());
     await tick;
+    const rows = await savedEvents(boundary.file);
+    assert.equal(
+      rows.findLast((r) => r.event === (fault === "chats" ? "chats" : "show"))?.value,
+      fault === "read" ? "unknown" : fault === "timeout" ? "timeout" : "mismatch",
+    );
     assert.deepEqual(checks, fault === "chats" ? ["show", "chats"] : ["show"]);
     assert.equal(counts().permit, false);
     assert.equal(ports.size, 0);
@@ -1408,10 +1448,11 @@ for (const stage of ["show", "chats", "listen"])
       const { app, attach, boundary, child, counts, status, ports, advance } = await managed(t);
       const listen = boundary.listen;
       let opens = 0;
+      let stopping: Promise<unknown> | undefined;
       async function interrupt() {
         child.ready = async () => "timeout";
         await app.tick();
-        if (fault === "stop") await app.admin("stop");
+        if (fault === "stop") stopping = app.admin("stop");
         if (fault === "change") boundary.files.executableHash = () => "changed";
         if (fault === "clock") {
           advance(100);
@@ -1433,6 +1474,7 @@ for (const stage of ["show", "chats", "listen"])
       };
       if (fault === "timeout") assert.deepEqual(await attach(), { result: "idle_closed" });
       else await assert.rejects(attach());
+      await stopping;
       assert.equal(opens, Number(stage === "listen"));
       assert.equal(counts().permit, fault === "timeout");
       assert.equal((await status()).subscription, fault === "timeout" ? "active" : "off");
@@ -1512,12 +1554,18 @@ test("T-21 shutdown and explicit stop invalidate a late listen before ownership 
   };
   const run = attach();
   await started.promise;
-  await app.admin("stop");
+  let confirmed = false;
+  const stopping = app.admin("stop").then(() => {
+    confirmed = true;
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+  const early = confirmed;
   assert.equal(counts().permit, false);
   const closing = app.close();
   release.resolve();
   await assert.rejects(run);
-  await closing;
+  await Promise.all([closing, stopping]);
+  assert.equal(early, false);
   assert.equal(ports.size, 0);
   assert.equal(counts().stops, 1);
 });
@@ -1569,7 +1617,7 @@ for (const automatic of [false, true])
       if (fault === "renew")
         await dot("events/subscribe", { ...sub(25), arguments: { context_ref: sample.context } });
       if (fault === "credentials") boundary.files.values.set("receiver", "changed");
-      if (fault === "manual") await current.admin("stop");
+      const stopping = fault === "manual" ? current.admin("stop") : undefined;
       if (fault === "stale") advance(5000);
       else {
         child.ready = async () => "timeout";
@@ -1578,6 +1626,7 @@ for (const automatic of [false, true])
       resume.resolve();
       if (fault === "stale") await run;
       else await assert.rejects(run);
+      await stopping;
       assert.equal(ports.size, 0);
       assert.equal(counts().permit, fault === "stale");
       assert.equal(
@@ -1654,4 +1703,130 @@ test("T-21 show resumes into an outstanding check before chats", async (t) => {
   await running;
   assert.deepEqual(before, ["show"]);
   assert.deepEqual(calls, ["show", "chats"]);
+});
+test("T-20 status separates historical success from freshness lost during lookup", async (t) => {
+  const { attach, status, advance, boundary } = await managed(t);
+  await attach();
+  advance(3500);
+  boundary.control.allowed = () => {
+    advance(500);
+    return true;
+  };
+  const result = await status();
+  assert.equal(result.attach_result, "succeeded");
+  assert.equal(result.business, false);
+  assert.equal(result.ready, false);
+});
+test("T-20 accepted attach with lost management evidence cannot confirm denial", async (t) => {
+  const { attach, boundary, counts } = await managed(t);
+  const { DatabaseSync } = await import("node:sqlite");
+  boundary.execute = async (args) => {
+    using sql = new DatabaseSync(boundary.file);
+    sql.exec("DELETE FROM management");
+    return compatible(args);
+  };
+  await assert.rejects(attach(), { message: "unknown" });
+  assert.equal(counts().permit, false);
+});
+
+async function savedEvents(file: string) {
+  await new Promise((resolve) => setImmediate(resolve));
+  const { DatabaseSync } = await import("node:sqlite");
+  using sql = new DatabaseSync(file, { readOnly: true });
+  const rows = sql
+    .prepare("SELECT data FROM observations ORDER BY seq")
+    .all()
+    .map(
+      ({ data }) =>
+        JSON.parse(String(data)) as {
+          utc: number;
+          mono: number;
+          event: string;
+          value: string | boolean | null;
+          ms: number | null;
+          missing: boolean;
+        },
+    );
+  assert.ok(rows.length);
+  for (const row of rows) {
+    assert.equal(row.utc, now + row.mono);
+    assert.equal(row.missing, false);
+  }
+  return rows;
+}
+for (const mode of ["runtime", "missing", "stop"])
+  test(`T-19 show records one outcome before ${mode} interruption`, async (t) => {
+    const { app, boundary, child, attach, advance } = await managed(t);
+    const probe = Promise.withResolvers<boolean>();
+    let tick: Promise<unknown> | undefined;
+    boundary.execute = async (args) => {
+      const value = JSON.parse(compatible(args));
+      if (mode === "missing") delete value._meta.runtimeId;
+      else if (mode === "runtime") value._meta.runtimeId = "wrong-runtime";
+      else {
+        child.ready = () => probe.promise;
+        tick = app.tick();
+      }
+      advance(17);
+      return JSON.stringify(value);
+    };
+    const run = assert.rejects(attach());
+    await new Promise((resolve) => setImmediate(resolve));
+    if (mode === "stop") {
+      const stopping = app.admin("stop");
+      probe.resolve(true);
+      await Promise.all([tick, stopping]);
+    }
+    await run;
+    const rows = await savedEvents(boundary.file);
+    assert.deepEqual(
+      rows.filter((r) => r.event === "show").map((r) => [r.value, r.ms]),
+      [[mode === "runtime" ? "mismatch" : mode === "missing" ? "unknown" : true, 17]],
+    );
+    assert.ok(
+      rows.some((r) => r.event === "stop" && r.value === (mode === "stop" ? "manual" : "attach")),
+    );
+  });
+test("T-19 admin deadline is recorded without the request and T-20 preserves status", async (t) => {
+  const { app, boundary, advance, attach } = await managed(t);
+  await attach();
+  const value = JSON.parse(JSON.stringify(await app.admin("status", { attempt })));
+  for (const status of [
+    value,
+    { ...value, phase: "receipt_only", reason: "receipt_only", business: false, attached: false },
+  ]) {
+    const wire = Object.assign(new EventEmitter(), { end() {}, destroy() {} });
+    const response = adminClient("unused", '{"command":"status"}', {
+      credential: () => "fixture",
+      connect: () => wire as unknown as Socket,
+      now: boundary.mono,
+      alarm: () => () => {},
+    });
+    wire.emit("data", Buffer.from(JSON.stringify(status)));
+    wire.emit("end");
+    assert.deepEqual(await response, status);
+  }
+  const peer = Object.assign(new EventEmitter(), {
+    destroyed: false,
+    destroy() {
+      this.destroyed = true;
+      peer.emit("close");
+    },
+  });
+  adminConnection(peer as unknown as Socket, "fixture", app.admin, app.record, {
+    now: boundary.mono,
+    alarm: () => () => {},
+  });
+  peer.emit("data", Buffer.from("fixture-private"));
+  advance(10000);
+  peer.emit("end");
+  const rows = await savedEvents(boundary.file);
+  assert.deepEqual(
+    rows.filter((r) => r.event === "admin").map((r) => [r.value, r.mono]),
+    [
+      ["timeout", 10000],
+      ["disconnect", 10000],
+    ],
+  );
+  assert.ok(!JSON.stringify(rows).includes("fixture"));
 });

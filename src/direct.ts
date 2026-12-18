@@ -618,9 +618,13 @@ export async function startDirect(mode: string, b: Boundary) {
         if (!entryDenied) {
           if (operation.lost) record("close", false);
           closePort(provisional);
-          stop("attach");
-          if (!finish) throw Error("unknown");
-          finish("stopped", () => {});
+          try {
+            stop("attach");
+            if (!finish) throw Error("unknown");
+            finish("stopped", () => {});
+          } catch {
+            throw Error("unknown");
+          }
         }
         throw e;
       } finally {
@@ -761,7 +765,10 @@ export async function startDirect(mode: string, b: Boundary) {
     async function admin(command: string, data?: unknown, deadline?: number) {
       if (command === "stop") {
         stop("manual");
-        return shutdown;
+        await shutdown;
+        await completion;
+        await portsClosed();
+        return;
       }
       if (command === "drain") {
         if (attaching && state) {
@@ -778,60 +785,63 @@ export async function startDirect(mode: string, b: Boundary) {
       }
       if (command === "notices") return [...monitor(db), ...quota.notices()];
       if (command === "jobs") return db.jobs();
-      if (command === "status") {
-        const row = h.row(),
-          u = quota.totals();
-        return {
-          ...u,
-          reads: 0,
-          ready: ready(),
-          business: enabled(),
-          reason:
-            life.state() !== "active"
-              ? life.state()
-              : !ready()
-                ? "client"
-                : !tools || !events
-                  ? "discovery"
-                  : !row
-                    ? "subscription"
-                    : !enabled()
-                      ? "attachment"
-                      : "ready",
-          display_pending: delivery.busy(),
-          remaining: c.launchLimit - u.launches,
-          tools,
-          events,
-          warnings: quota.notices(),
-          key_until: c.keyUntil,
-          approval_until: c.approvalUntil,
-          phase: life.state(),
-          pending: pending - 1,
-          attached: !!closeBot,
-          ...(state
-            ? {
-                attaching,
-                attach_result: state.lookup(
-                  z
-                    .object({
-                      attempt: z
-                        .string()
-                        .regex(/^[a-f0-9]{32}$/)
-                        .optional(),
-                    })
-                    .strict()
-                    .optional()
-                    .parse(data)?.attempt,
-                ),
-              }
-            : {}),
-          subscription: row?.state ?? "none",
-          subscription_until: row?.state === "active" ? new Date(row.until).toISOString() : null,
-          challenges: db.sql
-            .prepare("SELECT count(*) n FROM reservations WHERE kind='challenge'")
-            .get()?.n,
+      if (command === "status")
+        return () => {
+          const business = enabled(),
+            fresh = ready(),
+            row = h.row(),
+            u = quota.totals();
+          return {
+            ...u,
+            reads: 0,
+            ready: fresh,
+            business: business && fresh,
+            reason:
+              life.state() !== "active"
+                ? life.state()
+                : !fresh
+                  ? "client"
+                  : !tools || !events
+                    ? "discovery"
+                    : !row
+                      ? "subscription"
+                      : !business
+                        ? "attachment"
+                        : "ready",
+            display_pending: delivery.busy(),
+            remaining: c.launchLimit - u.launches,
+            tools,
+            events,
+            warnings: quota.notices(),
+            key_until: c.keyUntil,
+            approval_until: c.approvalUntil,
+            phase: life.state(),
+            pending,
+            attached: !!closeBot,
+            ...(state
+              ? {
+                  attaching,
+                  attach_result: state.lookup(
+                    z
+                      .object({
+                        attempt: z
+                          .string()
+                          .regex(/^[a-f0-9]{32}$/)
+                          .optional(),
+                      })
+                      .strict()
+                      .optional()
+                      .parse(data)?.attempt,
+                  ),
+                }
+              : {}),
+            subscription: row?.state ?? "none",
+            subscription_until: row?.state === "active" ? new Date(row.until).toISOString() : null,
+            challenges: db.sql
+              .prepare("SELECT count(*) n FROM reservations WHERE kind='challenge'")
+              .get()?.n,
+          };
         };
-      }
       if (command === "usage" && life.state() !== "stop") return quota.usage(data);
       if (command !== "attach" || !state) check(active());
       if (command === "authorize") {
@@ -894,7 +904,7 @@ export async function startDirect(mode: string, b: Boundary) {
           (!enabled() || !ready() || backward || b.mono() >= deadline)
         )
           throw Error("unknown");
-        return result;
+        return typeof result === "function" ? result() : result;
       },
       tick: () => track(tick),
       closed: () => !attaching && !!supervisor?.closed(),

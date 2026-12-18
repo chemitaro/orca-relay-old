@@ -27,10 +27,12 @@ test("T-10 SQLite idle recovery preserves cumulative usage and a durable stop wi
   };
   const initial = residentState(db, config, control, true);
   initial.acquire(() => false);
+  initial.child(123);
   assert.throws(() => residentState(open(), config, control).acquire(() => true));
   const restored = open();
   const state = residentState(restored, config, control);
   state.acquire(() => false);
+  state.attempt();
   assert.equal(
     directBudget(
       restored,
@@ -966,5 +968,42 @@ test("T-20 incomplete, invalid and oversized requests never invoke", async () =>
     else wire.emit("data", fault === "invalid" ? Buffer.from([255]) : Buffer.alloc(65536, 32));
     wire.emit("end");
     assert.equal(calls, 0);
+  }
+});
+test("T-20 management success must match the requested command and complete payload", async () => {
+  const { adminClient } = await import("../src/daemon.ts");
+  for (const [command, value] of [
+    ...["status", "usage", "reserve", "receipt", "jobs", "notices", "other"].map((name) => [
+      name,
+      { result: "ok" },
+    ]),
+    ["jobs", [{}]],
+    ["notices", [{}]],
+    [
+      "status",
+      {
+        phase: "active",
+        ready: true,
+        attached: true,
+        business: true,
+        attaching: false,
+        attach_result: "succeeded",
+        subscription: "active",
+        reason: "ready",
+        launches: 0,
+      },
+    ],
+    ["receipt", { phase: "stop", delivery: "held", missing: [] }],
+  ]) {
+    const wire = new Wire();
+    const result = adminClient("unused", JSON.stringify({ command }), {
+      credential: () => "secret",
+      connect: () => wire as unknown as Socket,
+      now: () => 0,
+      alarm: () => () => {},
+    });
+    wire.emit("data", Buffer.from(JSON.stringify(value)));
+    wire.emit("end");
+    assert.deepEqual(await result, { result: "unknown" }, String(command));
   }
 });

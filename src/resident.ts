@@ -224,7 +224,7 @@ export function residentState(db: Ledger, c: Config, control: Control, init = fa
     db.tx(() => {
       const row = verifyResident(sql, c, control, db.now(), alive);
       bind();
-      ownedChild = row.child as number | null;
+      ownedChild = null;
       epoch = Number(row.epoch) + 1;
       check(
         sql
