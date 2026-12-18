@@ -263,3 +263,101 @@ test("T-07 renewal completed during show uses the current revision for the reser
   await a.dispatch(message_id);
   assert.equal(runs, 1);
 });
+
+import { directPrompt, directTarget } from "../src/target.ts";
+import { directCli, directMapping } from "./raw.ts";
+
+test("T-03 changing only the title and run timestamps permits a second operation", async () => {
+  const calls: string[] = [];
+  let count = 0,
+    revision = 1;
+  const target = directTarget(
+    () => directMapping,
+    async (args) => {
+      calls.push(args[1]);
+      const reply = directCli(args);
+      if (reply.result.automation) {
+        const a = reply.result.automation;
+        a.updatedAt += count;
+        Object.assign(a.bot.chat, { title: "new" });
+        if (count) Object.assign(a, { lastRunAt: count });
+      }
+      return JSON.stringify(reply);
+    },
+    () => revision,
+  );
+  for (let i = 0; i < 2; i++)
+    await target.perform(async (valid) => {
+      valid();
+      count++;
+    }, true);
+  assert.equal(count, 2);
+  assert.deepEqual(calls, Array(4).fill(["show", "chats"]).flat());
+  assert.equal(directMapping.expected.prompt, directPrompt);
+  await assert.rejects(
+    target.perform(async () => {
+      revision++;
+    }, true),
+  );
+});
+
+test("T-03 a changed owner, unknown execution field or unsafe destination never grants an operation", async () => {
+  for (const field of Object.keys(directMapping.expected).concat([
+    "unknown",
+    "owner",
+    "chat",
+    "home",
+    "forward",
+    "title",
+    "closed",
+    "wrongType",
+  ])) {
+    let effects = 0;
+    const target = directTarget(
+      () => directMapping,
+      async (args) => {
+        const reply = directCli(args);
+        if (reply.result.automation) {
+          const a = reply.result.automation;
+          if (field === "owner") reply.result.owner.selector.kind = "other";
+          else if (field === "unknown") Object.assign(a, { extraAgentArgs: "" });
+          else if (field === "chat") Object.assign(a.bot.chat, { homeIfGone: false });
+          else if (field === "forward") Object.assign(a.bot, { toConversation: "elsewhere" });
+          else if (field === "title") Object.assign(a.bot.chat, { title: 1 });
+          else if (field === "wrongType") Object.assign(a, { updatedAt: "1" });
+          else Reflect.deleteProperty(a, field);
+        } else if (field === "home" || field === "closed") reply.result.chats[0][field] = true;
+        return JSON.stringify(reply);
+      },
+      () => 1,
+    );
+    await assert.rejects(
+      target.perform(async () => {
+        effects++;
+      }),
+      field,
+    );
+    assert.equal(effects, 0);
+  }
+});
+
+test("T-03 a completed or superseded operation cannot lend its permission", async () => {
+  let latest = () => {};
+  let revision = 1;
+  const target = directTarget(
+    () => directMapping,
+    async (args) => JSON.stringify(directCli(args)),
+    () => revision,
+  );
+  await target.perform(async (valid) => {
+    latest = valid;
+    valid();
+  });
+  assert.throws(latest);
+  await assert.rejects(
+    target.perform(async (valid) => {
+      revision++;
+      valid();
+    }),
+  );
+});
