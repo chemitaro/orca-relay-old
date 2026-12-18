@@ -272,7 +272,7 @@ export function supervise(
     ready = false,
     stopped = false,
     checking = false,
-    startTime = 0,
+    startTime: number | undefined,
     last = 0;
   let shutdown: Promise<void> | undefined;
   function closeAll() {
@@ -297,13 +297,27 @@ export function supervise(
     if (!reserved) state.attempt();
     state.child(-1);
     startTime = now();
-    child = await launch();
+    try {
+      child = await launch();
+    } catch (error) {
+      startTime = undefined;
+      throw error;
+    }
     if (stopped) {
       await child.stop();
       state.child(null);
       return;
     }
     state.child(child.pid);
+  }
+  function starting(until = Infinity) {
+    return (
+      !stopped &&
+      !ready &&
+      startTime !== undefined &&
+      (!child || child.alive()) &&
+      now() < Math.min(startTime + 60000, until)
+    );
   }
   async function tick() {
     if (stopped || checking || !child) return;
@@ -313,12 +327,12 @@ export function supervise(
       const ok = child.alive() && (await child.ready());
       if (stopped) return;
       state.monitorOwner();
-      if (ok && child.alive()) {
+      if (ok && child.alive() && (ready || starting())) {
         ready = true;
         last = now();
         return;
       }
-      if (!ready && child.alive() && now() - startTime < 60000) return;
+      if (starting()) return;
       if (!state.idle()) state.stop();
       await closeAll();
     } catch {
@@ -331,7 +345,9 @@ export function supervise(
     start,
     tick,
     close: closeAll,
-    ready: () => !!child && child.alive() && ready && !stopped && now() - last < 5000,
+    starting,
+    ready: (until = Infinity) =>
+      !!child && child.alive() && ready && !stopped && now() < Math.min(last + 5000, until),
     closed: () => stopped,
   };
 }

@@ -38,7 +38,7 @@ Dot と、依頼元の固定会話を、カスタム MCP（Secure MCP Tunnel の
 |---|---|---|
 | Node.js | `.node-version` の版 | `node --version` |
 | Orca | 版番号では通しません | 起動前に `--check-b` が、使うコマンドの `--help` と読取の JSON の形を確かめます（3-8）。版が変わっても、同じ機能なら通ります |
-| 中継 | 承認した40桁の SHA | `git rev-parse HEAD` と `trial.json` の `sha` が一致し、作業ツリーが clean |
+| 中継 | 承認した40桁の SHA | `git rev-parse HEAD` と `trial.json` の `sha` が一致し、作業ツリーが clean。現登録での起動やり直しに限り、SHA の一致に代えて 5-3 で登録版と実行版を個別に照合する。clean は必須 |
 
 ## 2. 承認表
 
@@ -177,7 +177,7 @@ orca automations create --name <別名> --bot <Bot の名前> --runs-in chat:<�
 | `trial` / `owner` / `connection` / `range` / `scope` | 別名（英数字と `_-`） |
 | `context` | 不透明な `context_ref`（32文字以上、英数字と `_-`） |
 | `generation` | `1` |
-| `sha` | 承認した中継のコミット（40桁） |
+| `sha` | 登録時に承認した中継のコミット（40桁）。既存登録では変更しない |
 | `dotPort` / `botPort` | 異なる2つのポート（1024〜65535） |
 | `origin` | 許可する HTTPS の Origin（パスなし） |
 | `executable` / `executableHash` | Orca の CLI の絶対パス（名前が `orca`）と、その実体の SHA-256 |
@@ -360,6 +360,12 @@ Dot の画面で、許可済みの一操作に書込の確認が出たら、担�
 
 ### 5-3. 初期化と登録
 
+現登録での起動やり直しでは、初期化を飛ばし、登録前に担当が次をすべて確認します。
+
+- 登録時の承認記録と `trial.json` の `sha` が一致し、設定原文と台帳が同じ登録のままであること。版を合わせるための書換えや再初期化は禁止です。
+- 実行する clean な `git rev-parse HEAD` が取込版で、検証合格版とツリーが一致すること。登録時と実行時の SHA が違う場合は、両方の SHA を承認記録と照合し、現登録を維持したままこの修正版で再登録・起動することまで個別承認が明示的に及ぶ場合に限ります。確認できなければ起動しません。
+- 登録解除済み、親子不在、運転許可あり、停止印と残件なし、期限・累計・試行間隔・残枠が承認内であること。一つでも不明なら登録せず停止を維持します。
+
 1. 初回承認または5-6の交代許可のときだけ、新しい登録先に業務が空の台帳を作ります。
    ```sh
    node <中継>/src/main.ts --init-b <専用ディレクトリ>/trial.json
@@ -371,11 +377,13 @@ Dot の画面で、許可済みの一操作に書込の確認が出たら、担�
    launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/<別名>.plist
    ```
 
-監督のプロセスは、中継の検査と Dot 側の準備のあとにだけ、固定した tunnel-client を一つ起動し、5秒ごとに生存と ready を確かめます。起動の猶予は60秒です。二重の常駐は、排他のポートと台帳の所有で後発が終わります。
+監督のプロセスは、中継の検査と Dot 側の準備のあとにだけ、固定した tunnel-client を一つ起動し、5秒ごとに生存と ready を確かめます。起動から60秒未満に最初の ready を確認する必要があります。二重の常駐は、排他のポートと台帳の所有で後発が終わります。
 
 ### 5-4. 初回の接続
 
-1. `status` を照会します（5-5）。`ready` が `true`、`reason` が `discovery` なら、4-3 の手順 3 と同じくプラグインの発見を確かめます。
+起動中は `status` の `ready` と `business` がともに `false`、`reason` が `client` です。転送元を認証した初期化と疎通確認だけが成功します。固定版の `server/discover` の 400 と GET の 405 は想定どおりです。
+
+1. `status` を照会します（5-5）。専用 client の `/readyz` は認証要求や時間切れでも 200 になり得ます。通常の ready 本文と polling を確認し、監督の `ready` が `true`、`reason` が `discovery` なら、4-3 の手順 3 と同じくプラグインの発見を確かめます。
 2. `arm`、`reserve manual`、普段用の A0（付録 A-6）を Dot に一度だけ送り、購読と `subscription_until` を確かめ、`attach` します。管理の入力は `--admin-b` の標準入力に1行ずつ書きます。
    ```sh
    printf '%s\n' '{"command":"arm"}' | node <中継>/src/main.ts --admin-b <専用ディレクトリ>/trial.json

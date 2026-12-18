@@ -5,7 +5,7 @@ import { localHost } from "../src/bridge.ts";
 import { startDirect } from "../src/direct.ts";
 import { recover, verifyOwner } from "../src/drain.ts";
 import { Ledger } from "../src/ledger.ts";
-import { asRequest, sendResponse } from "../src/main.ts";
+import { asRequest, receive, sendResponse } from "../src/main.ts";
 import { registration } from "../src/p0.ts";
 import { databaseFiles } from "../src/trial.ts";
 import { sub, transport, unsub } from "./hooks.ts";
@@ -28,6 +28,7 @@ function setup(t: TestContext, profile = "trial", patch = {}) {
   };
   let ms = now;
   const ports = new Map<number, (r: Request) => Promise<Response>>();
+  const handlers = new Map<number, (r: Request) => Promise<Response>>();
   const { net, calls } = transport();
   const b = {
     files,
@@ -38,6 +39,7 @@ function setup(t: TestContext, profile = "trial", patch = {}) {
     network: net,
     listen: async (port: number, handler: (r: Request) => Promise<Response>) => {
       assert.ok(!ports.has(port));
+      handlers.set(port, handler);
       ports.set(port, async (request) => {
         const url = new URL(request.url);
         return handler(
@@ -53,6 +55,7 @@ function setup(t: TestContext, profile = "trial", patch = {}) {
         );
       });
       return () => {
+        handlers.delete(port);
         ports.delete(port);
       };
     },
@@ -99,6 +102,7 @@ function setup(t: TestContext, profile = "trial", patch = {}) {
   return {
     b,
     ports,
+    handlers,
     dot,
     calls,
     lose: () => {
@@ -419,12 +423,200 @@ for (const kind of ["note", "answer"])
     test(`daily get_message at claim expiry ${kind} ${offset}`, (t) =>
       dailyRoundTrip(t, false, false, "", { kind, offset }));
 
+test("T-17 daily client completes MCP startup before ready on launch and resume", (t) =>
+  dailyRoundTrip(t, false, false, "", undefined, true));
+
+test("T-17 resumed ping cannot outlive the subscription during the last child check", (t) =>
+  dailyRoundTrip(t, false, false, "", undefined, "expiry"));
+
+function startupClient(env: ReturnType<typeof setup>) {
+  const port = sample.dotPort;
+  const handle = env.handlers.get(port);
+  assert.ok(handle);
+  const init = {
+    protocolVersion: "2025-11-25",
+    capabilities: {},
+    clientInfo: { name: "test", version: "1" },
+  };
+  function request(method: string, params: unknown = {}, headers: Record<string, string[]> = {}) {
+    const id = method === "notifications/initialized" ? undefined : 1;
+    return asRequest(
+      {
+        method: method === "GET" ? "GET" : "POST",
+        url: "/mcp",
+        headersDistinct: {
+          host: [localHost(port)],
+          "content-type": ["application/json"],
+          "x-relay-forwarder": [env.b.files.read("forwarder")],
+          "mcp-protocol-version": [method === "server/discover" ? "2026-07-28" : "2025-11-25"],
+          ...headers,
+        },
+      },
+      Buffer.from(JSON.stringify({ jsonrpc: "2.0", id, method, params })),
+      port,
+    );
+  }
+  async function output(response: Response, status: number, result?: unknown) {
+    await sendResponse(response, (code, _, bytes) => {
+      assert.equal(code, status);
+      if (result === undefined) assert.equal(bytes.length, 0);
+      else assert.deepEqual(JSON.parse(bytes.toString()), { jsonrpc: "2.0", id: 1, result });
+    });
+  }
+  return { handle, request, output, init };
+}
+
+async function startup(env: ReturnType<typeof setup>, app: App) {
+  const { handle, request, output, init } = startupClient(env);
+  const status = () => app.admin("status");
+  const before = await status();
+  assert.partialDeepStrictEqual(before, { ready: false, business: false, reason: "client" });
+  const calls = env.calls.length;
+  const jobs = await app.admin("jobs");
+  const missing = request("initialize", init);
+  missing.headers.delete("x-relay-forwarder");
+  await output(await handle(missing), 503);
+  await output(await handle(request("initialize", init, { "x-relay-forwarder": ["wrong"] })), 503);
+  await output(await handle(request("initialize", init, { authorization: ["Bearer fake"] })), 503);
+  assert.throws(() => request("initialize", init, { "x-relay-forwarder": ["one", "two"] }));
+  await output(await handle(request("initialize", [])), 400);
+  for (const [method, params] of [
+    ["tools/list", {}],
+    ["events/list", {}],
+    ["events/subscribe", { ...sub(), arguments: { context_ref: sample.context } }],
+    ["events/unsubscribe", { ...unsub, arguments: { context_ref: sample.context } }],
+  ] as const) {
+    await output(await handle(request(method, params)), 503);
+  }
+  for (const name of ["post_message", "get_message", "get_receipt"]) {
+    await output(await handle(request("tools/call", { name, arguments: {} })), 503);
+  }
+  await output(await handle(request("server/discover")), 400);
+  await output(await handle(request("initialize", init)), 200, {
+    protocolVersion: "2025-11-25",
+    serverInfo: { name: "relay", version: "1" },
+    capabilities: { tools: {}, events: {} },
+  });
+  await app.tick();
+  assert.deepEqual(await status(), before);
+  await output(await handle(request("GET")), 405);
+  await output(await handle(request("notifications/initialized")), 202);
+  await output(await handle(request("ping")), 200, {});
+  assert.deepEqual(await status(), before);
+  assert.equal(env.calls.length, calls);
+  assert.deepEqual(await app.admin("jobs"), jobs);
+  assert.equal(env.ports.size, 1);
+  // Delay the request body until the same child is ready, before MCP admission.
+  const incoming = request("tools/list");
+  const delayed = Promise.withResolvers<Buffer>();
+  const accepted = receive(
+    {
+      method: "POST",
+      url: "/mcp",
+      headersDistinct: Object.fromEntries([...incoming.headers].map(([k, v]) => [k, [v]])),
+      async *[Symbol.asyncIterator]() {
+        yield await delayed.promise;
+      },
+    },
+    sample.dotPort,
+    handle,
+    () => {},
+  );
+  const list = request("tools/list");
+  const stream = new TransformStream<Uint8Array, Uint8Array>();
+  const options = { body: stream.readable, duplex: "half" };
+  const pending = handle(new Request(list, options));
+  return async () => {
+    await list.body?.pipeTo(stream.writable);
+    await output(await pending, 503);
+    delayed.resolve(Buffer.from(await incoming.arrayBuffer()));
+    await output(await accepted, 503);
+    assert.partialDeepStrictEqual(await status(), { ready: true, tools: false, events: false });
+  };
+}
+
+for (const boundary of [
+  "stop",
+  "revoked",
+  "timeout",
+  "stale",
+  "late ready",
+  "slow ownership",
+  "business due",
+  "slow child",
+]) {
+  test(`T-17 startup closes at ${boundary}`, async (t) => {
+    const env = setup(t, "daily", boundary === "business due" ? { due: now + 30000 } : {});
+    let slow = false;
+    let permitted = false;
+    const daily = {
+      ...env.b,
+      control: {
+        init: () => {
+          permitted = true;
+        },
+        allowed: () => {
+          if (slow && (boundary === "slow ownership" || boundary === "business due"))
+            env.advance(1);
+          return permitted;
+        },
+        disable: () => {
+          permitted = false;
+        },
+      },
+      alive: () => false,
+      launch: async () => ({
+        pid: 123,
+        alive: () => {
+          if (slow && boundary === "slow child") env.advance(1);
+          return true;
+        },
+        stop: async () => {},
+        ready: async () => {
+          if (boundary === "late ready") env.advance(1);
+          return true;
+        },
+      }),
+    };
+    await startDirect("--init-b", daily);
+    const app = await startDirect("--serve-b", daily);
+    assert.ok(app);
+    t.after(() => app.close());
+    const { handle, request, output } = startupClient(env);
+    const ping = await handle(request("ping"));
+    assert.equal(ping.status, 200);
+    if (boundary === "stop") await app.admin("stop");
+    if (boundary === "revoked") permitted = false;
+    if (boundary === "business due") {
+      env.advance(29998);
+      slow = true;
+    }
+    if (boundary.startsWith("slow")) {
+      env.advance(boundary === "slow ownership" ? 59998 : 59999);
+      slow = true;
+    }
+    if (boundary === "timeout") env.advance(60000);
+    if (boundary === "late ready") {
+      env.advance(59999);
+      await app.tick();
+      assert.equal(app.closed(), true);
+    }
+    if (boundary === "stale") {
+      await app.tick();
+      env.advance(5000);
+      await output(await handle(request("ping")), 503);
+    }
+    await output(ping, 503);
+  });
+}
+
 async function dailyRoundTrip(
   t: TestContext,
   automatic: boolean,
   expire = false,
   damage = "",
   boundary?: { kind: string; offset: number },
+  handshake: boolean | "expiry" = false,
 ) {
   const deadline = now + 6600000;
   const env = setup(t, "daily", {
@@ -435,7 +627,9 @@ async function dailyRoundTrip(
     reconciliation: { approved: true, from: now, until: deadline },
   });
   const { b, ports, dot, advance } = env;
-  let permit = false,
+  let slowChild = false;
+  let connected = false,
+    permit = false,
     children = 0,
     stops = 0;
   const daily = {
@@ -452,11 +646,15 @@ async function dailyRoundTrip(
     alive: () => false,
     launch: async () => {
       assert.ok(ports.has(sample.dotPort));
+      connected = !handshake;
       children++;
       return {
         pid: 123,
-        alive: () => true,
-        ready: async () => true,
+        alive: () => {
+          if (slowChild) advance(1);
+          return true;
+        },
+        ready: async () => connected,
         stop: async () => {
           stops++;
         },
@@ -469,7 +667,10 @@ async function dailyRoundTrip(
     const app = await startDirect("--serve-b", daily);
     assert.ok(app);
     t.after(() => app.close());
+    const checkPending = handshake ? await startup(env, app) : undefined;
+    connected = true;
     await app.tick();
+    await checkPending?.();
     checkDescriptions((await dot("tools/list")).tools, true);
     await dot("events/list");
     return app;
@@ -487,13 +688,29 @@ async function dailyRoundTrip(
   const early = ["key", "approval"].map((kind) => ({ kind, deadline, lead: 86400000 }));
   assert.deepEqual(await warnings(first), early);
   await first.admin("arm");
-  await dot("events/subscribe", { ...sub(), arguments: { context_ref: sample.context } });
+  await dot("events/subscribe", {
+    ...sub(),
+    ...(handshake === "expiry" ? { ttlMs: 90000 } : {}),
+    arguments: { context_ref: sample.context },
+  });
   await first.admin("attach", { saved: true });
   await first.admin("reserve", { kind: "manual", id: "first" });
   await first.close();
   assert.equal(stops, 1);
   assert.equal(permit, true);
   advance(61000);
+  if (handshake === "expiry") {
+    const resumed = await startDirect("--serve-b", daily);
+    assert.ok(resumed);
+    t.after(() => resumed.close());
+    const { request, handle, output } = startupClient(env);
+    const ping = await handle(request("ping"));
+    assert.equal(ping.status, 200);
+    advance(28999);
+    slowChild = true;
+    await output(ping, 503);
+    return;
+  }
   if (damage) {
     const sql = new DatabaseSync(b.file);
     sql.exec(damage);

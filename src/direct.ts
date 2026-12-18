@@ -120,8 +120,9 @@ export async function startDirect(mode: string, b: Boundary) {
       pending = 0,
       released = false;
     let reserved: symbol | undefined;
-    const active = (slot = reserved) =>
-      !closing && ready() && life.state() === "active" && quota.state(slot) === "active";
+    const authorized = (slot = reserved) =>
+      !closing && life.state() === "active" && quota.state(slot) === "active";
+    const active = (slot = reserved) => ready() && authorized(slot);
     let retry = false;
     function reserve<T>(id: string, kind: "run" | "post" | "retry", action: () => T) {
       return quota.reserve(id, kind, (slot) => {
@@ -417,15 +418,26 @@ export async function startDirect(mode: string, b: Boundary) {
         attaching = false;
       }
     }
-    async function http(req: Request) {
+    async function http(req: Request, startup: boolean) {
       const record = trace(req);
       const initial = only(),
         prior = h.row(),
         draining = life.state() === "drain";
+      const startupAllowed = () => {
+        if (!supervisor || !authorized() || prior?.revision !== h.row()?.revision) return false;
+        // Check every deadline on the supervisor's clock after the final liveness probe.
+        const until = Math.min(c.due, prior?.until ?? Infinity);
+        return (supervisor.starting(until) || supervisor.ready(until)) && !backward;
+      };
+      let startupReply = false;
       let receiptId: string | undefined,
         fetchedId: string | undefined,
         subscription = false;
       function permitted() {
+        if (startup) {
+          sync();
+          return startupReply && startupAllowed();
+        }
         if (closing || !ready()) return false;
         sync();
         if (draining) return life.state() === "drain";
@@ -496,6 +508,10 @@ export async function startDirect(mode: string, b: Boundary) {
         },
         (method, params) => {
           sync();
+          if (startup) {
+            startupReply = ["initialize", "notifications/initialized", "ping"].includes(method);
+            return startupReply && startupAllowed();
+          }
           if (draining)
             return (
               life.state() === "drain" &&
@@ -520,7 +536,9 @@ export async function startDirect(mode: string, b: Boundary) {
         },
         only,
       );
-      if (response.status === 200 && active()) {
+      // Version rejection and GET precede MCP admission. Keep other early failures closed.
+      if (startup && (response.status === 400 || response.status === 405)) startupReply = true;
+      if (!startup && response.status === 200 && active()) {
         const msg = await response.clone().json();
         if (msg.result?.tools?.length === 5) tools = true;
         if (msg.result?.events?.length === 1) events = true;
@@ -603,7 +621,18 @@ export async function startDirect(mode: string, b: Boundary) {
       throw Error("denied");
     }
     check(unchanged() && quota.state() === "active");
-    closeDot = await b.listen(c.dotPort, (req) => track(() => http(req)));
+    function accept() {
+      const startup = !!supervisor?.starting();
+      const admitted = startup ? authorized() : ready();
+      return (req: Request) =>
+        admitted
+          ? track(() => http(req, startup))
+          : Promise.resolve(new Response(null, { status: 503 }));
+    }
+    closeDot = await b.listen(
+      c.dotPort,
+      Object.assign((req: Request) => accept()(req), { accept }),
+    );
     check(unchanged() && quota.state() === "active");
     if (supervisor) await supervisor.start(true);
     sync();
