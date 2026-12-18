@@ -16,6 +16,7 @@ sources: [
 	"cli/specs/agent-conversations.ts、main/runtime/agent-conversations/agent-conversation-read.ts、main/native-chat/agent-session-wire/publication/history/agent-read-journal-page.ts:117–148。agent read の done と最終 assistant 行。cli/bots/bot.ts:117–128、cli/automations/automation-caller-chat.ts、main/runtime/rpc/methods/bots-chats.ts、shared/bots/bot-chat-row.ts。main/automations/automation-event-prompt.ts:113、main/bots/bot-run-message-body.ts:64、shared/agent-conversations/agent-chat-entries.ts と agent-conversation-contracts.ts。イベントなしの起動文は固定文のまま user 行になり、agent read は会話の発言と tool を古い順に返す。発言の出所や一意 ID は返さない。bot chats の self は同じ端末の呼出元の申告に基づく。Bot 単位のツール登録や self 単独は会話の認証にならない。",
 	"[MCP Events](https://developers.openai.com/plugins/build/mcp-events) の購読・検証・通知・更新・解除、[カスタム MCP](https://developers.openai.com/api/docs/guides/custom-mcp-server) の追加・認証選択と権限、[Secure MCP Tunnel](https://developers.openai.com/api/docs/guides/secure-mcp-tunnels) の外向き接続、[client 設定](https://github.com/openai/tunnel-client/blob/master/docs/configuration.md) のファイル参照、転送ヘッダー、health を確認。契約別利用資格、継続更新、無料は推定しない。",
 	"[Apple の launchd ガイド](https://developer.apple.com/library/archive/documentation/MacOSX/Conceptual/BPSystemStartup/Chapters/CreatingLaunchdJobs.html) の利用者エージェントを採用。ログイン前・ログアウト中の動作は保証しない。"
+	"2026-12-18、統括が承認表で確認した [tunnel-client v0.0.23](https://github.com/openai/tunnel-client/tree/v0.0.23) の [起動確認と再試行](https://github.com/openai/tunnel-client/blob/v0.0.23/pkg/mcpclient/fxmodule.go)、[HTTP 設定](https://github.com/openai/tunnel-client/blob/v0.0.23/pkg/mcpclient/transport_provider.go#L35-L43)、[ヘッダー](https://github.com/openai/tunnel-client/blob/v0.0.23/pkg/mcpclient/internal/static_headers.go#L41-L65)、[readyz](https://github.com/openai/tunnel-client/blob/v0.0.23/pkg/runtimehealth/health.go#L396-L413) と [go.mod](https://github.com/openai/tunnel-client/blob/v0.0.23/go.mod) を照合。Go SDK v1.7.0 の [既定版](https://github.com/modelcontextprotocol/go-sdk/blob/v1.7.0/mcp/shared.go#L44-L55)、[Connect](https://github.com/modelcontextprotocol/go-sdk/blob/v1.7.0/mcp/client.go#L307-L425)、[HTTP](https://github.com/modelcontextprotocol/go-sdk/blob/v1.7.0/mcp/streamable.go#L2090-L2141) と [発見失敗時の扱い](https://github.com/modelcontextprotocol/go-sdk/blob/v1.7.0/mcp/streamable.go#L2306-L2318) から下記の順を確認。実機の通信を採取したものではない。"
 ]
 design: {
 	"D-01": {
@@ -68,18 +69,22 @@ design: {
 		title: "接続、購読と直列利用（AC4・5・9・10）"
 		satisfies: ["R-02","R-03","R-05","F-01","F-02","F-03"]
 		text: """
-			停止中 → D-01 検査 → 発見待ち（Dot 側の既存の認証・初期化・ツールとイベントの発見のみ）→ arm 後5分未満に検証済み一購読 → attach → 業務可。初回は毎回5ツールと orca.message.created の新しい発見、active と期限、同一接続を要する。arm は一回、初回 challenge は一回。attach は保存済み固定先を再検査し、完了後だけ受け手口を開く。失敗や途中の停止なら開かず、listen の遅い成功も閉じる。status は既存欄を保ち subscription_until は active のときだけ UTC ミリ秒、それ以外 null。発見状況、鍵・承認期限、稼働可否と理由、表示待ち、残枠を追加し、秘密や会話情報を返さない。
+			停止中 → D-01 検査 → 普段用だけ D-06 の起動確認と ready 待ち → 発見待ち（Dot 側の既存の認証・初期化・ツールとイベントの発見のみ）→ arm 後5分未満に検証済み一購読 → attach → 業務可。初回は毎回5ツールと orca.message.created の新しい発見、active と期限、同一接続を要する。arm は一回、初回 challenge は一回。attach は保存済み固定先を再検査し、完了後だけ受け手口を開く。失敗や途中の停止なら開かず、listen の遅い成功も閉じる。status は既存欄を保ち subscription_until は active のときだけ UTC ミリ秒、それ以外 null。発見状況、鍵・承認期限、稼働可否と理由、表示待ち、残枠を追加し、秘密や会話情報を返さない。
 			専用 Tunnel の認証なし構成は人の認証を提供しない。所有者・対象を専有し、転送元の秘密・Host・Origin・ヘッダー重複排除、Orca 口との資格分離を維持。署名、callback の公開宛先検証と接続時の再照合、転送禁止、challenge、参照だけの通知を維持。購読は同じ登録と宛先限定。checking は業務禁止、更新前後で古い許可を失効。送信前と証明できる通知だけ既存の再評価を許し、書出し後は二重扱いしない。更新中に不確定になった run や処理中の取得は隔離する。更新成功時は同じ life と新 revision で再検査してから再開。旧期限を過ぎた更新、失敗・解除・off・失効で業務閉鎖。試験は終了。普段は安全な待機中だけ新規の承認済み購読手順へ移れる。残件は別購読に載せ替えない。受入期限は受付から要求 TTL（未指定・上限1時間）と登録期限の早い側。事前に更新を仮定しない。
 			trial は restrict の一案件制限を残す。A、開始、Q、A2、待機、定期、A3、成果の八通を各一度この順に限り、補足と回答の取得、回答後の再照会、直前の Dot 発言の表示、親と経過時間を D-08 に従って強制する。旧対照の操作は新しい b で拒否する。daily は固定の context・range・scope・世代内で一度に一案件。新規 daily DB だけ tasks.context の一意制限を未完了一件の部分一意索引にし、Ledger.post の slot 選択を新規時は未完了、継続時は同文脈の正確な task_ref にする。新規は前件の成果表示と全配送確定を条件とする。古い claim、親、回答、許可、未処理の控えを新しい案件へ引き継がない。同じキーの同じ投稿は元の控えのみ、異なる意図は id_conflict。過去の証拠と通知履歴は同じ登録中保持する。
 			普段は request に対し Dot が取得・claim 後、開始 progress、必要な question と progress、最後に result。質問なしも可。質問は同時に一件、依頼元は表示済みで未回答の質問へ任意の補足と回答一件。Dot が回答を取得して同じ claim を再照会するまで再開不可。未回答、処理権切れ、別の版や親、成果後の追記は拒否。試験専用の待機・計算・5分・control 条件を課さない。全件で一件ずつ控えを照合し、次の Dot 発言は直前の表示後だけ。初回 claim の期限は最大30分、更新で延長しない。長い作業は5分ごとに進捗を確認し、到達120秒・回答と成果の期限は monitor で追う。
 			"""
 	}
 	"D-06": {
-		title: "常駐、再起動と失効（AC9・10）"
+		title: "常駐、再起動と失効（AC9・10・21）"
 		satisfies: ["R-05","R-01","F-01","F-02","F-03"]
 		text: """
 			試験の --enable-b は従来どおり新規の専用ディレクトリ、標準入力終端で停止、再開不可。普段は --serve-b <設定> のみ。本人のログイン中に利用者 LaunchAgent 一件で監督プロセスを起動する。担当が無効の雛形から専用 plist を作り、承認後にのみ登録する。絶対パスの Node・固定版と設定参照、RunAtLoad と定期起動（60秒）、常時無条件の再起動なし。標準入力に依存せず、同じ登録の排他所有を確認し、監督下で中継と専用 client の一組だけを動かす。管理は所有者専用ディレクトリ内の mode 0600 Unix socket と別管理資格で --admin-b <設定> の標準入力から一件ずつ。管理、受け手、転送、封印、client の資格は別。plist・argv・出力・監視ログに秘密を入れない。
 			監督は中継の検査成功と Dot 口の準備後にだけ、固定した client の run と検証済みの設定ファイルを使う。client のみが本人の置いた実行鍵を file 参照で読み、転送先は同じ端末上の Dot 口一つ、転送ヘッダーは専用ファイル、OAuth 発見無効。health はローカル限定。ready と polling を担当が初回確認し、監督は少なくとも5秒ごとに子の生存と ready を確認する。起動猶予60秒。確認不能時点で業務を閉じる。停止・異常時は両方を閉じて子の終了を確認。孤児・二重所有・相手不明時は新しい組を起こさず担当へ。別のプロセスを PID だけで終了しない。
+			01ccc57 の普段用は src/direct.ts の受付が active()、応答直前の permitted() が ready を要求する。src/main.ts の sendResponse は mayReply が偽なら拒否応答まで空の503に替える。client は初期化で429・5xxを再試行し、決着まで /readyz は503。初回はこのまま約60秒で監督が閉じた。猶予の延長、client.json の変更、ready の先取りはしない。
+			固定版は main の /mcp に extra_headers を付けて Connect する。① POST server/discover（MCP-Protocol-Version 2026-07-28）は src/mcp.ts の未対応版で空の400。SDK はこの失敗で接続を壊さず、② POST initialize（2025-11-25）の200と初期化結果へ進む。③ 単独の SSE 用 GET /mcp は空の405で非対応を示し、④ POST notifications/initialized（id なし）に空の202を返せば完了する。①③は拒否のまま返し、発見もストリームも提供しない。セッション ID は発行せず DELETE はない。ping は統括指定の疎通確認（200、空オブジェクト）で、この版の起動確認には含まれない。
+			監督は同じ子の起動開始から最初の ready 確認前かつ60秒未満を起動中として区別する。単に ready が偽という条件にしない。子の終了・起動失敗・閉鎖で打ち切り、確認後の鮮度切れで戻らない。daily の Dot 口だけで受付時の段を要求ごとに保持し、起動中の業務要求を処理途中の ready で通さない。Host・Origin・単一ヘッダー、転送元の一致と Authorization 併用禁止、サイズ・形式・版・引数の検査を維持。src/mcp.ts の認証後の admit で AC21 の3メソッドだけを許し、同じ要求の判定を guardReply に渡す。①③の既存の空の拒否は admit より手前で確定するので、起動中も書き出せるようにする。認証失敗を成功に替えず、拒否にも業務の本文を載せない。
+			受付・判定・書出し直前に同一所有、運転許可、設定、期限・枠と active の段、監督の状態を再検査。起動中の例外で省けるのは ready だけ。途中で ready になれば通常の応答条件も満たすこと。起動確認は発見済みの印、購読、受け手口、配送、予約・累計を変えず、ready は監督の生存と /readyz の検査だけで決める。ready 後は D-05 と下記の復帰条件を維持。drain、stop、receipt_only は従来の専用処理を優先し、起動確認の許可を持ち越さない。監督のない試験用は変更しない。
 			daily の承認台帳は有効期間、契約・接続、実行版、固定会話、資格の世代と期限、起動枠、費用の累計上限と予測、保持期限、停止・削除担当を固定。期限なし、無制限、範囲外は不可。trial の3時間・20回等を普段用への許可に転用しない。普段の due はその承認期間の業務締切、end は撤収込みの期限。試験と同じく due < end−10分、end は全資格・承認期限内。承認時に決めた上限と撤収時間を常に優先。支出不明・権限変更は停止。期限は提供側の表示と秘密を含まない期限台帳を照合し、鍵・承認の24時間前と1時間前、購読の残り10分で status と担当の監視用 notices に一度ずつ予告。閾値内での開始は即時に出す。実期限不明、認証拒否、失効や撤回は即遮断。新しい鍵は本人が停止中に別世代として置き、担当が旧鍵の失効と期限・設定を確認してから新規の検査を行う。
 			main/runtime/construction/runtime-identity-state.ts:88 では runtimeId はプロセスごとの UUID。プロセス交代時の新しい値を自動で信用しない。普段用の安全な待機中にこの値だけが変わったときは業務閉鎖のまま担当に通知。担当が同一端末の再起動記録、ローカル実体、同じ所有と全固定先・権限を確認し、承認範囲で新しい稼働世代を結び直す。旧世代の許可を無効にし、累計を引き継ぎ、検査と発見からやり直す。稼働中の差や他の差は停止。
 			登録ごとに Git 外の 0700、通常ファイルは所有者の単一リンク 0600、symlink と実体差替えは拒否。承認時だけ --init-b <設定> で登録ごとに空の業務台帳を新設する。発言・案件・予約・購読・処理権・送信許可は移さず、管理用の初期値だけを次の手順で確定する。通常起動は欠損を再作成しない。排他は OS が解放するローカル排他ソケットと DB の所有世代で取り、競合は後発が終了。永続の停止印、設定と資格の同一性、DB 所有、時刻上限と最後の壁時計、予約、累計、購読、発言・証拠を復帰前に検査する。src/storage.ts の本体・WAL・副ファイルの同一性と所有確認、写しでの先行検証を維持。daily 専用の再開処理を設け、owner の更新・累計の継続・許可破棄を排他下の一取引で行う。既存テーブルの再作成、usage の初期化、--inspect の recover からの再開はしない。
@@ -98,8 +103,8 @@ design: {
 			"""
 	}
 	"D-07": {
-		title: "一枚の案内と担当の準備（AC11〜13）"
-		satisfies: ["R-06","R-07","F-01","F-03","F-04"]
+		title: "一枚の案内と担当の準備（AC11〜13・21）"
+		satisfies: ["R-06","R-07","R-05","F-01","F-03","F-04"]
 		text: """
 			docs/usage-ja.md は一枚。D-03 の先頭行と本文を一度入力する三つの例、どの質問に答えるか、成果の出所・未着の見方、止めたいときの担当への伝え方、本人だけが扱う操作を例示する。docs/runbook-b-ja.md は担当一人が進める順に全面改訂。準備、普段の運転と再起動、実証、共通の停止・撤収を分け、各段に操作、観測、合格、停止先、費用、取り消せない影響を書く。伝言、合図の板、sig ファイル、手動 display、手貼り待ちを工程から外す。
 			全実操作の前に対象・契約・承認済み版、検証先、合成文と許容する書込、読む履歴、操作、上限、残すものと削除対象、撤回・復旧を明記。承認は秘密入力と別の事前判断。試験と常駐を分ける。特に常駐登録、新しい鍵、費用の発生はそれぞれ実行前に何をなぜ入れるかを CTO に一行で送り、本人の個別承認を記録する。画面での包括許可や設定変更なし。以前の七項目の承認・縮小と主試行の実行条件を照らし、担当による代行、順序変更、直接受信、既存資源再利用の差分を含む今回の許可を確認する。試験ユーザー、Computers、実ファイルの読取、別の推論サービスを追加しない。
@@ -107,6 +112,7 @@ design: {
 			基点の手順書 §1・2 にある旧七項目を次の順で照合し、今回の許可・対象外・禁止と根拠を各行に記す。①限定時間の端末上の中継と両口（合成 Git 作成なし）。②専用 client の Read+Use 鍵、Events 署名、各ローカル資格（独立した乱数各32バイト、Git 外）。③一人・一関連の非公開 Tunnel と client（作成・関連に Read+Manage と事前の費用判断）。④認証なしのカスタム MCP 一登録、発見と一購読。⑤端末接続・ファイル読取は以前の縮小決定どおり実行不可。⑥試験の受け手、会話、無効 Automation、合成の送受（旧専用ツール・本人の手貼り・無回答対照は今回は使わない）。⑦D-08 の時間・費用・起動と D-09 の消去・保全。全行で有効な判断が必要。除外確認を実行許可に転用しない。
 			旧主試行が前提にした既存の経路 b の main 取込、個人 Pro・Secure MCP Tunnel・認証なしの組合せの成立、合成往復・署名・重複排除・権限・停止の合格記録を統括が確認し、今回も同じ契約で使え、致命的な反例・撤回がなく、全変更を含む承認 SHA で T-01〜13 が成立すること。方式成立の記録だけでは実行しない。専有、実証担当による期限の読取可否、書込確認方針、時間・費用と起動枠の前提を予行。どれか不明なら実操作なし。新しい修正自体のマージを試験前提としない。
 			準備は start 前に済ませる。以前の測定外へ作業を隠さないよう、最初の実操作を P として別に記時し、費用・起動・三時間・承認期間には全て含める。事前に作れる資源とプラグイン入口（左のプラグインから右上の追加）、専用会話、ツールの切離し、check、無効 Automation を準備する。接続が必要な発見・最終確認は起動後。再利用時も接続後の App 一覧からツールを照合し、発見がなければ一度だけツールを更新して再確認。実際の表示が違えば推測で押さない。普段用は試験資源を自動昇格させず同じ検査を別の登録で行う。
+			普段用の起動やり直しは独立の常駐承認（承認5。上記の旧⑤とは別）の範囲だけ。担当が修正版への適用、登録解除済み・親子不在、現登録の許可あり・停止印なし、残件なし、期限・累計・試行間隔と残枠を再照合。設定や台帳の作り直し、試験の枠の流用は禁止。起動中は status の ready・business は偽、reason は client。/readyz は認証要求や時間切れでも200になり得るため、担当は通常の ready 本文と polling、監督の ready を突合してから発見に進む。
 			"""
 	}
 	"D-08": {
@@ -126,9 +132,10 @@ design: {
 			"""
 	}
 	"D-09": {
-		title: "停止と撤収を実証結果から分ける（AC2・9・12・15）"
+		title: "停止と撤収を実証結果から分ける（AC2・9・12・15・21）"
 		satisfies: ["R-01","R-05","R-06","R-07","F-03","F-04"]
 		text: """
+			普段用の起動中も停止・撤回・失効を優先し、遅着した初期化の成功を返さない。起動猶予切れでは従来どおり監督が両口と子を閉じる。S-18 で異常・不明なら担当は直ちに自動再試行を防ぐため登録を外し、停止・不在を下記の手順で確認し保全する。登録解除だけで停止印の確定とはしない。
 			通常は業務を閉じて drain、許された解除と終了処理だけを行い stop。D-10 の照会専用期間は業務停止中に限り、緊急停止なら先に両口と client を閉じ、外から監視解除を確認。普段は再起動禁止を先に保存し、登録の解除と不在を確かめる。管理の stop は停止印と閉鎖確認まで成功を返さない。停止後は queued/sending を隔離し、新規配送・自動復帰ゼロ。遅着、未送信、履歴と明細を突き合わせる。前所有者の不在と設定・台帳の所有を確認してから --inspect で jobs・notices を照合する。既送信や推論は取り消せない。
 			普段用で常駐が不在なら D-06 の --stop-b を使う。残件は停止を妨げない。ローカルの購読は off とし（未購読なら行を作らない）、queued・sending は held に隔離し、結果不明・控え・証拠・累計と保持義務を残す。--inspect の開始・照合・終了では普段用の運転許可、停止印、購読、配送状態を変えず、未停止なら withdraw も拒む。停止を確定できないときは常駐登録の解除と不在確認を最優先し、残存を削除せず担当に引き渡す。
 			stopped はローカルの停止だけを示す。担当が常駐登録と外部の旧監視の解除を別に確かめる。交代は due 前で D-06 (3)〜(5) の再承認・残件なし・累計引継ぎ等が全て成立するときだけ。未起動でも台帳があれば、D-06 (6) と下記六欄を全て満たしてから撤収する。
