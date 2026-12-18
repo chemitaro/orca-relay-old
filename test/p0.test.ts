@@ -1204,6 +1204,7 @@ for (const clock of ["wall", "mono"] as const)
       const status = await app.admin("status");
       assert.ok(status && typeof status === "object" && "phase" in status);
       assert.equal(status.phase, "drain");
+      assert.ok("launches" in status);
       assert.equal(status.launches, stage === "reserved" ? 3 : 2);
       assert.equal(ports.has(sample.botPort), false);
       const jobs = await app.admin("jobs");
@@ -1218,3 +1219,60 @@ for (const clock of ["wall", "mono"] as const)
       assert.equal((await dot("tools/list")).status, 403);
     });
   }
+
+test("T-02 an unknown run permits only sender receipts until the write boundary", async (t) => {
+  const { app, tool, raw, advance, ports, dot, commands } = await active(t);
+  const request = await tool("orca", "post_message", {
+    context_ref,
+    kind: "request",
+    client_msg_id: "first",
+    text: "test",
+  });
+  await app.tick();
+  const data = await tool("dot", "get_message", { message_id: request.message_id });
+  const work = { task_ref: data.task_ref, processing_generation: 1 };
+  const { claim_ref } = await tool("dot", "claim_task", {
+    ...work,
+    message_id: request.message_id,
+  });
+  const key = { client_msg_id: "second" };
+  const saved = await tool("dot", "post_message", {
+    ...work,
+    ...key,
+    claim_ref,
+    context_ref,
+    kind: "progress",
+    text: "start",
+    reply_ref: data.reply_via.reply_ref,
+  });
+  const read = () => dot("tools/call", { name: "get_receipt", arguments: key });
+  const stale = await read();
+  raw.execute = async (args) => {
+    if (args[1] === "run") throw Error("lost");
+    return cli(args);
+  };
+  await app.tick();
+  assert.deepEqual([...ports.keys()], [sample.dotPort]);
+  await sendResponse(stale, (code) => assert.equal(code, 503));
+  assert.deepEqual(
+    (await (await dot("tools/list")).json()).result.tools.map((x: { name: string }) => x.name),
+    ["get_receipt"],
+  );
+  assert.equal((await dot("events/list")).status, 403);
+  assert.deepEqual(await tool("dot", "get_receipt", { message_id: request.message_id }), {
+    code: "denied",
+  });
+  advance(119000);
+  const receipt = await tool("dot", "get_receipt", key);
+  assert.equal(receipt.phase, "receipt_only");
+  assert.equal(receipt.message_id, saved.message_id);
+  assert.equal(receipt.delivery, "held");
+  const pending = await read();
+  advance(1000);
+  await sendResponse(pending, (code, _headers, body) => {
+    assert.equal(code, 503);
+    assert.equal(body.length, 0);
+  });
+  assert.equal(ports.size, 0);
+  assert.equal(commands.filter((x) => x === "run").length, 1);
+});

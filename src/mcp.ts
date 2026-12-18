@@ -24,7 +24,8 @@ export async function handle(
   r: Request,
   now: () => number,
   invoke: (method: string, args: unknown) => unknown,
-  admit: (method: string) => boolean = () => true,
+  admit: (method: string, params: unknown) => boolean = () => true,
+  receiptOnly = () => false,
 ) {
   const fail = (status: number) => new Response(null, { status });
   const dedicated = "trial" in a;
@@ -116,7 +117,7 @@ export async function handle(
     )
       return fail(400);
   }
-  if (!admit(method)) return fail(403);
+  if (!admit(method, params)) return fail(403);
   const ok = (result: unknown) => Response.json({ jsonrpc: "2.0", id, result });
   const error = (code = -32602) =>
     Response.json({ jsonrpc: "2.0", id, error: { code, message: "invalid" } });
@@ -138,7 +139,15 @@ export async function handle(
       : error();
   if (method === "ping" || method === "tools/list")
     return empty.safeParse(params).success
-      ? ok(method === "ping" ? {} : { tools: definitions })
+      ? ok(
+          method === "ping"
+            ? {}
+            : {
+                tools: receiptOnly()
+                  ? definitions.filter((tool) => tool.name === "get_receipt")
+                  : definitions,
+              },
+        )
       : error();
   if (
     side === "dot" &&

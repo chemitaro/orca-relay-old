@@ -336,6 +336,10 @@ async function trialMain(args: string[]) {
       tick: async () => {},
       stop: admin.stop,
       admin(command, data) {
+        if (command === "receipt") {
+          check(files.read("trial.json") === raw);
+          return admin.receipt(data);
+        }
         if (command === "jobs") return admin.jobs();
         if (command === "notices") return admin.notices();
         if (command === "withdraw") {

@@ -121,6 +121,10 @@ export class Ledger {
         m.registration.id === r.id &&
         m.registration[side].connection === r[side].connection,
     );
+    return this.evidenceFor(m);
+  }
+  evidenceFor(m: Message) {
+    const r = m.registration;
     const first = (...kinds: string[]) =>
       this.sql
         .prepare(

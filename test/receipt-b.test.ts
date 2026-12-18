@@ -115,3 +115,47 @@ test("T-01 anonymous transitions distinguish a written response from a disconnec
   );
   assert.doesNotMatch(JSON.stringify(rows), /private|invalid/);
 });
+
+import { lifecycle, recover } from "../src/drain.ts";
+
+test("T-02 stopped inspection requires saved permission and expires at the earlier deadline", (t) => {
+  for (const until of [3000, 6000]) {
+    const { db, clock, config, open } = fixture(t);
+    config.until = 5000;
+    const raw = JSON.stringify({
+      contract: 1,
+      end: 5000,
+      reconciliation: { approved: true, from: 2000, until },
+    });
+    const life = lifecycle(
+      db,
+      raw,
+      () => {},
+      () => {},
+      () => "owned",
+    );
+    const { message_id } = db.post("dot", { ...msg, kind: "question" });
+    const input = { side: "dot", message_id };
+    life.stop();
+    const admin = recover(
+      open(),
+      raw,
+      () => false,
+      () => {},
+      () => "owned",
+    );
+    clock.ms = 1999;
+    assert.throws(() => admin.receipt(input));
+    clock.ms = 2000;
+    const state = admin.receipt(input);
+    assert.equal(state.delivery, "held");
+    assert.equal(state.phase, "stop");
+    assert.doesNotMatch(JSON.stringify(state), /example|claim_ref|reply_ref/);
+    assert.throws(() => admin.receipt({ ...input, side: "orca" }));
+    assert.throws(() => admin.receipt({ ...input, client_msg_id: "one" }));
+    clock.ms = Math.min(until, 5000);
+    assert.throws(() => admin.receipt(input));
+    clock.ms = 5001;
+    assert.throws(() => admin.receipt(input));
+  }
+});
