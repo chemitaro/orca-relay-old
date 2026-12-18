@@ -12,6 +12,192 @@ ID: "iss-00017"
 
 ## Outcome
 
+2026-12-18、strict で合格した改訂仕様に基づき、1239282 から 9e5635fed6d4faade9c4afc34f51be4a8ea35147 までの全差分が最終品質ゲートに合格した。CTO が上限の例外として認めた1回（04）で、期限直前の応答、購読履歴の認証、停止時の隔離、停止期限の境界と照合後の復帰に関する4件を解消した。合否の Opus 5.5 と追加の GPT-6.3 Astra はともに pass、指摘0件。Gemini 4 Neon は事前検査が unsafe_input（終了コード20）で停止し、未送信・未取得。合否条件には含まない。
+
 ## Verification
 
+合格 SHA で合成試験333件が成功した。
+
+- `npm ci --ignore-scripts` は終了コード 0
+- `npm run lint` は終了コード 0
+- `npm run typecheck` は終了コード 0
+- `npm test` は終了コード 0
+- `git diff --check` は終了コード 0
+- `spec-dock scope check iss-00017` は終了コード 0
+
 ## Residual Risks / Follow-ups
+
+S-13〜S-15 はゲート後、マージ前に個別承認の下で合格 SHA を使って別途再実証するため、todo のままで正しい。実機の合否は未判定。旧開発版の daily 購読は認証形式が異なるため引き継げない。該当する台帳は保全し、停止済みとみなさず統括へ戻す。
+
+# iss-00017 普段使いの中継
+
+## レビュー記録
+
+2026-12-18 に strict の spec-review に合格。経路は sdd。初回実測、現行コードと公開実装から必要な読取口と検査点を特定でき、失敗時を合成で観測できるため。機能・安全・運転の仕様を審査した段階で、実装や実機の合格を意味しない。
+
+- phase_a_base と両回の対象 HEAD は 6ffcf562c5374c7aea8290a3be44485b73edd1b7。作業ツリーは clean を維持。仕様は SpecDock の自動保存。追跡ファイルへの変更なし。
+- 初回の正本は 58484c8044d30ed559c8152658759e7a72933891。第2回の合格正本は 0ae787b316d8f41b22430c51752391b99b45a29d。各回の3担当は同じ正本三文書で、出力先だけ分離。非公開の原文・実証記録、他の Issue の報告、説明資料は対象外。
+- 第2回の spec_set_sha256 は 3af496e1ad1cfb053c711e31302bb4f89fd7f4f363c4ec3c827f0bcf3b8bee0f。仕様の保存先は spec-dock/initiatives/00000-00999/iss-00017/。
+
+| 合格文書 | SHA-256 |
+|---|---|
+| requirement.cue | 7d41aedbf03ca9301a0627e01d34ea2824ba656d91c8c7bdf67e05d96fdf5e28 |
+| design.cue | d9cf5ab1497b1693f62ddc40cd709a8338cdac6df0d5e3683b5fec5ca2e8cf69 |
+| plan.cue | 35ff09e898eae2cd17d4b83a6899b66cf3bbcf9e4af2fc9a71ec942f340c73af |
+
+| 回 | 担当 | 結果 | P0 / P1 / P2 / P3 | 結果の場所 |
+|---|---|---|---|---|
+| 1 | 合否 Opus 5.5 high | fail | 0 / 1 / 3 / 0 | .workbench/spec-review/iss-00017/round-1.json |
+| 1 | 追加 GPT-6.3 Astra high | fail | 0 / 2 / 1 / 0 | .workbench/spec-review/iss-00017/secondary/round-1.json |
+| 1 | 追加 Gemini 4 Neon | pass | 0 / 0 / 1 / 0 | .workbench/spec-review/iss-00017/gemini/spec-1.json |
+| 2 | 合否 Opus 5.5 high | pass | 0 / 0 / 4 / 0 | .workbench/spec-review/iss-00017/round-2.json |
+| 2 | 追加 GPT-6.3 Astra high | pass | 0 / 0 / 1 / 0 | .workbench/spec-review/iss-00017/secondary/round-2.json |
+| 2 | 追加 Gemini 4 Neon | pass | 0 / 0 / 1 / 0 | .workbench/spec-review/iss-00017/gemini/spec-2.json |
+
+- 修正根拠は .workbench/spec-review/iss-00017/review-response.md。初回の P1 は、普段の送信許可を作る主体、表示の重複の識別、旧承認・撤収条件の不足。D-01・03・04・07・09 と S-05、T-05・06・12・13・15 を改訂。第2回は全体を再固定し、従来の審査を継続した。P2・P3 は記録のみ。
+- Gemini は両回取得。第1回は3点、第2回は自動比較の2点を加えた5点の両端の読取証拠を確認。読取エラー0、キュー内で確定、残る写しなし。3担当とも同一の文書集合で再検証が成功。第2回の P2 は担当別に4・1・1件、P3 は全員0。
+- 残る注意点。未確認の送信控え、本人の操作と受信の重なり、処理権切れの未完了案件で普段の利用が止まり得る。Orca のプロセス交代で runtimeId が変われば担当が検証して結び直す。試験の Dot の照会打切りが表示待ち期限と同じで、期限後の照会専用期間を使い切れない場合がある。Gemini の指摘は、未起動からの復帰と同一プロセスの一時不通の境界に関するもの。
+- spec-dock scope check iss-00017 は同じ正本につながる main checkout を --project で指定し、誤り・警告とも0。git diff --check と作業ツリー・審査対象の再照合も成功。コード試験は Phase B。Phase A では中継の起動、実機の設定変更、中継の資格操作、購読、実メッセージ送信、公開、課金操作をしていない。
+
+## 仕様と引継ぎ
+
+1. 経路 b は 1.4.313 一致を置き換え、利用するコマンド・引数と読取 JSON を起動前に検査。書込の応答は実行時にも検査。固定先・権限・発火・転送・指示・世代は照合し、表示題・正常な時刻更新だけなら続行する。旧台帳を引き継いで運転しない。
+2. 質問の控えを最優先する。保存、受理、当該 run での取得、出力と会話の連続三行で確かめた表示を区別する。照会失敗時は同じキーで読取のみ。二回目の実証の内部エラーは停止時の切断や 503 で説明できるが、要求・応答と停止の順を結ぶ記録がなく因果は未確定。読取権が残る限定的な保留は照会専用にし、完全停止後は担当が所有確認済みの台帳を照合する。
+3. 依頼元の固定会話自身が送受する。仲介 Bot を置かず、専有、自己照合、管理資格の分離、署名、一投稿だけの許可と原子的な消費を組み合わせる。普段は本人の明示入力を一回取り込む。Dot の文は外部資料で、指示を実行しない。同一 OS 権限自体の侵害や言語モデルの行動の完全な隔離は保証しない。Dot は普段、一投稿ごとに更新する依頼参照一つと種別・本文で返信できる。
+4. 普段の専用会話、利用者 LaunchAgent 一件と監督下の中継・client 一組。整合する待機時だけ復帰。実行中の結果不明は隔離し、期限・累計・停止印を引き継ぐ。案内一枚と担当用手順書は S-12 で作成する。
+5. S-13 で個別承認と合成予行を照合。常駐登録、新鍵、費用発生はそれぞれ実行前に何をなぜ入れるかを CTO に一行で送り、本人の承認を得る。試験と常設は別判断。本人には秘密値、サインイン・二段階認証、費用判断だけを残す。既存資源は専有・旧権限・有効期限を再確認し、見込み時刻で鍵を使わない。
+6. S-14 は担当一人の合成 P0-3 一試行。基本12起動と通知再試行2を見込む。先行9と同じ20枠なら不足するため開始不可。許可された別枠と準備分も含めて照合する。S-15 で停止、未送信と不明、保全、失効、撤収を別に確認。未実施・未判定を合格としない。
+
+## iss-00006 の正本で統括が別途照合する箇所
+
+当時の実施条件と実際の差を履歴として残す。以前の正本は変更していない。
+
+- plan.cue:50 の T-02 は Orca 1.4.312 のまま。実行版 1.4.313 の受入決定、6ffcf56 の版変更と手順書の再照合を記録する。
+- plan.cue:8–14 の S-03〜09 は todo。二試行で成立した段、質問後の未判定、未実施の対照、停止済みと撤収対象外・保全を区別し、全段完了に読み替えない。
+- requirement.cue の decisions・R-01、design.cue D-03 第38〜47行、D-04 第54〜60行、plan.cue の S-03〜06・T-03〜06・T-10 と prepare・monitor・送信用文例。本人の直接照合・貼付・書込許可、購読後の準備、手動 display の原計画と、担当の代行・再発見・購読前の読取拒否・初回の記録漏れの実測を区別する。新手順では先に購読し、時刻に依存する操作を担当が直接行う。
+- design.cue D-02 第31行の起動見積14は旧試行の想定。実績9、再試行・準備の増分、承認別累計を分ける。plan.cue:32 の更新時刻照合も旧方式のまま。
+- report.md:33・39・43〜45 の因果。時刻の変化と停止は確認済み。題の変更が引き金との断定は避ける。通常の実行履歴更新でも変化する。照会エラーは停止との因果未確定。同35〜36・50・55〜56の停止、持越し、起動、失効と撤収の記録を混同しない。
+
+## Phase B 実装記録
+
+### S-01 e6c3b5618456c9e767ed6ff2a30643c488b4486a
+
+- 基準は 6ffcf56。npm ci --ignore-scripts、npm run lint、npm run typecheck、npm test（235/235）、git diff --check 成功。spec-dock scope check iss-00017 はリンク欠落で終了3、spec-dock canonical link --no-schedule --offline 後成功。
+- Red は質問保存後の一時競合が例外のまま伝播、匿名記録の入口なし。Green は通知と一覧、取得、投稿応答喪失後の照会、両キーの四段の時刻と欠落、重複作用なし、書出しと切断の分離。合成データで既存の表示証拠を利用。自動照合は S-06。
+- npm run focus -- test/receipt.test.ts test/receipt-b.test.ts 7/7、同じ対象に test/p0.test.ts を追加して98/98。npm run lint、npm run typecheck、git diff --check、git diff --cached --check 成功。
+
+### D-10 の照合期間の解釈（統括の判断）
+
+新契約だけに照合承認と期限を明示して保存する。管理 receipt は承認期間内かつ end 未満だけ。end 後の照会は許さない。旧契約の停止後は従来どおり jobs・notices・withdraw のみ。
+
+### S-02 6f21690a418934992fe794f62fdb86cc77bf99d2
+
+Red は停止後の管理照会が未定義、結果不明後も受け手口が開いたまま。Green は承認開始前、承認期限、end、end 後、別側と二重キーの拒否、119秒と120秒、古い応答の遮断。npm run focus -- test/receipt-b.test.ts test/p0.test.ts test/drain.test.ts 122/122、npm run lint、npm run typecheck、git diff --check、git diff --cached --check 成功。新設定の読込は S-04、表示待ち超過との接続は S-06。
+
+### S-03 faa4555f6d12c68e98615c1b79640ebd0c41904c
+
+Red は新契約での対象検査なし、操作完了後にも許可を使えた。Green は保存済みの公開ソースで検査欄を確認し、題・時刻差の二回通過、欄の欠落・未知欄・所有者・実行先の拒否、世代差と完了での許可失効を確認。npm run focus -- test/automation-b.test.ts test/delivery-b.test.ts test/p0.test.ts 113/113、npm run lint、npm run typecheck、git diff --check、git diff --cached --check 成功。新入口の結線は S-11。
+
+### S-04 802b41491f852c5c8a1cf80516afe15d0aedf7dc
+
+Red は新設定拒否と旧設定受理、互換性検査なし。Green は help 5種・読取4種、重複キー、過大、例外、別 runtime、空履歴と旧形式拒否。npm run focus -- test/preflight.test.ts test/automation-b.test.ts test/drain.test.ts 50/50、npm run lint、npm run typecheck、git diff --check、git diff --cached --check 成功。新業務入口は S-11 まで閉鎖。
+
+### S-05 ab5ea7a16f441062cc6b3df807848755fcd93308
+
+Red は直接の送信許可と署名付き受け口なし。Green は本人入力三種、未表示・古い入力と差替え拒否、試験一件、予約失敗時の巻戻し、署名・本文差・再利用・期限、引用復元。npm run focus -- test/receiver.test.ts test/bridge.test.ts test/p0.test.ts 101/101、test/preflight.test.ts 追加時107/107、npm run lint、npm run typecheck、git diff --check、git diff --cached --check 成功。実機・実資格なし。
+
+### S-06 712e52429e25b1615b5ccc56c417de07bee98e9e
+
+Red は直接の実行・表示検査なし。Green は一実行の受理・専用取得・表示、別 run、早着、短縮、反復、古い時刻、shared、working、期限と同時 tick の合成確認。npm run focus -- test/automation-b.test.ts test/receiver.test.ts test/receipt-b.test.ts test/p0.test.ts 128/128、npm run lint、npm run typecheck、git diff --check、git diff --cached --check 成功。
+
+### S-07 69f35ce2531f2e9a03cb27b0035d02e0a2776f5c
+
+Red は新しい案件制約なし。Green は試験の八通、表示と取得、開始からの定期時刻、回答再照会、普段の前件表示・配送完了と次件、旧親の拒否。npm run focus -- test/case-b.test.ts test/task.test.ts test/reply.test.ts test/daily.test.ts 11/11、npm run lint、npm run typecheck、git diff --check、git diff --cached --check 成功。
+
+### S-08 30136d0ae7bf9cc0e4617e2bd8f808e480956ff1
+
+Red は参照操作なし、daily tools/list に request_ref なし。Green は再取得、初回 claim と次の参照の復元、ロールバック、同文別投稿と衝突、回答取得と再開、完了、別世代拒否。npm run focus -- test/mcp.test.ts test/daily.test.ts test/receipt-b.test.ts test/post.test.ts 10/10、npm run lint、npm run typecheck、git diff --check、git diff --cached --check 成功。
+
+### S-09 bc86f379feb5ff6c8551dbef9989efc15ab64107
+
+Red は新規の上限と時刻検査なし。Green は既往分、短命鍵、費用、予約20件目と21件目、再試行枠、予告と失効、最早の購読期限、残時間等号を確認。npm run focus -- test/budget.test.ts test/subscription-b.test.ts test/delivery-b.test.ts test/daily.test.ts 19/19、npm run lint、npm run typecheck、git diff --check、git diff --cached --check 成功。
+
+### S-10 ea9706eaf150827c6cde13fd3c76e067096fa36b
+
+Red は監督機能なし。実 SQLite の再開時に新規の WAL が照合に失敗することも再現し、取得時の照合対象に追加。Green は初期化後の連続2回の再開、累計、停止優先、異常時の隔離、模擬の子の停止と再試行上限。npm run focus -- test/resident.test.ts test/drain.test.ts test/admin.test.ts test/start.test.ts 37/37、npm run lint、npm run typecheck、git diff --check、git diff --cached --check 成功。実機登録なし。
+
+### impl 引継ぎ
+
+作業量の区切りで S-10 まで完了。S-11 は未着手。main.ts の新入口は未結線で --enable-b は閉じたまま。旧経路の回帰を保ち、新契約の起動、常駐の初期化・再開・管理、同一購読の確認、所有・世代・資格の再検証、送受信と表示、参照、予算と期限、停止・撤収・照合を結合する。既存台帳の再開で所有記録を再作成しないこと、停止要求を先に永続化すること、同一案件の取得後の message_id 照合も確認する。T-10 の組込みと T-11、各受入条件の結合確認、最終検証1〜6が残る。実機操作なし。
+
+### S-11 132b37e9ad215dcccc27418400b3093d4d4de1ca
+
+新契約の --enable-b、--init-b、--serve-b、--admin-b と --inspect を結線。管理は試験で標準入力、常駐で管理ソケット。試験の authorize は kind、text、client_msg_id、attach は saved=true。常駐は試験用の authorize を拒否。停止後の照合は D-10 の決定どおり。計画の変更は進捗のみ。
+
+Red は起動の disabled、未結線の authorize、常駐初期化の拒否、結果不明時の即時全閉鎖、購読更新後の送信拒否。追加で期限時の残存口、復帰前の資格差替え時に CLI 読取9件、別 runtime の取得・送信時の閉鎖漏れと drain が直ちに stop になる現象を確認。Green は npm run focus -- test/direct.test.ts 16/16（うち T-11 は10件）。模擬 Transport・CLI・子と実 SQLite で、時刻差と質問の応答喪失後の同一キー照会、受信起動5回で成果一件、署名拒否、撤回、更新、期限、再発見と累計、停止・照合・再開拒否を確認。npm run focus -- test/p0.test.ts test/roundtrip.test.ts test/daily.test.ts test/resident.test.ts 129/129。
+
+Node 26.15.0。初回 lint の代入式を修正。npm ci --ignore-scripts、npm run lint（情報46件）、npm run typecheck、npm test（282/282）、git diff --check、spec-dock scope check iss-00017（errors=0 warnings=0）を順に再実行し全成功。git diff --cached --check 成功。実機・実資格・実通信・常駐登録なし。実プロセス、ソケット、実環境の動作は未検証。仕様逸脱なし。S-12 以降と最終品質ゲートは引継ぎ。
+
+### S-12 f9330f360595a43819a262911478dc8832e78e97
+
+docs/runbook-b-ja.md を担当一人の順に全面改訂し、docs/usage-ja.md（本人用の1枚）を追加。内容は、役割と本人に残す操作、旧七項目の照合表、個別承認（常駐登録・新鍵・費用）の1行の例、実操作前に固定する事項と本人へのまとめた依頼、準備（棚卸し、資格、Tunnel と鍵の画面の注意、固定会話と check・tool 名、Automation、attach.json、trial.json、--preflight・--check-b）、試験の残時間表（3+10+10+24=47分）と起動・費用の累計表、A0〜A3 の送信手順、照会、書込の確認、採点、普段の承認台帳・常駐ファイル・--init-b・LaunchAgent の登録・状態照会の例・再起動と復帰・鍵交換・登録解除の例、停止・receipt_only・停止後の照合、撤収と withdraw の六欄、判定表、引渡し、付録 A（A0 試験・普段、A1〜A3）と付録 B（固定会話の使い方、固定文、attach.json・client.json・daemon.json の見本）。伝言・合図の板・sig ファイル・手動 display・手貼りは工程から外した。plan の S-12 を done（進捗のみ）。
+
+机上照合（T-12）：HEAD 132b37e の src と、管理コマンド（arm、reserve、attach、authorize、status、notices、jobs、usage、drain、stop、receipt、withdraw）の入力の形、receiver.ts の check・send・receive・receipt と pending.json、daily の request_ref、trial の投稿順と経過時間、trialWindow の区間、予算の検査、withdraw の対象を突き合わせた。合成値の照合（.workbench/implement/iss-00017/s12/desk.ts）で、文書の attach.json の見本が attachment に、client.json の見本が validateClient に通り、付録 B-3 が directPrompt と完全一致、合成の trial.json が directSchema と prepareDirect の時刻・予算の条件をすべて満たし、残時間と累計の例（15+47+1<73 可・<63 不可、5+14<20 可、9+14<20 不可）を確認。手順書と実装の不一致は、下の3件を除き0。3件は統括の判断（2026-12-18）で、手順書を設計に合わせて書いた。本人への転記の作業は0。
+
+実装が未追随で、統括が直しを依頼する3件（手順書は設計どおり）：
+
+1. D-09 の通常停止。設計は drain → 許された解除（Dot の events/unsubscribe を中継で受ける）→ stop。実装は src/direct.ts の startDirect 内の admin(command="drain") で、supervisor がある（daily の --serve-b）と drain() の直後に stop() と await shutdown を行い、daily では解除を受ける drain 期間がない。手順書 6-1 は「普段用も同じ順。drain の前に再起動の禁止が保存される」と書いた。直す側は、daily の drain で disable（operation.json の停止印）と drain を行い、解除の受付または期限・明示の stop まで stop を遅らせる。
+2. D-01 の --check-b の失敗時の出力。設計は検査名と理由分類だけを返す（生の出力は捨てる）。実装は src/main.ts の trialMain の --check-b 分岐が checkCapabilities（src/capabilities.ts）の例外をそのまま投げ、closed() が標準エラーに "check remaining ledger files" と "closed"、exit 1 を出すだけで、検査名・理由分類がない（しかも台帳と無関係の文言）。手順書 3-8 と判定表は「失敗のときは検査名と理由の分類だけが返る」と書いた。直す側は、help 5種と読取4種（show、runs、bot chats、agent read）の検査名と理由分類（欠落、形の不一致、別 runtime、実行失敗など）を出力する。
+3. D-06 の期限の予告。設計は鍵・承認の24時間前と1時間前、購読の残り10分の予告を status と notices に一度ずつ出す。実装は src/limits.ts の directBudget の warn() が warnings 表に入れ、notices（admin の notices）にだけ出る。status（src/direct.ts の admin(command="status")）には key_until・approval_until・subscription_until の期限値だけで予告がない。手順書 5-5 は「status と notices へ一度ずつ出る」と書いた。直す側は status に未確認の予告（kind・deadline・lead）を加える。
+
+検証：npm run focus -- test/direct.test.ts test/p0.test.ts test/receiver.test.ts test/receipt-b.test.ts test/daily.test.ts test/resident.test.ts 124/124。Node 26.15.0 で npm ci --ignore-scripts、npm run lint、npm run typecheck、npm test（282/282）、git diff --check、spec-dock scope check iss-00017（errors=0 warnings=0）を順に実行し全成功。commit 後の作業ツリーは clean。実機・実資格・実通信・常駐登録なし。
+
+#### S-12 机上照合後の実装修正（impl）
+
+- D-09。T-11 daily で drain 後が stop になる Red を確認。再起動禁止を先に保存し、同じ所有者の監督と健全性の検査を drain 中も継続。受け手口を閉じたまま、監督の tick 後も同じ events/unsubscribe に二度とも {} を返し、stop で閉鎖、再起動拒否まで確認。direct・resident の focus は21/21。
+- D-01。T-04 で検査名と分類が undefined の Red を確認。help 5種と読取4種の失敗を check・reason だけに限定。空出力、形の不一致、実行失敗、重複キー、別 runtime 等を合成で確認し preflight の focus は6/6。権限制限下で引数不足の --check-b は標準エラーに {"check":"preflight","reason":"invalid"} のみ、exit 1。
+- D-06。T-11 daily で status.warnings が undefined の Red を確認。notices と同じ一意な kind・deadline・lead を返し、開始時の鍵・承認24時間、再起動後の1時間と購読10分、反復照会で重複なし。direct の focus は16/16。
+- 手順書 3-8、5-5、6-1、判定表と本人用一枚の該当箇所を再照合し、依頼3件の不一致は解消。文書変更なし。Node 26.15.0 で npm ci --ignore-scripts、npm run lint（情報47件）、npm run typecheck、npm test（282/282）、git diff --check、spec-dock scope check iss-00017（errors=0 warnings=0）が順に成功。実機・実資格・実通信・常駐登録なし。
+
+## レビュー記録（2026-12-18、D-06 の登録交代）
+
+FQG-007 に伴う AC10・D-06・plan.cue の verification の小改訂。案Aを採用し、承認ごとに固定した所有者専用の管理領域で現登録を特定する。旧登録の停止と残件なしを照合し、新しい空の業務台帳へ累計・期限・保持義務を一度だけ引き継ぐ。未確定時は起動不可。管理領域は最終撤収時だけ削除する。
+
+- 仕様担当は統括指定の GPT-6.3 Astra / xhigh。既存の担当・モデル・推論・S 番号は変更なし。Phase C の impl に S-10 の追加修正を明記した。方式は sdd を継続。登録別の初期化と累計の保存箇所から、同一承認の別登録で差を観測できる。
+- strict の spec-review 第1回で合格。審査用の clean な detached HEAD は 0b3b9909add906f1f0ca54de0174fb37eb69fc7c、SpecDock の自動保存先は 388ea7f551586b11cc5dd2b535c7d7257ccee2a1。spec_set_sha256 は 8faeca4811655f46b17731d6732f050ad140f446d8869b9bba4651d5927d71e4。spec-dock scope check iss-00017 は errors=0 warnings=0。実装、合成試験の実行、実機確認、最終品質ゲートの合格はこの記録に含めない。
+
+| 合格文書 | SHA-256 |
+|---|---|
+| requirement.cue | 79479c4b56d59afc135d89c5241d88bf6e7ddde004adacc01870e8d24151e524 |
+| design.cue | 40cfe61cd58913ee256fd0b53caded4502917c57f55cf0dce32621e1193e1200 |
+| plan.cue | a24c0bde3c06936f4fb725be81baefe3d90bbba30a57f9947c8eaa8adbdc63d6 |
+
+| 担当 | 結果 | P0 / P1 / P2 / P3 | 記録 |
+|---|---|---|---|
+| 合否 Opus 5.5 high | pass | 0 / 0 / 2 / 0 | .workbench/spec-review/iss-00017-d06/round-1.json |
+| 追加 GPT-6.3 Astra high | pass | 0 / 0 / 0 / 0 | .workbench/spec-review/iss-00017-d06/secondary/round-1.json |
+| 追加 Gemini 4 Neon | 未取得。Desktop Commander の bridge タイムアウトにより USER_ACTION_REQUIRED、未送信 | 判定なし | .workbench/spec-review/iss-00017-d06/review-response.md |
+
+P2 は交代時の再承認と常駐登録の付け替え、追加修正の進捗と依存が steps に現れない点。記録のみ。実機段と再審査の前に FQG-007 の実装修正・試験・手順照合が必要。
+
+## レビュー記録（2026-12-18、常駐不在時の停止専用操作）
+
+統括の決定に基づき AC9、D-06・D-09、plan.cue の verification を改訂。普段用の現登録に限り、停止担当が --stop-b で業務期限後も起動せずに運転許可を撤去し停止印を確定する。--inspect の照合で停止させず、競合・中断・不一致は保全。交代と撤収の条件は維持する。
+
+仕様担当は統括指定の GPT-6.3 Astra / xhigh。方式は sdd を継続。期限後の起動拒否、管理口の開設条件、照合時の隔離、交代・撤収での停止検査を現行コードで確認した。既存の担当・モデル・推論・手順の割当は変更なし。Phase C の回復一回で FQG-014〜020 をまとめて直す計画。実装・試験実行・手順書変更・実機確認・最終品質ゲートの合格はこの記録に含めない。
+
+strict の spec-review 第1回で合格。HEAD は 58d99bfafe5ae7d62c8f871c16c6917fcdcc1cf2、正本の自動保存先は 7c31332d41904fe02fcf2dda212be46ec8940ddf。spec_set_sha256 は 48e51e290c5fe0abfb107a4b0c3acdb3c4960640df01886eeaf6b8e8e9e71958。spec-dock scope check iss-00017 は errors=0 warnings=0。未保存・未共有は0件。
+
+| 合格文書 | SHA-256 |
+|---|---|
+| requirement.cue | b9a91643b07edde4a63913e125dadf7359639888add26d0b6b04a8e304a02063 |
+| design.cue | 92512ac317c8dd681a81ea22aa4edeca20fb75c8d999b49f1351330e10047637 |
+| plan.cue | 1e584fc1f0df9467c418f3413d2780faacb7193c385eacd17df2aaee3a42e5ff |
+
+| 担当 | 結果 | P0 / P1 / P2 / P3 | 記録 |
+|---|---|---|---|
+| 合否 Opus 5.5 high | pass | 0 / 0 / 2 / 0 | .workbench/spec-review/iss-00017-stop/round-1.json |
+| 追加 GPT-6.3 Astra high | pass | 0 / 0 / 1 / 0 | .workbench/spec-review/iss-00017-stop/secondary/round-1.json |
+| 追加 Gemini 4 Neon | 本人確認待ちで未取得、未送信 | 判定なし | .workbench/spec-review/iss-00017-stop/review-response.md |
+
+P2 は許可撤去後の中断と停止前に交代許可を置いた場合の復旧経路、鍵・運転承認が end より後に失効する場合の合成試験の明記不足。3件とも記録のみ。
