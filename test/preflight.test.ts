@@ -87,11 +87,11 @@ test("T-01 exact private modes", (t) => {
   assert.throws(() => privateRead(path, true));
 });
 
-test("T-14 initial reads accept exactly nonnegative safe integers", () => {
-  for (const reads of [5, Number.MAX_SAFE_INTEGER, -1, 0.5, Number.MAX_SAFE_INTEGER + 1]) {
+test("T-14 initial file reads are prohibited in the direct trial", () => {
+  for (const reads of [0, 5, Number.MAX_SAFE_INTEGER, -1, 0.5, Number.MAX_SAFE_INTEGER + 1]) {
     assert.equal(
       preflight(["--preflight", "trial.json"], () => directFiles({ reads }), now),
-      reads === 5 || reads === Number.MAX_SAFE_INTEGER ? 0 : 1,
+      reads === 0 ? 0 : 1,
     );
   }
 });

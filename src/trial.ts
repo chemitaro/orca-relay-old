@@ -126,6 +126,21 @@ export function preflight(args: string[], open: (path: string) => Files, now: nu
 
 export const directSchema = schema.omit({ version: true }).extend({
   contract: z.literal(1),
+  preparation: z.int().positive(),
+  cutoff: z.int().positive(),
+  approvalUntil: z.int().positive(),
+  keyUntil: z.int().positive(),
+  launchLimit: count.positive(),
+  retryLimit: count,
+  costLimit: count,
+  forecastLimit: count,
+  launches: count,
+  cents: count,
+  remainingLaunches: count,
+  retentionUntil: z.int().positive(),
+  approval: id,
+  cleanupOwner: id,
+
   profile: z.enum(["trial", "daily"]),
   receiver: z.literal("receiver"),
   tool: id,
@@ -151,14 +166,46 @@ export function prepareDirect(files: Files, now: number) {
   check(new Set([forwarder, bot, seal]).size === 3);
   const receiver = key(files.read(c.receiver));
   check(new Set([forwarder, bot, seal, receiver]).size === 4);
-  check(files.fresh() && c.dotPort !== c.botPort && c.cents + c.forecast <= 3000);
+  check(files.fresh() && c.dotPort !== c.botPort);
   check(c.approved <= c.start && c.start <= now && now < c.due && c.due < c.end - 600000);
   check(
     c.reconciliation.from >= c.approved &&
       c.reconciliation.from < c.reconciliation.until &&
       c.reconciliation.until <= c.end,
   );
-  if (c.profile === "trial")
-    check(c.end <= c.start + 10800000 && c.end <= c.approved + 14 * 86400000);
+  check(
+    c.approved <= c.preparation &&
+      c.preparation <= c.start &&
+      c.due < c.cutoff &&
+      c.cutoff <= c.end - 600000 &&
+      c.end <= Math.min(c.keyUntil, c.approvalUntil, c.retentionUntil),
+  );
+  check(
+    c.reads === 0 &&
+      c.launches + c.remainingLaunches < c.launchLimit &&
+      c.cents <= c.costLimit &&
+      c.cents + c.forecast <= c.forecastLimit,
+  );
+  if (c.profile === "trial") {
+    check(
+      c.end <= c.preparation + 10800000 &&
+        c.start - c.preparation <= 2700000 &&
+        c.end <= c.approved + 14 * 86400000 &&
+        c.end < Math.min(c.keyUntil, c.approvalUntil),
+    );
+    check(
+      c.due <= c.start + 4800000 &&
+        c.cutoff <= c.start + 5400000 &&
+        c.cutoff <= c.end - 1800000 &&
+        c.end <= c.start + 7200000,
+    );
+    check(
+      c.retryLimit <= 2 &&
+        c.launchLimit <= 20 &&
+        c.remainingLaunches >= 12 + c.retryLimit &&
+        c.costLimit <= 2000 &&
+        c.forecastLimit <= 3000,
+    );
+  }
   return { raw, config, mapping, forwarder, bot, seal, receiver };
 }

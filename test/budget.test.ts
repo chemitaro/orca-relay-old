@@ -174,3 +174,72 @@ for (const kind of ["run", "post"] as const)
     assert.equal(starts, 1);
     assert.equal(b.totals().launches, 20);
   });
+
+import { directBudget } from "../src/limits.ts";
+import { prepareDirect } from "../src/trial.ts";
+import { directFiles } from "./trial.ts";
+
+test("T-09 preexisting use and short keys fail before start; the final slot never returns", (t) => {
+  for (const patch of [
+    { launches: 9 },
+    { keyUntil: now + 60000 },
+    { retryLimit: 3 },
+    { reads: 1 },
+    { approvalUntil: now + 60000 },
+  ]) {
+    assert.throws(() => prepareDirect(directFiles(patch), now));
+  }
+  const { db, clock } = fixture(t, "trial");
+  clock.ms = now;
+  const { config } = prepareDirect(directFiles(), now);
+  const b = directBudget(
+    db,
+    config,
+    () => clock.ms - now,
+    () => true,
+  );
+  let calls = 0;
+  const write = () => {
+    calls++;
+  };
+  b.reserve("first", "retry", write);
+  b.reserve("second", "retry", write);
+  for (let i = 2; i < 20; i++) b.reserve(String(i), "manual", write);
+  assert.throws(() => b.reserve("extra", "manual", write));
+  assert.equal(calls, 20);
+  assert.equal(b.state(), "stop");
+});
+test("T-09 daily warnings survive checks and expiry closes before any later write", (t) => {
+  const { db, clock } = fixture(t, "daily");
+  clock.ms = now;
+  const { config } = prepareDirect(directFiles({ profile: "daily", launchLimit: 30 }), now);
+  const b = directBudget(
+    db,
+    config,
+    () => clock.ms - now,
+    () => true,
+  );
+  b.warn(now + 600000);
+  b.warn(now + 600000);
+  assert.equal(b.notices().filter((x) => x.kind === "subscription").length, 1);
+  b.usage({ at: now, cents: 100, forecast: 100, extra: 1, orca: 0, confirmed: true });
+  assert.equal(b.totals().launches, 1);
+  clock.ms = config.keyUntil;
+  assert.equal(b.state(), "stop");
+  assert.throws(() => b.reserve("late", "run", () => {}));
+});
+
+import { trialWindow } from "../src/limits.ts";
+
+test("T-09 subscription cannot be extended by renewal or admit the equal boundary", (t) => {
+  const { db, clock } = fixture(t, "trial");
+  clock.ms = now;
+  const { config } = prepareDirect(directFiles(), now);
+  const check = trialWindow(db, config);
+  assert.equal(trialWindow(db, config)(now + 48 * 60000), false);
+  assert.equal(check(now + 48 * 60000 + 1), true);
+  clock.ms++;
+  assert.equal(check(now + 60 * 60000), true);
+  clock.ms = now + 3 * 60000;
+  assert.equal(check(now + 60 * 60000), false);
+});
