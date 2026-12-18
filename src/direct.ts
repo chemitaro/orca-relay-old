@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import { z } from "zod";
 import type { Raw } from "./automation.ts";
 import { localHost } from "./bridge.ts";
@@ -429,14 +430,24 @@ export async function startDirect(mode: string, b: Boundary) {
         } else sync();
       }
     }
-    async function attach() {
+    async function attach(attempt?: string, deadline = b.mono() + 30000) {
       check(!attaching && !closeBot && tools && events && connected());
       attaching = true;
+      const timer = state
+        ? setTimeout(
+            () => {
+              if (finish) stop("attach");
+            },
+            Math.max(0, deadline - b.mono()),
+          )
+        : undefined;
+      let finish: ReturnType<NonNullable<typeof state>["begin"]> | undefined;
       try {
+        finish = state?.begin(attempt);
         const attachment = directTarget(
           () => uniqueJson(files.read("attach.json")),
           execute,
-          () => connected() && h.row()?.revision,
+          () => connected() && (!state || b.mono() < deadline) && h.row()?.revision,
           record,
           b.mono,
         );
@@ -450,8 +461,9 @@ export async function startDirect(mode: string, b: Boundary) {
           const commit = b.mono();
           try {
             valid();
+            finish?.("succeeded", valid);
+            finish = undefined;
             closeBot = close;
-            state?.available();
             record("commit", true, b.mono() - commit);
           } catch (e) {
             record("commit", false, b.mono() - commit);
@@ -461,8 +473,10 @@ export async function startDirect(mode: string, b: Boundary) {
         });
       } catch (e) {
         stop("attach");
+        finish?.("stopped", () => {});
         throw e;
       } finally {
+        clearTimeout(timer);
         attaching = false;
       }
     }
@@ -593,7 +607,7 @@ export async function startDirect(mode: string, b: Boundary) {
       }
       return record.reply(guardReply(response, permitted));
     }
-    async function admin(command: string, data?: unknown) {
+    async function admin(command: string, data?: unknown, deadline?: number) {
       if (command === "stop") {
         stop("manual");
         return shutdown;
@@ -638,7 +652,24 @@ export async function startDirect(mode: string, b: Boundary) {
           approval_until: c.approvalUntil,
           phase: life.state(),
           pending: pending - 1,
-          attached: enabled(),
+          attached: !!closeBot,
+          ...(state
+            ? {
+                attaching,
+                attach_result: state.lookup(
+                  z
+                    .object({
+                      attempt: z
+                        .string()
+                        .regex(/^[a-f0-9]{32}$/)
+                        .optional(),
+                    })
+                    .strict()
+                    .optional()
+                    .parse(data)?.attempt,
+                ),
+              }
+            : {}),
           subscription: row?.state ?? "none",
           subscription_until: row?.state === "active" ? new Date(row.until).toISOString() : null,
           challenges: db.sql
@@ -663,6 +694,18 @@ export async function startDirect(mode: string, b: Boundary) {
         return quota.reserve("manual-" + p.id, "manual", () => ({ reserved: true }));
       }
       if (command === "attach") {
+        if (state) {
+          const input = z
+            .strictObject({
+              saved: z.literal(true),
+              attempt: z
+                .string()
+                .regex(/^[a-f0-9]{32}$/)
+                .optional(),
+            })
+            .parse(data);
+          return attach(input.attempt ?? randomBytes(16).toString("hex"), deadline);
+        }
         z.strictObject({ saved: z.literal(true) }).parse(data);
         return attach();
       }
@@ -687,7 +730,11 @@ export async function startDirect(mode: string, b: Boundary) {
     check(life.state() === "active");
     return {
       record,
-      admin: (cmd: string, data?: unknown) => track(() => admin(cmd, data)),
+      admin: async (cmd: string, data?: unknown, deadline = b.mono() + 30000) => {
+        const result = await track(() => admin(cmd, data, deadline));
+        if (cmd === "attach" && state && !enabled()) throw Error("unknown");
+        return result;
+      },
       tick: () => track(tick),
       closed: () => !!supervisor?.closed(),
       async close() {

@@ -1090,3 +1090,123 @@ for (const lost of [true, false])
     await app.tick();
     assert.equal(calls.length, 3);
   });
+
+const attempt = "a".repeat(32);
+async function managed(t: TestContext) {
+  const end = now + 6600000;
+  const env = setup(t, "daily", {
+    due: now + 3300000,
+    keyUntil: end,
+    approvalUntil: end,
+    end,
+    reconciliation: { approved: true, from: now, until: end },
+  });
+  let permit = false,
+    stops = 0,
+    launches = 0;
+  const child = {
+    pid: 123,
+    alive: () => true,
+    ready: async (): Promise<boolean | import("../src/observe.ts").Probe> => true,
+    stop: async () => {
+      stops++;
+    },
+  };
+  const boundary = {
+    ...env.b,
+    control: {
+      allowed: () => permit,
+      init: () => {
+        permit = true;
+      },
+      disable: () => {
+        permit = false;
+      },
+    },
+    alive: () => false,
+    launch: async () => {
+      launches++;
+      return child;
+    },
+  };
+  await startDirect("--init-b", boundary);
+  async function open() {
+    const app = await startDirect("--serve-b", boundary);
+    assert.ok(app);
+    t.after(() => app.close());
+    await app.tick();
+    await env.dot("tools/list");
+    await env.dot("events/list");
+    return app;
+  }
+  const app = await open();
+  await app.admin("arm");
+  await env.dot("events/subscribe", { ...sub(), arguments: { context_ref: sample.context } });
+  const status = async (id = attempt, instance = app) =>
+    (await instance.admin("status", { attempt: id })) as {
+      attaching: boolean;
+      attach_result: string;
+      business: boolean;
+      subscription: string;
+      phase: string;
+      ready: boolean;
+    };
+  return {
+    ...env,
+    app,
+    boundary,
+    open,
+    child,
+    status,
+    counts: () => ({ permit, stops, launches }),
+    attach: () => app.admin("attach", { saved: true, attempt }),
+  };
+}
+test("T-20 accepted attach is queryable during listen and after recovery", async (t) => {
+  const { app, attach, status, boundary, advance, open } = await managed(t);
+  const pending = Promise.withResolvers<void>(),
+    release = Promise.withResolvers<void>();
+  const listen = boundary.listen;
+  boundary.listen = async (...args) => {
+    pending.resolve();
+    await release.promise;
+    return listen(...args);
+  };
+  const run = attach();
+  await pending.promise;
+  assert.equal((await status()).attach_result, "pending");
+  assert.equal((await status()).attaching, true);
+  await assert.rejects(app.admin("attach", { saved: true, attempt: "b".repeat(32) }));
+  assert.equal((await status("b".repeat(32))).attach_result, "unknown");
+  for (let n = 0; n < 16; n++) {
+    advance(1000);
+    await app.tick();
+  }
+  release.resolve();
+  await run;
+  assert.equal((await status()).attach_result, "succeeded");
+  await app.close();
+  advance(60000);
+  const next = await open();
+  await next.tick();
+  assert.equal((await status(attempt, next)).attach_result, "succeeded");
+  assert.equal((await status(attempt, next)).business, true);
+});
+for (const ms of [29999, 30000, 30001])
+  test(`T-20 listen completing at ${ms} cannot extend processing`, async (t) => {
+    const { advance, app, boundary, attach, status, counts, ports } = await managed(t);
+    const listen = boundary.listen;
+    boundary.listen = async (...args) => {
+      for (let n = 0; n < 7; n++) {
+        advance(4000);
+        await app.tick();
+      }
+      advance(ms - 28000);
+      return listen(...args);
+    };
+    if (ms < 30000) await attach();
+    else await assert.rejects(attach());
+    assert.equal((await status()).attach_result, ms < 30000 ? "succeeded" : "stopped");
+    assert.equal(counts().permit, ms < 30000);
+    assert.equal(ports.size, ms < 30000 ? 2 : 0);
+  });

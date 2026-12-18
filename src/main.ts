@@ -459,7 +459,7 @@ async function trialMain(args: string[]) {
         const result = await adminClient(root, line);
         process.stdout.write(JSON.stringify(result) + "\n");
       } catch {
-        process.stdout.write('{"result":"denied"}\n');
+        process.stdout.write('{"result":"unknown"}\n');
       }
     }
     return;

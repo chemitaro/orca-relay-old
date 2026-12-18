@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { once } from "node:events";
 import {
   chmodSync,
@@ -13,7 +13,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { createConnection, createServer, type Server } from "node:net";
+import { createConnection, createServer, type Server, type Socket } from "node:net";
 import { join } from "node:path";
 import { z } from "zod";
 import { localHost } from "./bridge.ts";
@@ -131,10 +131,101 @@ export function adminRequest(raw: string, credential: string) {
   check(equal(p.credential, credential));
   return p;
 }
+type Invoke = (cmd: string, data: unknown, deadline: number) => Promise<unknown>;
+const clock = {
+  now: () => Math.floor(performance.now()),
+  alarm: (fn: () => void, ms: number) => {
+    const timer = setTimeout(fn, ms);
+    return () => clearTimeout(timer);
+  },
+};
+export function adminConnection(
+  socket: Socket,
+  credential: string,
+  invoke: Invoke,
+  record: RecordEvent,
+  time = clock,
+) {
+  let receiving = true,
+    closed = false;
+  let until = time.now() + 10000;
+  function expire() {
+    if (closed) return;
+    record("admin", "timeout");
+    closed = true;
+    socket.destroy();
+  }
+  let cancel = time.alarm(() => {
+    if (receiving) expire();
+  }, 10000);
+  function live() {
+    if (closed || socket.destroyed) return false;
+    if (time.now() < until) return true;
+    expire();
+    return false;
+  }
+  socket.on("error", () => socket.destroy());
+  socket.once("finish", () => {
+    if (live()) record("admin", "sent");
+    closed = true;
+    cancel();
+  });
+  socket.once("close", () => {
+    if (!socket.writableFinished) record("admin", "disconnect");
+    closed = true;
+    cancel();
+  });
+  const chunks: Buffer[] = [];
+  let size = 0;
+  socket.on("data", (chunk) => {
+    if (!receiving || !live()) return;
+    size += chunk.length;
+    if (size > 65536) {
+      closed = true;
+      socket.destroy();
+      return;
+    }
+    chunks.push(Buffer.from(chunk));
+  });
+  socket.once("end", async () => {
+    if (!live()) return;
+    receiving = false;
+    cancel();
+    record("admin", "received");
+    let input: ReturnType<typeof adminRequest>;
+    try {
+      input = adminRequest(
+        new TextDecoder("utf8", { fatal: true }).decode(Buffer.concat(chunks)),
+        credential,
+      );
+    } catch {
+      if (live()) {
+        cancel = time.alarm(expire, until - time.now());
+        socket.end('{"result":"denied"}');
+      }
+      return;
+    }
+    until = time.now() + 30000;
+    cancel = time.alarm(expire, 30000);
+    let raw: string;
+    try {
+      const result = await invoke(input.command, input.data, until);
+      raw = JSON.stringify(result ?? { result: "ok" });
+    } catch (e) {
+      raw = JSON.stringify({
+        result:
+          e instanceof z.ZodError || (e instanceof Error && e.message === "denied")
+            ? "denied"
+            : "unknown",
+      });
+    }
+    if (live()) socket.end(raw);
+  });
+}
 export async function adminServer(
   root: string,
   credential: string,
-  invoke: (cmd: string, data: unknown) => Promise<unknown>,
+  invoke: Invoke,
   record: RecordEvent,
 ) {
   const path = join(root, "admin.sock");
@@ -143,54 +234,129 @@ export async function adminServer(
     check(prior.isSocket() && prior.uid === process.getuid?.());
     unlinkSync(path);
   }
-  const server: Server = createServer({ allowHalfOpen: true }, (socket) => {
-    socket.on("error", () => socket.destroy());
-    socket.once("finish", () => record("admin", "sent"));
-    socket.once("close", () => {
-      if (!socket.writableFinished) record("admin", "disconnect");
-    });
-    socket.setTimeout(10000, () => {
-      record("admin", "timeout");
-      socket.destroy();
-    });
-    let size = 0;
-    const chunks: Buffer[] = [];
-    socket.on("data", (chunk) => {
-      size += chunk.length;
-      if (size > 65536) socket.destroy();
-      else chunks.push(Buffer.from(chunk));
-    });
-    socket.once("end", async () => {
-      record("admin", "received");
-      try {
-        const input = adminRequest(
-          new TextDecoder("utf8", { fatal: true }).decode(Buffer.concat(chunks)),
-          credential,
-        );
-        const result = await invoke(input.command, input.data);
-        socket.end(JSON.stringify(result ?? { result: "ok" }));
-      } catch {
-        socket.end('{"result":"denied"}');
-      }
-    });
-  });
+  const server: Server = createServer({ allowHalfOpen: true }, (socket) =>
+    adminConnection(socket, credential, invoke, record),
+  );
   server.listen(path);
   await once(server, "listening");
   chmodSync(path, 0o600);
   return () => server.close();
 }
-export async function adminClient(root: string, raw: string) {
-  const request = z
-    .strictObject({ command: ref, data: z.unknown().optional() })
-    .parse(uniqueJson(raw));
-  const socket = createConnection(join(root, "admin.sock"));
-  socket.setTimeout(15000, () => socket.destroy(Error("timeout")));
-  socket.end(
-    JSON.stringify({ ...request, credential: key(privateRead(join(root, "admin"), true)) }),
-  );
-  const chunks: Buffer[] = [];
-  for await (const chunk of socket) chunks.push(chunk);
-  return uniqueJson(Buffer.concat(chunks).toString());
+function response(command: string, raw: string) {
+  const value = uniqueJson(raw);
+  if (value && typeof value === "object" && "result" in value)
+    return z
+      .strictObject({
+        result: z.enum(command === "attach" ? ["ok", "denied", "idle_closed"] : ["denied", "ok"]),
+      })
+      .parse(value);
+  switch (command) {
+    case "status":
+      return z
+        .object({
+          phase: z.string(),
+          ready: z.boolean(),
+          attached: z.boolean(),
+          business: z.boolean(),
+          attaching: z.boolean(),
+          attach_result: z.enum([
+            "unknown",
+            "pending",
+            "denied",
+            "stopped",
+            "succeeded",
+            "idle_closed",
+          ]),
+          subscription: z.string(),
+          reason: z.string(),
+          launches: z.int(),
+        })
+        .passthrough()
+        .parse(value);
+    case "jobs":
+    case "notices":
+      return z.array(z.record(z.string(), z.unknown())).parse(value);
+    case "usage":
+      return z.enum(["active", "drain", "stop"]).parse(value);
+    case "reserve":
+      return z.strictObject({ reserved: z.literal(true) }).parse(value);
+    case "receipt":
+      return z
+        .object({
+          phase: z.literal("stop"),
+          delivery: z.enum(["accepted", "held"]),
+          missing: z.array(z.string()),
+        })
+        .passthrough()
+        .parse(value);
+    default:
+      throw Error("unknown");
+  }
+}
+export async function adminClient(
+  root: string,
+  raw: string,
+  io = {
+    ...clock,
+    credential: () => key(privateRead(join(root, "admin"), true)),
+    connect: () => createConnection(join(root, "admin.sock")),
+  },
+) {
+  let request: { command: string; data?: unknown }, credential: string, attempt: string | undefined;
+  try {
+    request = z.strictObject({ command: ref, data: z.unknown().optional() }).parse(uniqueJson(raw));
+    if (request.command === "attach") {
+      z.strictObject({ saved: z.literal(true) }).parse(request.data);
+      attempt = randomBytes(16).toString("hex");
+      request.data = { saved: true, attempt };
+    }
+    credential = io.credential();
+  } catch {
+    return { result: "denied" };
+  }
+  const unknown = attempt ? { result: "unknown", attempt } : { result: "unknown" };
+  const { command } = request;
+  const body = JSON.stringify({ ...request, credential });
+  if (Buffer.byteLength(body) > 65536) return { result: "denied" };
+  try {
+    const until = io.now() + 15000;
+    return await new Promise<unknown>((resolve) => {
+      const socket = io.connect();
+      const chunks: Buffer[] = [];
+      let size = 0;
+      function fail() {
+        resolve(unknown);
+        socket.destroy();
+      }
+      const cancel = io.alarm(fail, Math.max(0, until - io.now()));
+      socket.once("error", fail);
+      socket.once("close", () => {
+        cancel();
+        resolve(unknown);
+      });
+      socket.on("data", (chunk) => {
+        size += chunk.length;
+        if (size > 65536 || io.now() >= until) fail();
+        else chunks.push(Buffer.from(chunk));
+      });
+      socket.once("end", () => {
+        cancel();
+        try {
+          const out = response(
+            command,
+            new TextDecoder("utf8", { fatal: true }).decode(Buffer.concat(chunks)),
+          );
+          resolve(io.now() < until ? out : unknown);
+        } catch {
+          resolve(unknown);
+        }
+      });
+      if (io.now() >= until) fail();
+      else socket.end(body);
+    });
+  } catch {
+    return unknown;
+  }
 }
 export async function launchClient(
   root: string,

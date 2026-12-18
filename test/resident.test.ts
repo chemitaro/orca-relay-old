@@ -825,3 +825,146 @@ test("T-19 daily observations rotate in two groups and mark overload and failed 
     missing: true,
   });
 });
+
+import { EventEmitter } from "node:events";
+import type { Socket } from "node:net";
+
+class Wire extends EventEmitter {
+  destroyed = false;
+  output = "";
+  end(raw: string) {
+    this.output = raw;
+    this.emit("finish");
+    return this;
+  }
+  destroy() {
+    this.destroyed = true;
+    this.emit("close");
+    return this;
+  }
+}
+test("T-20 absolute receive and processing deadlines survive partial data and stale timers", async () => {
+  const { adminConnection } = await import("../src/daemon.ts");
+  for (const receive of [9999, 10000, 10001])
+    for (const duration of [29999, 30000, 30001]) {
+      let now = 0,
+        calls = 0;
+      const timers: (() => void)[] = [];
+      const wire = new Wire();
+      const done = Promise.withResolvers<void>();
+      adminConnection(
+        wire as unknown as Socket,
+        "secret",
+        async () => {
+          calls++;
+          await done.promise;
+        },
+        () => {},
+        {
+          now: () => now,
+          alarm: (fn) => {
+            timers.push(fn);
+            return () => {};
+          },
+        },
+      );
+      wire.emit("data", Buffer.from('{"credential":"secret",'));
+      now = receive;
+      wire.emit("data", Buffer.from('"command":"stop"}'));
+      wire.emit("end");
+      timers[0]();
+      assert.equal(calls, Number(receive < 10000));
+      if (calls) assert.equal(wire.destroyed, false);
+      now += duration;
+      done.resolve();
+      await new Promise((r) => setImmediate(r));
+      assert.equal(wire.output, calls && duration < 30000 ? '{"result":"ok"}' : "");
+    }
+});
+test("T-20 attach response loss returns only its own lookup token, without retry", async () => {
+  const { adminClient } = await import("../src/daemon.ts");
+  for (const raw of [
+    "",
+    "{}",
+    '{"result":"ok"',
+    '{"result":"ok","result":"ok"}',
+    '{"result":"denied"}',
+    '{"result":"ok"}',
+  ])
+    for (const delay of [14999, 15000, 15001]) {
+      const wire = new Wire();
+      let now = 0,
+        calls = 0;
+      const result = adminClient("unused", '{"command":"attach","data":{"saved":true}}', {
+        credential: () => "secret",
+        connect: () => {
+          calls++;
+          return wire as unknown as Socket;
+        },
+        now: () => now,
+        alarm: () => () => {},
+      });
+      now = delay;
+      wire.emit("data", Buffer.from(raw));
+      wire.emit("end");
+      wire.destroy();
+      const response = await result;
+      assert.equal(calls, 1);
+      const { attempt } = JSON.parse(wire.output).data;
+      assert.match(attempt, /^[a-f0-9]{32}$/);
+      assert.deepEqual(
+        response,
+        delay < 15000 && ['{"result":"ok"}', '{"result":"denied"}'].includes(raw)
+          ? JSON.parse(raw)
+          : { result: "unknown", attempt },
+      );
+    }
+});
+test("T-20 a lost operation, missing management state or failed commit prevents recovery", (t) => {
+  for (const fault of ["pending", "missing", "table", "commit"]) {
+    const { db, clock, open } = fixture(t, "daily");
+    clock.ms = now;
+    const { config } = prepareDirect(directFiles({ profile: "daily" }), now);
+    const control = { allowed: () => true, disable() {} };
+    directBudget(
+      db,
+      config,
+      () => 0,
+      () => true,
+    );
+    const state = residentState(db, config, control, true);
+    state.acquire(() => false);
+    state.attempt();
+    const finish = state.begin("a".repeat(32));
+    if (fault === "missing") db.sql.exec("DELETE FROM management");
+    if (fault === "table") db.sql.exec("DROP TABLE management");
+    if (fault === "commit") {
+      db.sql.exec(
+        "CREATE TRIGGER fail BEFORE UPDATE ON management BEGIN SELECT RAISE(FAIL,'failed'); END",
+      );
+      assert.throws(() => finish("succeeded", () => {}));
+      assert.equal(db.sql.prepare("SELECT attempts FROM resident").get()?.attempts, 1);
+    }
+    assert.throws(() => residentState(open(), config, control).acquire(() => false));
+  }
+});
+test("T-20 incomplete, invalid and oversized requests never invoke", async () => {
+  const { adminConnection } = await import("../src/daemon.ts");
+  for (const fault of ["close", "oversize", "invalid"]) {
+    const wire = new Wire();
+    let calls = 0;
+    adminConnection(
+      wire as unknown as Socket,
+      "secret",
+      async () => {
+        calls++;
+      },
+      () => {},
+    );
+    wire.emit("data", Buffer.from('{"credential":"secret","command":"stop"}'));
+    if (fault === "close") wire.destroy();
+    else wire.emit("data", fault === "invalid" ? Buffer.from([255]) : Buffer.alloc(65536, 32));
+    wire.emit("end");
+    assert.equal(calls, 0);
+  }
+});
