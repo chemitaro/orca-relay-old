@@ -151,7 +151,7 @@ export const directSchema = schema.omit({ version: true }).extend({
     until: z.int().positive(),
   }),
 });
-export function prepareDirect(files: Files, now: number) {
+export function prepareDirect(files: Files, now: number, existing = false) {
   const raw = files.read("trial.json"),
     config = directSchema.parse(uniqueJson(raw)),
     c = config;
@@ -166,7 +166,9 @@ export function prepareDirect(files: Files, now: number) {
   check(new Set([forwarder, bot, seal]).size === 3);
   const receiver = key(files.read(c.receiver));
   check(new Set([forwarder, bot, seal, receiver]).size === 4);
-  check(files.fresh() && c.dotPort !== c.botPort);
+  check(
+    (existing ? c.profile === "daily" && !files.fresh() : files.fresh()) && c.dotPort !== c.botPort,
+  );
   check(c.approved <= c.start && c.start <= now && now < c.due && c.due < c.end - 600000);
   check(
     c.reconciliation.from >= c.approved &&

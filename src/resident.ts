@@ -1,0 +1,282 @@
+import { createHash } from "node:crypto";
+import type { DatabaseSync } from "node:sqlite";
+import { check, type Ledger } from "./ledger.ts";
+import type { Config } from "./limits.ts";
+
+type Control = { allowed: () => boolean; disable: () => void };
+type Alive = (pid: number) => boolean;
+const fingerprint = (c: Config) => createHash("sha256").update(JSON.stringify(c)).digest("hex");
+export function idle(sql: DatabaseSync) {
+  const any = (table: string, condition: string) =>
+    sql.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(table) &&
+    sql.prepare(`SELECT 1 FROM ${table} WHERE ${condition} LIMIT 1`).get();
+  return (
+    !any("tasks", "state!='completed'") &&
+    !any("jobs", "state!='accepted'") &&
+    !any("displays", "shown IS NULL") &&
+    !any("subscriptions", "state!='active'") &&
+    !any("effects", "admission IS NULL") &&
+    !any(
+      "messages",
+      "json_extract(data,'$.from')='dot' AND NOT EXISTS(SELECT 1 FROM evidence WHERE evidence.id=messages.id AND kind='display')",
+    )
+  );
+}
+export function verifyResident(
+  sql: DatabaseSync,
+  c: Config,
+  control: Control,
+  now: number,
+  alive: Alive,
+) {
+  const row = sql.prepare("SELECT * FROM resident WHERE singleton=1").get();
+  const usage = sql.prepare("SELECT * FROM usage WHERE approval=?").get(c.approval);
+  check(
+    control.allowed() &&
+      row &&
+      row.config === fingerprint(c) &&
+      row.stopped === 0 &&
+      typeof row.epoch === "number" &&
+      typeof row.owner === "number" &&
+      (!row.owner || !alive(row.owner)) &&
+      (row.child === null || (typeof row.child === "number" && row.child > 0 && !alive(row.child))),
+  );
+  check(
+    usage &&
+      now >= Number(usage.last) &&
+      now >= Number(row.last) &&
+      now < c.due &&
+      Number(usage.launches) < c.launchLimit &&
+      Number(usage.cents) <= c.costLimit &&
+      Number(usage.cents) + Number(usage.forecast) <= c.forecastLimit,
+  );
+  check(sql.prepare("PRAGMA quick_check").get()?.quick_check === "ok" && idle(sql));
+  check(
+    Number(usage.launches) >=
+      c.launches +
+        Number(sql.prepare("SELECT count(*) n FROM reservations WHERE kind!='challenge'").get()?.n),
+  );
+  return row;
+}
+export function residentState(db: Ledger, c: Config, control: Control, init = false) {
+  const { sql } = db;
+  check(c.profile === "daily" && db.profile === "daily");
+  if (init)
+    db.tx(() => {
+      sql.exec(
+        "CREATE TABLE resident(singleton INTEGER PRIMARY KEY CHECK(singleton=1),config TEXT,epoch INTEGER,owner INTEGER,child INTEGER,stopped INTEGER,attempts INTEGER,attempted INTEGER,last INTEGER)",
+      );
+      sql
+        .prepare("INSERT INTO resident VALUES(1,?,0,0,NULL,0,0,NULL,?)")
+        .run(fingerprint(c), db.now());
+    });
+  let epoch = -1;
+  function acquire(alive: Alive, bind = () => {}) {
+    db.tx(() => {
+      const row = verifyResident(sql, c, control, db.now(), alive);
+      bind();
+      epoch = Number(row.epoch) + 1;
+      check(
+        sql
+          .prepare(
+            "UPDATE resident SET epoch=?,owner=?,child=NULL,last=? WHERE epoch=? AND stopped=0",
+          )
+          .run(epoch, process.pid, db.now(), row.epoch).changes === 1,
+      );
+      if (sql.prepare("SELECT 1 FROM sqlite_schema WHERE name='owner'").get())
+        sql.prepare("UPDATE owner SET pid=?").run(process.pid);
+      if (sql.prepare("SELECT 1 FROM sqlite_schema WHERE name='permissions'").get())
+        sql.exec("DELETE FROM permissions WHERE used=0");
+    });
+  }
+  function own() {
+    const row = sql
+      .prepare("SELECT * FROM resident WHERE epoch=? AND owner=? AND stopped=0")
+      .get(epoch, process.pid);
+    check(row && control.allowed() && db.now() >= Number(row.last) && db.now() < c.due);
+    return row;
+  }
+  function stop() {
+    try {
+      control.disable();
+    } finally {
+      check(sql.prepare("UPDATE resident SET stopped=1 WHERE epoch=?").run(epoch).changes === 1);
+    }
+  }
+  function attempt() {
+    const row = own(),
+      now = db.now();
+    if (Number(row.attempts) >= 3) {
+      stop();
+      throw Error("exhausted");
+    }
+    check(row.attempted === null || now >= Number(row.attempted) + 60000);
+    sql
+      .prepare("UPDATE resident SET attempts=attempts+1,attempted=?,last=? WHERE epoch=?")
+      .run(now, now, epoch);
+  }
+  function child(pid: number | null) {
+    check(sql.prepare("UPDATE resident SET child=? WHERE epoch=?").run(pid, epoch).changes === 1);
+  }
+  function available() {
+    own();
+    sql
+      .prepare("UPDATE resident SET attempts=0,attempted=NULL,last=? WHERE epoch=?")
+      .run(db.now(), epoch);
+  }
+  return { acquire, own, stop, attempt, child, available, idle: () => idle(sql) };
+}
+type Child = {
+  pid: number;
+  alive: () => boolean;
+  ready: () => Promise<boolean>;
+  stop: () => Promise<void>;
+};
+export function supervise(
+  state: ReturnType<typeof residentState>,
+  now: () => number,
+  close: () => void,
+  launch: () => Promise<Child>,
+) {
+  let child: Child | undefined,
+    ready = false,
+    stopped = false,
+    checking = false,
+    startTime = 0,
+    last = 0;
+  async function closeAll() {
+    if (stopped) return;
+    stopped = true;
+    ready = false;
+    try {
+      close();
+    } finally {
+      if (child) {
+        await child.stop();
+        state.child(null);
+      }
+    }
+  }
+  async function start(reserved = false) {
+    check(!stopped && !child);
+    if (!reserved) state.attempt();
+    state.child(-1);
+    startTime = now();
+    child = await launch();
+    if (stopped) {
+      await child.stop();
+      state.child(null);
+      return;
+    }
+    state.child(child.pid);
+  }
+  async function tick() {
+    if (stopped || checking || !child) return;
+    checking = true;
+    try {
+      state.own();
+      const ok = child.alive() && (await child.ready());
+      if (stopped) return;
+      state.own();
+      if (ok && child.alive()) {
+        ready = true;
+        last = now();
+        return;
+      }
+      if (!ready && child.alive() && now() - startTime < 60000) return;
+      if (!state.idle()) state.stop();
+      await closeAll();
+    } catch {
+      await closeAll();
+    } finally {
+      checking = false;
+    }
+  }
+  return {
+    start,
+    tick,
+    close: closeAll,
+    ready: () => !!child && child.alive() && ready && !stopped && now() - last < 5000,
+    closed: () => stopped,
+  };
+}
+
+import { lifecycle, verifyOwner } from "./drain.ts";
+import { Ledger as Store } from "./ledger.ts";
+import { directBudget } from "./limits.ts";
+import { databaseFiles, type Files, type prepareDirect } from "./trial.ts";
+export function openResident(
+  path: string,
+  trial: ReturnType<typeof prepareDirect>,
+  files: Files,
+  registration: ReturnType<Ledger["current"]>,
+  control: Control & { init: () => void },
+  alive: Alive,
+  now: () => number,
+  init: boolean,
+) {
+  const { config: c, raw } = trial;
+  check(c.profile === "daily" && files.identity);
+  const identity = files.identity;
+  if (init) {
+    check(files.fresh());
+    const db = new Store(path, () => registration, now, undefined, undefined, "daily");
+    try {
+      lifecycle(
+        db,
+        raw,
+        () => {},
+        () => {},
+        identity,
+      );
+      directBudget(
+        db,
+        c,
+        () => 0,
+        () => true,
+      );
+      residentState(db, c, control, true);
+      control.init();
+    } finally {
+      db.close();
+    }
+    return;
+  }
+  check(!files.fresh());
+  const initial = new Map(databaseFiles.map((name) => [name, identity(name)]));
+  const db = new Store(
+    path,
+    () => registration,
+    now,
+    (sql) => {
+      const owner = verifyOwner(sql, raw, alive, (name) => initial.get(name));
+      verifyResident(sql, c, control, now(), alive);
+      return () => {
+        owner();
+        for (const [name, id] of initial) check(identity(name) === id);
+        check(control.allowed() && files.read("trial.json") === raw);
+      };
+    },
+    { raw },
+    "daily",
+  );
+  try {
+    const state = residentState(db, c, control);
+    state.acquire(alive, () => {
+      for (const [name, id] of initial) {
+        const actual = identity(name);
+        if (id) check(id === actual);
+        else if (actual) {
+          check(databaseFiles.slice(1, 3).includes(name));
+          db.sql
+            .prepare("INSERT OR REPLACE INTO originals VALUES(?,?)")
+            .run(name, createHash("sha256").update(actual).digest("hex"));
+        }
+      }
+    });
+    return { db, state };
+  } catch (error) {
+    db.close();
+    throw error;
+  }
+}
