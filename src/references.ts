@@ -1,5 +1,5 @@
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:crypto";
-import { estimateTime } from "./envelope.ts";
+import { envelope, estimateTime } from "./envelope.ts";
 import { check, type Ledger, opaque, type PostOptions } from "./ledger.ts";
 import { dailySchemas, tools } from "./schema.ts";
 
@@ -94,7 +94,20 @@ export function dailyTools(db: Ledger, seal: Buffer) {
         const task = result.task_ref;
         if (!slot(task).row.claim) request_ref = current(task, 0) ?? issue(task, 0);
       }
-      return { ...result, reply_via: result.reply_via && { ...result.reply_via, request_ref } };
+      const m = db.find("id=?", result.message_id);
+      check(
+        m &&
+          m.message_id === result.message_id &&
+          m.from === "orca" &&
+          m.input.kind === result.kind &&
+          m.input.text === result.text,
+      );
+      const { metadata, lines } = envelope(m, { now: db.now() });
+      const { text: _body, reply_via, ...fields } = result;
+      return {
+        metadata: { ...fields, ...metadata, reply_via: reply_via && { ...reply_via, request_ref } },
+        lines,
+      };
     });
   }
   function claim(input: unknown) {

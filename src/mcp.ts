@@ -187,7 +187,19 @@ export async function handle(
   const result = (value: unknown, isError = false) =>
     ok({ isError, content: [{ type: "text", text: JSON.stringify(value) }] });
   try {
-    return result(await invoke(input.name, args.data));
+    const value = await invoke(input.name, args.data);
+    if (daily && input.name === "get_message") {
+      const { metadata, lines } = value as ReturnType<
+        ReturnType<typeof import("./references.ts").dailyTools>["get"]
+      >;
+      const content = lines.map((text) => ({ type: "text", text }));
+      if ((r.headers.get("mcp-protocol-version") ?? "2025-03-26") === "2025-03-26") {
+        content.unshift({ type: "text", text: JSON.stringify(metadata) });
+        return ok({ isError: false, content });
+      }
+      return ok({ isError: false, structuredContent: metadata, content });
+    }
+    return result(value);
   } catch (e) {
     if (e instanceof Error && e.message === "id_conflict")
       return result({ code: "id_conflict" }, true);

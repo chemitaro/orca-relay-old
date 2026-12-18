@@ -207,7 +207,7 @@ function setup(t: TestContext, simple: boolean, limits = {}) {
   directCases(db, "daily", () => true);
   const tools = dailyTools(db, Buffer.alloc(32, 1));
   const { message_id, task_ref } = db.post("orca", { ...msg, kind: "request" });
-  const via = tools.get({ message_id }).reply_via;
+  const via = tools.get({ message_id }).metadata.reply_via;
   assert.ok(via?.request_ref);
   const claim = tools.claim(
     simple ? { request_ref: via.request_ref } : { message_id, task_ref, processing_generation: 1 },
