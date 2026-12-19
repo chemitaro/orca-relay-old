@@ -2864,3 +2864,93 @@ for (const failed of ["busy", "start"])
     );
     assert.notEqual(rows.at(-1)?.operation, rows[0].operation);
   });
+
+test("FQG supervisor detects owner loss during renewal", async (t) => {
+  const { attach, child, app, dot, b, counts } = await managed(t);
+  await attach();
+  using sql = new DatabaseSync(b.file);
+  const probe = Promise.withResolvers<boolean>();
+  child.ready = () => probe.promise;
+  const tick = app.tick();
+  const update = dot("events/subscribe", { ...sub(), arguments: { context_ref: sample.context } });
+  await new Promise((resolve) => setImmediate(resolve));
+  sql.exec("UPDATE resident SET owner=owner+1");
+  probe.resolve(true);
+  await Promise.allSettled([tick, update]);
+  assert.equal(counts().permit, false);
+  assert.deepEqual(
+    sql
+      .prepare("SELECT reason FROM transitions WHERE kind='renewal' AND reason='owner'")
+      .all()
+      .map((row) => row.reason),
+    ["owner"],
+  );
+});
+
+test("FQG extra initial row loss cannot reuse arm", async (t) => {
+  const { b, dot, counts } = await managed(t, undefined, false);
+  using sql = new DatabaseSync(b.file);
+  const args = { ...sub(), arguments: { context_ref: sample.context } };
+  const send = b.network.send;
+  let challenges = 0;
+  b.network.send = async (...a) => {
+    if (++challenges === 1) {
+      sql.exec("DELETE FROM subscriptions");
+      await dot("events/subscribe", args).catch(() => {});
+    }
+    return send(...a);
+  };
+  await dot("events/subscribe", args).catch(() => {});
+  assert.equal(challenges, 1);
+  assert.equal(counts().permit, false);
+});
+
+test("FQG extra tick stops extension at old deadline during show", async (t) => {
+  const { b, attach, boundary, app, dot, advance, counts } = await managed(t);
+  await attach();
+  const args = { ...sub(), arguments: { context_ref: sample.context } };
+  assert.ok(await dot("events/subscribe", { ...args, ttlMs: 100 }));
+  let permittedAtDeadline: boolean | undefined;
+  boundary.execute = async (args) => {
+    if (args[1] === "show") {
+      advance(100);
+      await app.tick();
+      permittedAtDeadline = counts().permit;
+    }
+    return residentCli(args);
+  };
+  await assert.rejects(dot("events/subscribe", args));
+  assert.equal(permittedAtDeadline, false);
+  using sql = new DatabaseSync(b.file);
+  assert.equal(
+    sql.prepare("SELECT reason FROM transitions WHERE kind='renewal' AND stage='show'").get()
+      ?.reason,
+    "deadline",
+  );
+});
+
+test("FQG extra concurrent received failure does not blame pending challenge", async (t) => {
+  const { b, dot, counts, ports } = await managed(t);
+  using sql = new DatabaseSync(b.file);
+  const args = { ...sub(25), arguments: { context_ref: sample.context } };
+  const send = b.network.send;
+  b.network.send = async (...a) => {
+    sql.exec(
+      "CREATE TRIGGER missing BEFORE INSERT ON transitions WHEN NEW.stage='received' BEGIN SELECT RAISE(ABORT,'synthetic'); END",
+    );
+    await dot("events/subscribe", args).catch(() => {});
+    return send(...a);
+  };
+  await assert.rejects(dot("events/subscribe", args));
+  assert.equal(counts().permit, false);
+  assert.equal(ports.size, 0);
+  assert.equal(
+    sql.prepare("SELECT reason FROM transitions WHERE kind='renewal' AND stage='verify'").get(),
+    undefined,
+  );
+  assert.equal(
+    sql.prepare("SELECT operation FROM transitions WHERE kind='phase' AND stage='stop'").get()
+      ?.operation,
+    null,
+  );
+});

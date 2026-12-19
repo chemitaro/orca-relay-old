@@ -199,7 +199,12 @@ export async function startDirect(mode: string, b: Boundary) {
     if (!resume) life.claimAttachment(identity("attach.json"));
     const trace = receiptJournal(db);
     let renewal:
-      | { trace: ReturnType<typeof trace>; stage: string; reason: string; valid?: () => boolean }
+      | {
+          trace: ReturnType<typeof trace>;
+          stage: string;
+          reason: string;
+          failure?: () => "deadline" | "conflict" | undefined;
+        }
       | undefined;
     interrupt = (cause) => {
       if (!renewal) return false;
@@ -544,12 +549,9 @@ export async function startDirect(mode: string, b: Boundary) {
     function sync() {
       if (closing || life.state() === "stop" || supervisor?.closed()) return;
       now();
-      if (renewal?.valid && h.row()?.state === "checking" && now() >= (h.row()?.until ?? 0)) {
-        renewal.reason = "deadline";
-        return stop("renewal_failed");
-      }
-      if (renewal?.valid && !renewal.valid()) {
-        renewal.reason = "conflict";
+      const failure = renewal?.failure?.();
+      if (renewal && failure) {
+        renewal.reason = failure;
         return stop("renewal_failed");
       }
       const phase = quota.state();
@@ -564,8 +566,8 @@ export async function startDirect(mode: string, b: Boundary) {
         const current = h.row();
         if (
           daily &&
-          current?.state === "checking" &&
-          !renewal?.valid &&
+          (first || current?.state === "checking") &&
+          !renewal?.failure &&
           (!first || !checking(first) || now() >= first.until)
         )
           return stop("subscription_or_deadline");
@@ -807,6 +809,8 @@ export async function startDirect(mode: string, b: Boundary) {
       } catch (error) {
         if (daily) {
           unavailable();
+          // No operation was allocated. Do not attribute this stop to another request.
+          renewal = undefined;
           stop("renewal_failed");
         }
         throw error;
@@ -956,7 +960,9 @@ export async function startDirect(mode: string, b: Boundary) {
                     },
                     failure() {},
                     commit() {},
-                    committed() {},
+                    committed() {
+                      first = undefined;
+                    },
                   });
                   confirmed = h.inspectRenewal();
                   replyRevision = h.row()?.revision;
@@ -974,7 +980,7 @@ export async function startDirect(mode: string, b: Boundary) {
                 trace: typeof record;
                 stage: string;
                 reason: string;
-                valid?: () => boolean;
+                failure?: () => "deadline" | "conflict" | undefined;
               } = { trace: record, stage: "entry", reason: "storage" };
               renewal = audit;
               const listener = closeBot;
@@ -1030,7 +1036,8 @@ export async function startDirect(mode: string, b: Boundary) {
                   },
                   accepted(row) {
                     until = Math.min(until, row.until);
-                    audit.valid = () => checking(row);
+                    audit.failure = () =>
+                      now() >= until ? "deadline" : checking(row) ? undefined : "conflict";
                     check(
                       row.revision === prior.revision + 1 &&
                         row.life === prior.life &&
@@ -1080,7 +1087,7 @@ export async function startDirect(mode: string, b: Boundary) {
                     audit.reason = "storage";
                   },
                   committed() {
-                    audit.valid = undefined;
+                    audit.failure = undefined;
                     record.renewal("commit", "committed");
                   },
                 });

@@ -427,7 +427,7 @@ export function supervise(
   launch: (record: RecordEvent) => Promise<Child>,
   record: RecordEvent = () => {},
   mono = now,
-  interrupt?: (cause: "child" | "stale" | "unknown") => boolean,
+  interrupt?: (cause: "child" | "stale" | "unknown" | "owner") => boolean,
 ) {
   let child: Child | undefined,
     ready = false,
@@ -552,10 +552,11 @@ export function supervise(
         state.stop();
       }
       await closeAll();
-    } catch {
+    } catch (error) {
       if (!stopped) {
         record("closure", "unknown");
-        if (interrupt?.("unknown")) return await closeAll();
+        if (interrupt?.(error instanceof OwnershipFailure ? "owner" : "unknown"))
+          return await closeAll();
         if (attaching) attaching.fail();
         else state.stop();
       }
