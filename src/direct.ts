@@ -461,7 +461,15 @@ export async function startDirect(mode: string, b: Boundary) {
         return;
       }
       if (phase !== "active") return stop("limit_or_invalid");
-      const row = h.active();
+      let row;
+      try {
+        const current = h.row();
+        if (current?.state === "active" && current.until <= now())
+          return stop("subscription_or_deadline");
+        row = current?.state === "active" ? h.inspectRenewal() : undefined;
+      } catch {
+        return stop("subscription_or_deadline");
+      }
       quota.warn(row?.until);
       if (only()) {
         const msg = isolation && db.find("id=?", isolation.id);
@@ -691,6 +699,14 @@ export async function startDirect(mode: string, b: Boundary) {
         sync();
         if (draining) return life.state() === "drain";
         if (initial !== only() || (!initial && !active())) return false;
+        if (subscription && prior && prior.revision === h.row()?.revision) {
+          try {
+            return h.inspectRenewal().revision === prior.revision;
+          } catch {
+            stop("renewal_failed");
+            return false;
+          }
+        }
         if (subscription) return !!h.active();
         if (h.row()?.revision !== prior?.revision) return false;
         if (fetchedId) {
@@ -738,6 +754,16 @@ export async function startDirect(mode: string, b: Boundary) {
               if (audit) renewal = audit;
               try {
                 if (audit) record.renewal("entry", "start");
+                if (prior && (!renewal || audit)) {
+                  if (audit) audit.stage = "identity";
+                  check(h.inspectRenewal().revision === prior?.revision);
+                  const rejection = h.rejection(args);
+                  if (rejection) {
+                    audit?.trace.renewal("identity", rejection);
+                    if (audit) renewal = undefined;
+                    throw Error("denied");
+                  }
+                }
                 if (renew) {
                   detach();
                   db.sql.exec("DELETE FROM permissions WHERE used=0");
@@ -761,7 +787,7 @@ export async function startDirect(mode: string, b: Boundary) {
                   throw error;
                 }
               } catch (error) {
-                if (audit) stop("renewal_failed");
+                if (audit && renewal === audit) stop("renewal_failed");
                 throw error;
               } finally {
                 if (audit) renewal = undefined;

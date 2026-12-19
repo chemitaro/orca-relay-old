@@ -412,6 +412,45 @@ export class TrialSubscriptions extends Subscriptions {
     this.permitted = permitted;
     this.charge = charge;
   }
+  inspectRenewal() {
+    const row = this.row(),
+      r = this.db.current();
+    check(
+      row &&
+        row.state === "active" &&
+        row.binding === JSON.stringify(r) &&
+        this.db.now() < row.until &&
+        row.life &&
+        Number.isSafeInteger(row.revision) &&
+        row.revision > 0 &&
+        this.db.sql.prepare("SELECT count(*) AS n FROM subscriptions").get()?.n === 1,
+    );
+    const data = openSubscription(row, this.key, this.db.profile === "daily");
+    check(
+      data.url === this.destination &&
+        data.verified <= this.db.now() &&
+        row.id ===
+          this.identify({
+            name,
+            arguments: { context_ref: r.id },
+            delivery: { mode: "webhook", url: data.url },
+          }),
+    );
+    return row;
+  }
+  rejection(input: unknown) {
+    const p = subscribe.safeParse(input).data;
+    if (!p) return "input";
+    if (p.arguments.context_ref !== this.db.current().id) return "context";
+    if (p.delivery.url !== this.destination) return "destination";
+    const bytes = Buffer.from(p.delivery.secret.slice(6), "base64");
+    if (
+      bytes.length < 24 ||
+      bytes.length > 64 ||
+      p.delivery.secret !== `whsec_${bytes.toString("base64")}`
+    )
+      return "secret_format";
+  }
   arm() {
     check(!this.deadline && !this.row() && this.permitted());
     this.deadline = this.db.now() + 300000;

@@ -2246,3 +2246,43 @@ for (const missing of [false, true])
       missing ? [] : ["child"],
     );
   });
+
+test("T-23 reject invalid renewals without changing healthy subscriptions", async (t) => {
+  const { attach, dot, b, counts, status, ports, calls } = await managed(t);
+  await attach();
+  using sql = new DatabaseSync(b.file);
+  const snapshot = () => sql.prepare("SELECT * FROM subscriptions").all();
+  const before = snapshot(),
+    n = calls.length;
+  const input = { ...sub(), arguments: { context_ref: sample.context } };
+  for (const patch of [
+    { cursor: "" },
+    { cursor: "next" },
+    { ttlMs: 0 },
+    { name: "other" },
+    { arguments: { context_ref: "other" } },
+    { arguments: { ...input.arguments, extra: 1 } },
+    { delivery: { ...input.delivery, url: "https://other.invalid/" } },
+    { delivery: { ...input.delivery, secret: "synthetic" } },
+    { delivery: { ...input.delivery, mode: "other" } },
+  ]) {
+    assert.equal(await dot("events/subscribe", { ...input, ...patch }), undefined);
+    assert.deepEqual(snapshot(), before);
+    assert.equal(counts().permit, true);
+    assert.equal(ports.size, 2);
+    assert.equal((await status()).business, true);
+    assert.equal(calls.length, n);
+  }
+  assert.ok(await dot("events/list"));
+});
+test("T-23 corrupted subscription takes precedence over bad cursor", async (t) => {
+  const { attach, dot, b, counts, ports } = await managed(t);
+  await attach();
+  using sql = new DatabaseSync(b.file);
+  sql.exec("UPDATE subscriptions SET box='invalid'");
+  await assert.rejects(
+    dot("events/subscribe", { ...sub(), arguments: { context_ref: sample.context }, cursor: "" }),
+  );
+  assert.equal(counts().permit, false);
+  assert.equal(ports.size, 0);
+});
