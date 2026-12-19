@@ -6,7 +6,7 @@ import { approvalLock } from "./approval.ts";
 import { check, Ledger } from "./ledger.ts";
 import { runner } from "./orca.ts";
 import { disconnected, written } from "./receipt.ts";
-import { stopResident } from "./resident.ts";
+import { ResidentExit, RetryAfter, stopResident } from "./resident.ts";
 import { type Inventory, inspect, launch } from "./runtime.ts";
 import { boot, privateRead } from "./start.ts";
 import { network } from "./webhook.ts";
@@ -329,17 +329,17 @@ async function serve(
 ) {
   const end = await adminServer(root, admin, app.admin, app.record);
   try {
-    await new Promise<void>((resolve, reject) => {
-      const finish = () => {
+    return await new Promise<boolean>((resolve, reject) => {
+      const finish = (automatic = false) => {
         clearInterval(timer);
-        process.off("SIGINT", finish);
-        process.off("SIGTERM", finish);
-        resolve();
+        process.off("SIGINT", signal);
+        process.off("SIGTERM", signal);
+        resolve(automatic);
       };
       const timer = setInterval(() => {
         void app.tick().then(
           () => {
-            if (app.closed()) finish();
+            if (app.closed()) finish(true);
           },
           (e) => {
             reject(e);
@@ -347,8 +347,9 @@ async function serve(
           },
         );
       }, 1000);
-      process.once("SIGINT", finish);
-      process.once("SIGTERM", finish);
+      const signal = () => finish();
+      process.once("SIGINT", signal);
+      process.once("SIGTERM", signal);
     });
   } finally {
     end();
@@ -561,17 +562,46 @@ async function trialMain(args: string[]) {
           return launchClient(root, d, record);
         },
       });
-      if (app)
+      if (app) {
+        let automatic = false;
+        let result: Awaited<ReturnType<typeof app.close>>;
         try {
-          await serve(app, root, d.admin);
+          automatic = await serve(app, root, d.admin);
         } finally {
-          await app.close();
+          result = await app.close();
         }
+        if (automatic && (result === "temporary" || result === "idle_closed"))
+          throw new ResidentExit(result);
+        if (result === "unknown") throw Error("unknown");
+      }
     } finally {
       release();
     }
   } finally {
     approval.close();
+  }
+}
+export async function residentRun(
+  run: () => Promise<unknown>,
+  wait = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)),
+) {
+  for (;;) {
+    try {
+      await run();
+      return { result: "stopped", code: 0 };
+    } catch (error) {
+      if (error instanceof RetryAfter) {
+        await wait(error.delay);
+        continue;
+      }
+      const result =
+        error instanceof ResidentExit
+          ? error.result
+          : error instanceof CapabilityFailure
+            ? "denied"
+            : "unknown";
+      return { result, code: result === "temporary" || result === "idle_closed" ? 1 : 0 };
+    }
   }
 }
 function closed(error?: unknown) {
@@ -594,7 +624,11 @@ if (
     process.argv[2],
   )
 ) {
-  trialMain(process.argv.slice(2)).catch(closed);
+  if (process.argv[2] === "--serve-b") {
+    const { result, code } = await residentRun(() => trialMain(process.argv.slice(2)));
+    process.exitCode = code;
+    process.stderr.write(`${result}\n`);
+  } else trialMain(process.argv.slice(2)).catch(closed);
 } else if (import.meta.main && process.argv[2] === "--preflight") {
   process.exitCode = preflight(process.argv.slice(2), privateFiles, Date.now());
   if (process.exitCode) process.stderr.write("trial: invalid or incomplete\n");

@@ -693,7 +693,22 @@ test("idle runtime replacement closes business before confirmed stop and approve
         file: first.path,
         now: () => now + 1,
         mono: () => 0,
-        execute: async (args) => compatible(args).replace('"runtime"', '"other"'),
+        execute: async (args) =>
+          args[0] === "status"
+            ? args[1] === "--help"
+              ? "Usage: orca status [--json]"
+              : JSON.stringify({
+                  id: "local-status",
+                  ok: true,
+                  result: {
+                    target: { kind: "local" },
+                    app: { running: true, pid: 12 },
+                    runtime: { state: "ready", reachable: true, runtimeId: "runtime" },
+                    graph: { state: "ready" },
+                  },
+                  _meta: { runtimeId: "runtime" },
+                })
+            : compatible(args).replace('"runtime"', '"other"'),
         listen: async () => {
           effects.push("listen");
           throw Error("listen");
@@ -1006,4 +1021,46 @@ test("T-20 management success must match the requested command and complete payl
     wire.emit("end");
     assert.deepEqual(await result, { result: "unknown" }, String(command));
   }
+});
+
+test("T-25 only unsuccessful exit schedules another resident", () => {
+  const xml = readFileSync("../src/resident.example.plist", "utf8").replace(/\s/g, "");
+  assert.match(xml, /<key>Disabled<\/key><true\/>/);
+  assert.match(xml, /<key>RunAtLoad<\/key><true\/>/);
+  assert.doesNotMatch(xml, /StartInterval|StartCalendarInterval/);
+  assert.match(xml, /<key>KeepAlive<\/key><dict><key>SuccessfulExit<\/key><false\/><\/dict>/);
+  assert.match(xml, /<key>ThrottleInterval<\/key><integer>60<\/integer>/);
+});
+
+import { residentRun } from "../src/main.ts";
+import { ResidentExit } from "../src/resident.ts";
+
+test("T-25 only confirmed temporary exits repeat on the virtual launch schedule", async () => {
+  const xml = readFileSync("../src/resident.example.plist", "utf8");
+  const launches = (periodic: boolean, code: number) => {
+    let starts = 1;
+    for (let seconds = 60; seconds <= 240; seconds += 60)
+      if (periodic || (code !== 0 && xml.includes("<key>SuccessfulExit</key><false/>"))) starts++;
+    return starts;
+  };
+  for (const result of ["idle_closed", "temporary", "stopped", "denied", "unknown"] as const) {
+    const exit = await residentRun(async () => {
+      if (result === "unknown") throw Error("temporary");
+      throw new ResidentExit(result);
+    });
+    assert.equal(exit.result, result);
+    assert.equal(launches(true, exit.code), 5);
+    assert.equal(
+      launches(xml.includes("<key>StartInterval</key>"), exit.code),
+      result === "temporary" || result === "idle_closed" ? 5 : 1,
+    );
+  }
+  const failed = await residentRun(async () => {
+    try {
+      throw new ResidentExit("temporary");
+    } finally {
+      await Promise.reject(Error("cleanup"));
+    }
+  });
+  assert.deepEqual(failed, { result: "unknown", code: 0 });
 });

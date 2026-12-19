@@ -35,7 +35,7 @@ function setup(t: TestContext, profile = "trial", patch = {}) {
     file,
     now: () => ms,
     mono: () => ms - now,
-    execute: async (args: string[]) => compatible(args),
+    execute: async (args: string[]) => residentCli(args),
     network: net,
     listen: async (port: number, handler: (r: Request) => Promise<Response>) => {
       assert.ok(!ports.has(port));
@@ -182,7 +182,7 @@ function conversation(env: ReturnType<typeof setup>) {
     at = now;
   const mapping = JSON.parse(b.files.read("attach.json"));
   b.execute = async (args) => {
-    const raw = compatible(args);
+    const raw = residentCli(args);
     if (args.at(-1) === "--help") return raw;
     const out = JSON.parse(raw);
     const op = args[1];
@@ -1556,7 +1556,7 @@ for (const fault of ["show", "chats", "read", "timeout"])
       checks.push(args[1]);
       if (fault === "read") throw Error("unavailable");
       if (fault === "timeout") throw Object.assign(Error("unknown"), { name: "TimeoutError" });
-      const raw = compatible(args);
+      const raw = residentCli(args);
       if (args[1] !== fault) return raw;
       const value = JSON.parse(raw);
       if (fault === "show") value.result.automation.name = "changed";
@@ -1789,7 +1789,7 @@ test("T-21 idle recovery waits 60000 ms and preserves the manual result through 
     return execute(args);
   };
   assert.deepEqual(await attach(), { result: "idle_closed" });
-  await app.close();
+  assert.equal(await app.close(), "idle_closed");
   advance(59999);
   await assert.rejects(open());
   assert.equal(counts().launches, 1);
@@ -2285,6 +2285,11 @@ test("T-23 corrupted subscription takes precedence over bad cursor", async (t) =
   );
   assert.equal(counts().permit, false);
   assert.equal(ports.size, 0);
+  assert.equal(
+    sql.prepare("SELECT reason FROM transitions WHERE kind='renewal' AND stage='identity'").get()
+      ?.reason,
+    "storage",
+  );
 });
 
 test("T-24 connected renewals keep the listener and advance one life", async (t) => {
@@ -2362,4 +2367,128 @@ for (const fault of ["busy", "tamper", "timeout", "destination", "show"])
         )[fault],
       );
     }
+  });
+
+const absentStatus = {
+  id: "local-status",
+  ok: true,
+  result: {
+    target: { kind: "local" },
+    app: { running: false, pid: null },
+    runtime: { state: "not_running", reachable: false, runtimeId: null },
+    graph: { state: "not_running" },
+  },
+  _meta: { runtimeId: "none" },
+};
+function residentCli(args: string[]) {
+  if (args[0] !== "status") return compatible(args);
+  if (args[1] === "--help") return "Usage: orca status [--json]";
+  return JSON.stringify({
+    ...absentStatus,
+    result: {
+      ...absentStatus.result,
+      app: { running: true, pid: 12 },
+      runtime: { state: "ready", reachable: true, runtimeId: directMapping.runtimeId },
+      graph: { state: "ready" },
+    },
+    _meta: { runtimeId: directMapping.runtimeId },
+  });
+}
+test("T-25 resident checks local status before opening, stops on third unavailable start", async (t) => {
+  const { app, boundary, advance, ports, counts } = await managed(t);
+  await app.close();
+  let reads = 0;
+  boundary.execute = async (args) => {
+    reads++;
+    assert.equal(args[0], "status");
+    return args[1] === "--help" ? residentCli(args) : JSON.stringify(absentStatus);
+  };
+  advance(60000);
+  for (let i = 0; i < 2; i++) {
+    await assert.rejects(startDirect("--serve-b", boundary));
+    assert.equal(ports.size, 0);
+    assert.equal(counts().permit, i === 0);
+    assert.equal(reads, 2 * (i + 1));
+    advance(60000);
+  }
+  assert.equal(counts().launches, 1);
+});
+
+test("T-25 temporary closure requests restart only after both listeners and child end", async (t) => {
+  const { app, child, counts, ports } = await managed(t);
+  child.ready = async () => "timeout";
+  await app.tick();
+  assert.equal(await app.close(), "temporary");
+  assert.equal(ports.size, 0);
+  assert.equal(counts().stops, 1);
+});
+
+import { residentRun } from "../src/main.ts";
+
+test("T-25 early launch waits without an external read and checks again before recovery", async (t) => {
+  const { app, boundary, advance, counts, ports } = await managed(t);
+  assert.equal(await app.close(), "stopped");
+  advance(59999);
+  let reads = 0,
+    waits = 0;
+  boundary.execute = async (args) => {
+    reads++;
+    return args[1] === "--json" && args[0] === "status"
+      ? JSON.stringify(absentStatus)
+      : residentCli(args);
+  };
+  const run = () => startDirect("--serve-b", boundary);
+  assert.deepEqual(
+    await residentRun(run, async (ms) => {
+      assert.equal(ms, 1);
+      assert.equal(reads, 0);
+      assert.equal(ports.size, 0);
+      advance(ms);
+      waits++;
+    }),
+    { result: "temporary", code: 1 },
+  );
+  assert.equal(waits, 1);
+  assert.equal(reads, 2);
+  advance(60000);
+  boundary.execute = async (args) => residentCli(args);
+  const resumed = await run();
+  assert.ok(resumed);
+  t.after(() => resumed.close());
+  await resumed.tick();
+  assert.equal(counts().launches, 2);
+  await resumed.admin("stop");
+  await resumed.close();
+  assert.equal((await residentRun(run)).code, 0);
+  assert.equal(counts().launches, 2);
+});
+for (const fault of [
+  "extra",
+  "missing",
+  "runtime",
+  "stale_bootstrap",
+  "denied",
+  "invalid",
+  "help",
+  "later",
+])
+  test(`T-25 no retry for ${fault}`, async (t) => {
+    const { app, boundary, advance, counts, ports } = await managed(t);
+    await app.close();
+    advance(60000);
+    boundary.execute = async (args) => {
+      if (args[0] !== "status" || fault === "denied") throw Error("unknown");
+      if (args[1] === "--help") return fault === "help" ? "Usage: orca other" : residentCli(args);
+      if (fault === "invalid") return "{";
+      if (fault === "extra") return JSON.stringify({ ...absentStatus, extra: true });
+      if (fault === "missing") return JSON.stringify({ ...absentStatus, _meta: undefined });
+      if (fault === "runtime")
+        return residentCli(args).replace('"runtimeId":"runtime"', '"runtimeId":"other"');
+      if (fault === "later") return residentCli(args);
+      return JSON.stringify(absentStatus).replace("not_running", fault);
+    };
+    assert.equal((await residentRun(() => startDirect("--serve-b", boundary))).code, 0);
+    assert.equal(counts().permit, false);
+    assert.equal(counts().launches, 1);
+    assert.equal(ports.size, 0);
   });

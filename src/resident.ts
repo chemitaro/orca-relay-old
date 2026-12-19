@@ -13,6 +13,20 @@ import { ensureReferences } from "./references.ts";
 import { ensurePermissions } from "./sender.ts";
 import { ensureEvents, ensureSubscriptions, openSubscription } from "./webhook.ts";
 
+export class ResidentExit extends Error {
+  result: "temporary" | "idle_closed" | "stopped" | "denied";
+  constructor(result: ResidentExit["result"]) {
+    super(result);
+    this.result = result;
+  }
+}
+export class RetryAfter extends Error {
+  delay: number;
+  constructor(delay: number) {
+    super("early");
+    this.delay = delay;
+  }
+}
 type Control = {
   approval?: ReturnType<typeof approvalLock>;
   resources?: (name: string) => string | undefined;
@@ -316,6 +330,15 @@ export function residentState(db: Ledger, c: Config, control: Control, init = fa
       .prepare("UPDATE resident SET attempts=attempts+1,attempted=?,last=? WHERE epoch=?")
       .run(now, now, epoch);
   }
+  function retryable() {
+    const row = own();
+    check(row.child === null && safeIdle());
+    if (Number(row.attempts) >= 3) {
+      stop();
+      return false;
+    }
+    return true;
+  }
   function child(pid: number | null) {
     const changed = sql
       .prepare("UPDATE resident SET child=? WHERE epoch=? AND owner=? AND child IS ?")
@@ -380,7 +403,18 @@ export function residentState(db: Ledger, c: Config, control: Control, init = fa
         .get()
     );
   }
-  return { acquire, own, monitorOwner, stop, attempt, child, begin, lookup, idle: safeIdle };
+  return {
+    acquire,
+    own,
+    monitorOwner,
+    stop,
+    attempt,
+    retryable,
+    child,
+    begin,
+    lookup,
+    idle: safeIdle,
+  };
 }
 type Child = {
   pid: number;
@@ -449,6 +483,7 @@ export function supervise(
       now() < Math.min(startTime + 60000, until)
     );
   }
+  let temporary = false;
   let due: number | undefined;
   function tick() {
     const at = mono();
@@ -511,6 +546,8 @@ export function supervise(
           return;
         }
         attaching.fail();
+      } else if (idle && current.alive() && (status === "timeout" || status === "connect_error")) {
+        temporary = true;
       } else if (!idle) {
         record("stop", "supervisor");
         state.stop();
@@ -542,6 +579,7 @@ export function supervise(
     starting,
     ready: (until = Infinity) => !!child && child.alive() && fresh() && now() < until,
     closed: () => stopped,
+    temporary: () => temporary,
   };
 }
 
@@ -568,6 +606,7 @@ export function openResident(
   alive: Alive,
   now: () => number,
   init: boolean,
+  serving = false,
 ) {
   const { config: c, raw } = trial;
   check(c.profile === "daily" && files.identity);
@@ -626,7 +665,18 @@ export function openResident(
     (sql) => {
       const owner = verifyOwner(sql, raw, alive, (name) => initial.get(name));
       control.approval?.current(dirname(resolve(path)), sql);
-      verifyResident(sql, c, control, now(), alive, trial.seal);
+      const row = verifyResident(sql, c, control, now(), alive, trial.seal);
+      check(
+        Number.isSafeInteger(row.attempts) &&
+          Number(row.attempts) >= 0 &&
+          Number(row.attempts) <= 3 &&
+          (row.attempts === 0
+            ? row.attempted === null
+            : Number.isSafeInteger(row.attempted) && Number(row.attempted) <= now()),
+      );
+      const delay = Number(row.attempted) + 60000 - now();
+      if (serving && row.attempted !== null && Number(row.attempts) < 3 && delay > 0)
+        throw new RetryAfter(delay);
       for (const name of ["receiver", "forwarder", "bot", "seal", "attach.json"])
         verifyOriginal(sql, identity, name);
       if (control.resources)

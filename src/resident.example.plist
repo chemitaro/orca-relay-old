@@ -11,7 +11,7 @@
     <string>REPLACE_PRIVATE_CONFIGURATION</string>
   </array>
   <key>RunAtLoad</key><true/>
-  <key>StartInterval</key><integer>60</integer>
-  <key>KeepAlive</key><false/>
+  <key>ThrottleInterval</key><integer>60</integer>
+  <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
 </dict>
 </plist>
