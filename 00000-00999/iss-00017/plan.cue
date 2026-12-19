@@ -29,6 +29,7 @@ steps: {
 	"S-23": {title: "健全な購読を別要求の拒否で失わない", realizes: ["R-02","R-05","F-01","F-03"], status: "todo", after: ["S-22"], session: "renewal", text: "AC3・4・10・24、D-05・06。T-23 で入力差による全停止を再現。受理前に健全性と要求を分けて検査し、拒否だけなら口・購読・許可不変、安全違反なら停止する対を確かめて完了。", check: "npm run focus -- test/direct.test.ts test/subscription-b.test.ts test/mcp.test.ts"}
 	"S-24": {title: "期限前の更新と直後の再購読を同じ口で受ける", realizes: ["R-02","R-05","R-07","F-01","F-02","F-03"], status: "todo", after: ["S-23"], session: "renewal", text: "AC3・4・9・10・22〜24、D-05・06・08・09。T-24 で待受の破棄を再現し、受付時の版の固定、更新の排他・再検査と確定を実装。T-09・11・21〜23 と合わせ旧権限の作用ゼロ、同じ口での継続と異常時の停止を確認して完了。", check: "npm run focus -- test/direct.test.ts test/subscription-b.test.ts test/delivery-b.test.ts test/receiver.test.ts test/daily.test.ts"}
 	"S-25": {title: "常駐は停止後に繰り返し起動せず、安全な待機からだけ復帰する", realizes: ["R-01","R-05","R-06","F-01","F-02","F-03","F-04"], status: "todo", after: ["S-24"], session: "renewal", text: "AC1・2・9〜12・21〜24、D-01・05〜09。T-25 で毎分起動と待機閉鎖の終了値を再現し、無効の plist 見本、常駐専用の Orca 状態検査・終了判定と試行制御を一緒に直す。下記手順書を更新し、T-10〜12・17・19〜25 の結合、机上照合、全検査に成功し、停止後の起動増加・誤復帰・他モードの変更ゼロで完了。", check: "npm run focus -- test/resident.test.ts test/direct.test.ts test/drain.test.ts test/admin.test.ts test/start.test.ts test/automation-b.test.ts と gates.test_commands"}
+	"S-26": {title: "入力の重複だけを拒み、台帳の異常で停止する", realizes: ["R-02","R-03","R-05","R-08","R-09","F-02","F-03"], status: "todo", after: ["S-25"], session: "ledger", text: "AC4・5・9・10・17・19・24・25、D-03・05・06・08〜11・13。手動予約の過剰停止から T-26 の対ごとに TDD。取引内の既存行照合と異常時の停止・記録を実装し、各入口の応答、台帳、許可と作用履歴が全て一致して完了。", check: "npm run focus -- test/direct.test.ts test/resident.test.ts test/daily.test.ts test/event.test.ts"}
 }
 tests: {
 	"T-01": {title: "通知 ID→一覧→依頼取得→質問。投稿応答喪失、照会だけ失敗、受付だけ、取得済み、表示済みを両キーで照合し、発言・予約・作用が各一件、異なる意図は衝突。", verifies: ["R-08","F-02"]}
@@ -56,6 +57,7 @@ tests: {
 	"T-23": {title: "同じ認証で別 URL・context・event、引数・delivery・秘密の形式差、cursor の空文字・非 null、TTL 不備を一つずつ投入。無作用拒否と次の正常業務を確認。各差を主体・所有・資格・保存の異常とも重ね、正常な拒否と安全停止を取り違えない。", verifies: ["R-02","R-05","F-01","F-03"]}
 	"T-24": {title: "下記の接続済み更新と再購読。実際の HTTP 受付・応答境界から更新、監督、台帳、更新後の新しい nonce による業務まで。固定先・期限・再生・競合・停止の反例を対にする。", verifies: ["R-02","R-05","R-07","F-01","F-02","F-03"]}
 	"T-25": {title: "無効の plist を静的に検査し、常駐入口から後始末までの終了値を仮想スケジューラにつなぐ。旧定期起動は0でも非0でも再起動。新設定は停止印・通常停止・恒久拒否・不明で複数の旧周期を通じて起動増加ゼロ。復帰可能な待機と一時障害だけ非0。", verifies: ["R-01","R-05","R-06","F-01","F-02","F-03","F-04"]}
+	"T-26": {title: "D-13 の各項目を下記の健全例と不整合例で照合。通常の拒否・再照会後の継続と、異常後の隔離・再開禁止を区別する。", verifies: ["R-02","R-03","R-05","R-08","R-09","F-02","F-03"]}
 }
 verification: """
 	初回は S-01〜15 の番号順。after は最小の依存。S-15 は S-14 の成功・失敗・中断時、または S-13 で実施不可なら S-14 を飛ばして直ちに行う。T 番号は同じ番号の S の完了条件。未着手の実機試験を合成で合格にしない。
@@ -79,12 +81,18 @@ verification: """
 	T-25。RunAtLoad と KeepAlive の唯一の条件、ThrottleInterval と定期起動なしを照合。起動前、serve、tick、終了処理の各分岐、再ログイン、異常終了、二重所有、停止・保存失敗の優先、他モードの終了値を検査。早着59999msでは試行ゼロ、60000msで条件を再確認し一回、連続3回まで、成功時だけリセット。待ち中の停止、再起動、交代をまたいだ枠、上限での停止印と業務ゼロを確認する。
 	T-25 の模擬 CLI では D-06 の未起動応答と終了0でのみ再検査へ進み、開口・子・業務の回数はゼロ。次の試行で登録どおり ready となり共通の四検査を経て復帰する例と、未起動のまま上限に達する例を対にする。stale_bootstrap、再起動中、別 runtime・別対象、権限拒否、欠損・余分な未起動欄、非0、時間切れ、壊れた応答、後続検査失敗は再試行なし。実 CLI は呼ばない。
 	S-25 で docs/runbook-b-ja.md の §4-1 に試験の E と普段の期限の違い、§5・5-3 に承認対象の status 読取と plist・終了値、§5-5〜5-8 に更新の見分け方・固定分類・復帰枠・鍵交代・解除の条件、§6・7 に通常停止と撤収、停止確認不能時の解除・不在確認・保全を反映。承認後の実機手順と観測・合否・未確認の扱いは同書にまとめ、合成値で読み合わせる。
+	台帳の補足は 4fc6e72 の S-22〜25 実装を引き継ぎ、仕様合格後に一担当で S-26。既存の遮断下で実 SQLite、合成入力、仮想時計と模擬先を使い、未達の各条件で失敗を確認して最小修正、合格、整理後の再検査を記録。既存の合格例を維持する。
+	T-26 は次の各対を独立に実行。① 同じ Q への同文補足を別キーで拒否後に正しい回答が成功／元の許可と投稿の対応を壊して停止。② 枠内で同じ手動 id を二回、更新中の重複、正規の内部予約との入力衝突を各々拒否し次の新規予約は一度だけ成功／既存行の時刻・累計の不整合、予約 INSERT 失敗を各々停止。③ Dot・Orca の同一キー同一意図と差替えで控え・拒否を照合／保存したキーと投稿の不一致で停止。④ 二件目の依頼・二重回答・方式変更を拒否、同方式・同じ参照は D-11 の範囲だけ再提示／案件・回答の対応欠損、方式の保存失敗、claim 消失後の元依頼再取得で各々停止。警告の再検出は一件、正常な購読更新は T-24、内部採番の衝突・他の制約違反・入出力障害・停止記録不能も個別に検査する。
+	健全例は二重書込・加算・送信ゼロ、許可あり、ready・active・attached と後続業務を確認。異常例は未確定分の巻戻し、本文なし、許可撤去、停止印、購読 off、queued・sending の held、両口と子の閉鎖、storage の再読、次の tick でも通知・run・再試行ゼロを確認。永続化不能時は D-13 の固定出力と閉鎖、未確認の区別を検査する。
+	S-26 後は判定基準と対象範囲が変わるため、新しい Phase C の iss-00017-renewal-ledger に合格した三文書を固定する。旧 iss-00017-renewal は上書きせず、未解決の更新中の初因、同時 HTTP の記録失敗、切断時の停止例外、手動予約重複の四件を引き継ぎ、S-22〜26 を通して修正または根拠付き反論を確認する。
 	Phase C は phase_a_base から全差分を同一の clean な SHA で gates.test_commands の順に検証し、最終品質ゲート合格後に PR を作成。修正時は同一修正版で検査と審査をやり直す。CI 合格を確認して CTO に報告し、取込は CTO のみ。
 	実機は CTO が本人から、確かめた直しのあとの再起動について、まとめて1回の承認を取ってから。
 	"""
 // ## モデルと推論
 execution: sessions: {
 	spec: {task: "Phase A 仕様のみ", provider: "codex", model: "gpt-6.3-astra", effort: "xhigh", rationale: "2026-12-18 と 19 の補足とも統括が明示指定して起動。"}
+	specLedger: {task: "Phase A 台帳の補足のみ", provider: "codex", model: "gpt-6.3-astra", effort: "high", rationale: "2026-12-19、統括が strict の仕様作成として指定して起動。"}
+	ledger: {task: "Phase B S-26 台帳の分類と合成試験", provider: "codex", model: "gpt-6.3-astra", effort: "medium", rationale: "方針 §2 の strict。各入口の取引と停止を一担当で検証できる。"}
 	impl: {task: "Phase B S-01〜11 コードと試験", provider: "codex", model: "gpt-6.3-astra", effort: "medium", rationale: "統括指定。仕様に沿い台帳、通信、監督を合成試験から実装する。"}
 	guide: {task: "Phase B S-12 手順書と一枚の案内", provider: "claude", model: "claude-opus-5-5", effort: "medium", rationale: "統括指定。担当と本人に向けた日本語の手順を照合する。"}
 	trial: {task: "Phase B S-13〜15 予行・実証・撤収", provider: "claude", model: "claude-opus-5-5", effort: "medium", rationale: "統括指定。担当一人が送受、計時と停止を担い、証拠を報告する。"}
@@ -98,11 +106,11 @@ reviewers: {
 	spec: {primary: {provider: "anthropic", model: "claude-opus-5-5", effort: "high"}, secondary: {provider: "openai", model: "gpt-6.3-astra", effort: "high"}}
 	final: {primary: {provider: "anthropic", model: "claude-opus-5-5", effort: "high"}, secondary: {provider: "openai", model: "gpt-6.3-astra", effort: "high"}}
 	gemini: {provider: "google", backend: "gemini-web", model: "neon", note: "Gemini 4 Neon を各回の別枠の追加担当とする。推論指定なし。未取得は理由を記す。"}
-	basis: "仕様審査は統括指定。仕様と実装（20段対5段）は OpenAI、逆側の Anthropic が合否を決める。最終審査は方針 §2。Phase C は既存の計画の codex / gpt-6.3-astra / medium を維持。監督・管理と停止競合にまたがる修正も担う。"
+	basis: "仕様審査は統括指定。仕様と実装（21段対5段）は OpenAI、逆側の Anthropic が合否を決める。最終審査は方針 §2。Phase C は既存の計画の codex / gpt-6.3-astra / medium を維持。監督・管理と停止競合にまたがる修正も担う。"
 }
 // ## 関門
 gates: {
-	checkpoints: "なし。S-01〜25 全て。strict で、旧台帳を移行せず、新入口の結合検査と実機前の独立した承認を設ける。"
+	checkpoints: "なし。S-01〜26 全て。strict で、旧台帳を移行せず、新入口の結合検査と実機前の独立した承認を設ける。"
 	before_real: "S-13 で修正版の clean な同一 SHA、全検査、T-12・13、D-07 の承認表、D-08 の最悪見積と合成文、事前停止手段と撤収担当を固定。実機への導入・接続、鍵の発行・使用、購読、外部への公開、限定した履歴読取、送信、費用、再利用・作成・撤収は対象、データ、操作、上限、止め方と後始末を示して個別承認を確認する。常駐登録、新鍵、費用には S-13 の一行と本人判断がそれぞれ必須。承認のない試験は開始しない。常駐は別の承認があるときだけ S-14 の試験と分離して D-09 の運転確認を行う。許可のない常設導入は引継ぎ事項。"
 	scope: "要件・設計・計画を spec-review。前回は 12392823e7d81a8fdea8fe05f9dea3aa5d3390a9 から版変更を含めて審査。今回の最終品質ゲートは phase_a_base から修正版までの全差分。実機結果は匿名の判定・未検証範囲だけを記録し、非公開記録を渡さない。実機操作をゲートで再実行しない。合否担当合格、追加 P0/P1 の修正または根拠付き反論、同一 SHA の全検査成功が必要。"
 	perspectives: ["functional-correctness","requirements-closure","test-adequacy","照会・受理・取得・実表示の対応、重複防止と復帰","全権の受信者と外部文、旧契約、権限差と停止競合","個別承認、時間・費用・起動枠、秘匿、撤収","管理の期限・照会、attach と監督の競合、待機閉鎖と永続停止の区別、観測の秘匿・保持","購読の同一性・再送と失効、口の維持、初因と記録不能、終了値と再起動の境界"]
