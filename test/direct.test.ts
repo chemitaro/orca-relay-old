@@ -2286,3 +2286,80 @@ test("T-23 corrupted subscription takes precedence over bad cursor", async (t) =
   assert.equal(counts().permit, false);
   assert.equal(ports.size, 0);
 });
+
+test("T-24 connected renewals keep the listener and advance one life", async (t) => {
+  const { attach, dot, b, counts, status, ports, advance, app } = await managed(t);
+  await attach();
+  const listener = ports.get(sample.botPort);
+  using sql = new DatabaseSync(b.file);
+  const read = () => sql.prepare("SELECT * FROM subscriptions").all();
+  const [first] = read();
+  let revision = 1;
+  advance(2535000);
+  await app.tick();
+  for (const size of [24, 24, 25, 25]) {
+    const reply = await dot("events/subscribe", {
+      ...sub(size),
+      arguments: { context_ref: sample.context },
+      ttlMs: 3500000,
+    });
+    assert.equal(reply.id, first.id);
+    assert.equal(read().length, 1);
+    assert.equal(read()[0].life, first.life);
+    assert.equal(read()[0].revision, ++revision);
+    assert.equal(reply.refreshBefore, new Date(b.now() + 3500000).toISOString());
+    assert.equal(ports.get(sample.botPort), listener);
+    assert.equal(counts().permit, true);
+    const current = await status();
+    assert.equal(current.business, true);
+    assert.equal(current.ready, true);
+    assert.equal(current.attach_result, "succeeded");
+    if (revision === 4) {
+      advance(282000);
+      await app.tick();
+    }
+  }
+});
+
+for (const fault of ["busy", "tamper", "timeout", "destination", "show"])
+  test(`T-24 checking isolates ${fault}`, async (t) => {
+    const { attach, dot, b, status, counts, boundary, advance } = await managed(t);
+    await attach();
+    using sql = new DatabaseSync(b.file);
+    const args = { ...sub(25), arguments: { context_ref: sample.context } };
+    const send = b.network.send;
+    if (fault === "destination") b.network.resolve = async () => [];
+    if (fault === "show")
+      boundary.execute = async () => {
+        throw Error("synthetic");
+      };
+    b.network.send = async (...a) => {
+      assert.equal((await status()).business, false);
+      if (fault === "timeout") advance(10000);
+      if (fault === "tamper") sql.exec("UPDATE subscriptions SET life='changed'");
+      if (fault === "busy" || fault === "tamper") {
+        await dot("events/subscribe", args).catch(() => {});
+        assert.equal(counts().permit, fault === "busy");
+      }
+      return send(...a);
+    };
+    if (fault === "busy") {
+      assert.ok(await dot("events/subscribe", args));
+      assert.equal((await status()).business, true);
+    } else {
+      await assert.rejects(dot("events/subscribe", args));
+      assert.equal(counts().permit, false);
+      assert.equal(
+        sql.prepare("SELECT reason FROM transitions WHERE kind='renewal' ORDER BY seq DESC").get()
+          ?.reason,
+        (
+          {
+            tamper: "conflict",
+            timeout: "timeout",
+            destination: "unsafe_destination",
+            show: "target",
+          } as Record<string, string>
+        )[fault],
+      );
+    }
+  });

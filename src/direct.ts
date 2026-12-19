@@ -151,7 +151,9 @@ export async function startDirect(mode: string, b: Boundary) {
     const life = lifecycle(db, trial.raw, detach, disconnect, identity, resume);
     if (!resume) life.claimAttachment(identity("attach.json"));
     const trace = receiptJournal(db);
-    let renewal: { trace: ReturnType<typeof trace>; stage: string; reason: string } | undefined;
+    let renewal:
+      | { trace: ReturnType<typeof trace>; stage: string; reason: string; valid?: () => boolean }
+      | undefined;
     interrupt = (cause) => {
       if (!renewal) return false;
       renewal.reason = cause;
@@ -289,6 +291,7 @@ export async function startDirect(mode: string, b: Boundary) {
       life.receiptOnly();
       transition(reason);
     }
+    let currentReceiver: ReturnType<typeof receiver> | undefined;
     function receiver() {
       const revision = h.row()?.revision;
       const valid = () => enabled() && revision === h.row()?.revision;
@@ -454,6 +457,14 @@ export async function startDirect(mode: string, b: Boundary) {
     function sync() {
       if (closing || life.state() === "stop" || supervisor?.closed()) return;
       now();
+      if (renewal?.valid && h.row()?.state === "checking" && now() >= (h.row()?.until ?? 0)) {
+        renewal.reason = "deadline";
+        return stop("renewal_failed");
+      }
+      if (renewal?.valid && !renewal.valid()) {
+        renewal.reason = "conflict";
+        return stop("renewal_failed");
+      }
       const phase = quota.state();
       if (phase === "drain") {
         if (only()) return stop("limit_or_invalid");
@@ -508,7 +519,13 @@ export async function startDirect(mode: string, b: Boundary) {
         attaching = true;
         try {
           await target.perform(async (valid) => {
-            const close = await b.listen(c.botPort, receiver());
+            currentReceiver = receiver();
+            const accept = () =>
+              currentReceiver ?? (async () => new Response(null, { status: 503 }));
+            const close = await b.listen(
+              c.botPort,
+              Object.assign((req: Request) => accept()(req), { accept }),
+            );
             try {
               valid();
               closeBot = close;
@@ -599,10 +616,10 @@ export async function startDirect(mode: string, b: Boundary) {
         if (supervisor.checking()) await join();
         valid();
         if (!operation.lost) {
-          const handle = receiver();
+          currentReceiver = receiver();
           const accept = () =>
-            published && closeBot === published
-              ? handle
+            published && closeBot === published && currentReceiver
+              ? currentReceiver
               : async () => new Response(null, { status: 503 });
           let published: Close | undefined;
           const start = b.mono();
@@ -675,10 +692,10 @@ export async function startDirect(mode: string, b: Boundary) {
         completion = undefined;
       }
     }
-    async function http(req: Request, startup: boolean) {
+    const observeRenewal = record;
+    async function http(req: Request, startup: boolean, prior: ReturnType<typeof h.row>) {
       const record = trace(req);
       const initial = only(),
-        prior = h.row(),
         draining = life.state() === "drain";
       const startupAllowed = () => {
         if (!supervisor || !authorized() || prior?.revision !== h.row()?.revision) return false;
@@ -689,7 +706,9 @@ export async function startDirect(mode: string, b: Boundary) {
       let startupReply = false;
       let receiptId: string | undefined,
         fetchedId: string | undefined,
-        subscription = false;
+        subscription = false,
+        replyRevision: number | undefined,
+        busyReply = false;
       function permitted() {
         if (startup) {
           sync();
@@ -699,6 +718,9 @@ export async function startDirect(mode: string, b: Boundary) {
         sync();
         if (draining) return life.state() === "drain";
         if (initial !== only() || (!initial && !active())) return false;
+        if (busyReply) return true;
+        if (subscription && replyRevision !== undefined)
+          return h.row()?.revision === replyRevision && !!h.active();
         if (subscription && prior && prior.revision === h.row()?.revision) {
           try {
             return h.inspectRenewal().revision === prior.revision;
@@ -746,51 +768,147 @@ export async function startDirect(mode: string, b: Boundary) {
             }
             if (method === "events/subscribe") {
               subscription = true;
-              const renew = !!closeBot;
-              const audit =
-                state && prior && !renewal
-                  ? { trace: record, stage: "entry", reason: "storage" }
-                  : undefined;
-              if (audit) renewal = audit;
-              try {
-                if (audit) record.renewal("entry", "start");
-                if (prior && (!renewal || audit)) {
-                  if (audit) audit.stage = "identity";
-                  check(h.inspectRenewal().revision === prior?.revision);
-                  const rejection = h.rejection(args);
-                  if (rejection) {
-                    audit?.trace.renewal("identity", rejection);
-                    if (audit) renewal = undefined;
-                    throw Error("denied");
+              if (!prior) {
+                const response = await h.subscribe(args);
+                replyRevision = h.row()?.revision;
+                return response;
+              }
+              if (renewal) {
+                check(prior.state === "checking" && prior.revision === h.row()?.revision);
+                record.renewal("entry", "start");
+                record.renewal("checking", "busy");
+                busyReply = true;
+                throw Error("denied");
+              }
+              const audit: {
+                trace: typeof record;
+                stage: string;
+                reason: string;
+                valid?: () => boolean;
+              } = { trace: record, stage: "entry", reason: "storage" };
+              renewal = audit;
+              const listener = closeBot;
+              const deadline = b.mono() + 30000;
+              const timer = setTimeout(() => {
+                if (renewal === audit && life.state() !== "stop") {
+                  audit.reason = "timeout";
+                  try {
+                    stop("renewal_failed");
+                  } catch {
+                    unavailable();
                   }
                 }
-                if (renew) {
-                  detach();
-                  db.sql.exec("DELETE FROM permissions WHERE used=0");
+              }, 30000);
+              let rejected = false;
+              const validate = () => {
+                if (
+                  !active() ||
+                  backward ||
+                  b.mono() >= deadline ||
+                  now() >= prior.until ||
+                  renewal !== audit ||
+                  closeBot !== listener
+                ) {
+                  audit.reason = backward
+                    ? "clock"
+                    : !ready()
+                      ? "stale"
+                      : closeBot !== listener
+                        ? "listener"
+                        : "deadline";
+                  throw Error("denied");
                 }
-                try {
-                  if (audit) {
+              };
+              try {
+                record.renewal("entry", "start");
+                audit.stage = "identity";
+                check(h.inspectRenewal().revision === prior.revision);
+                const rejection = h.rejection(args);
+                if (rejection) {
+                  record.renewal("identity", rejection);
+                  rejected = true;
+                  throw Error("denied");
+                }
+                audit.stage = "checking";
+                const response = await h.subscribe(args, {
+                  failure(reason) {
+                    audit.reason = reason;
+                  },
+                  accepted(row) {
+                    audit.valid = () => {
+                      const current = h.row();
+                      return (
+                        !!current &&
+                        current.state === "checking" &&
+                        current.revision === row.revision &&
+                        current.id === row.id &&
+                        current.life === row.life &&
+                        current.until === row.until &&
+                        current.binding === row.binding &&
+                        current.box === ""
+                      );
+                    };
+                    check(
+                      row.revision === prior.revision + 1 &&
+                        row.life === prior.life &&
+                        row.id === prior.id,
+                    );
+                    db.sql.exec("DELETE FROM permissions WHERE used=0");
                     record.renewal("checking", "accepted");
                     audit.stage = "verify";
                     audit.reason = "challenge";
-                  }
-                  const response = await h.subscribe(args);
-                  if (audit) {
+                    replyRevision = row.revision;
+                  },
+                  async verify(guard) {
+                    const inspect = () => {
+                      validate();
+                      guard();
+                      return replyRevision;
+                    };
+                    inspect();
+                    if (!listener) return;
+                    const join = async () => {
+                      audit.stage = "join";
+                      audit.reason = "stale";
+                      while (supervisor?.checking()) await supervisor.checking();
+                      inspect();
+                    };
+                    await join();
+                    const fixed = directTarget(
+                      () => uniqueJson(files.read("attach.json")),
+                      async (args) => {
+                        audit.stage = args[1] === "show" ? "show" : "chats";
+                        audit.reason = "target";
+                        return execute(args);
+                      },
+                      inspect,
+                      observeRenewal,
+                      b.mono,
+                    );
+                    await fixed.verify(fixed.guard(), join);
+                    await join();
+                    audit.stage = "listener";
+                    audit.reason = "listener";
+                    check(listener === closeBot);
+                  },
+                  commit() {
+                    validate();
                     audit.stage = "commit";
                     audit.reason = "storage";
+                  },
+                  committed() {
+                    audit.valid = undefined;
                     record.renewal("commit", "committed");
-                  }
-                  if (renew) await attach();
-                  return response;
-                } catch (error) {
-                  if (renew && !audit) stop("renewal_failed");
-                  throw error;
-                }
+                  },
+                });
+                if (listener) currentReceiver = receiver();
+                return response;
               } catch (error) {
-                if (audit && renewal === audit) stop("renewal_failed");
+                if (!rejected) stop("renewal_failed");
                 throw error;
               } finally {
-                if (audit) renewal = undefined;
+                clearTimeout(timer);
+                renewal = undefined;
               }
             }
             const invoke = () => invokeTool(h, "dot", method, args, daily);
@@ -830,6 +948,11 @@ export async function startDirect(mode: string, b: Boundary) {
               ].includes(method) ||
                 (method === "tools/call" && (params as { name?: string })?.name === "get_receipt"))
             );
+          if (
+            prior?.state === "checking" &&
+            !["events/subscribe", "events/unsubscribe", "ping"].includes(method)
+          )
+            return false;
           return !initial && active() && prior?.revision === h.row()?.revision;
         },
         only,
@@ -967,10 +1090,11 @@ export async function startDirect(mode: string, b: Boundary) {
     check(unchanged() && quota.state() === "active");
     function accept() {
       const startup = !!supervisor?.starting();
+      const prior = h.row();
       const admitted = startup ? authorized() : ready();
       return (req: Request) =>
         admitted
-          ? track(() => http(req, startup))
+          ? track(() => http(req, startup, prior))
           : Promise.resolve(new Response(null, { status: 503 }));
     }
     closeDot = await b.listen(
@@ -1001,7 +1125,7 @@ export async function startDirect(mode: string, b: Boundary) {
         closing = true;
         try {
           if (supervisor) {
-            if (attaching || !state?.idle()) stop("shutdown");
+            if (life.state() !== "stop" && (attaching || !state?.idle())) stop("shutdown");
             await completion;
             await (shutdown ?? supervisor.close());
             await portsClosed();
