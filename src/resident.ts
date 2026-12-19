@@ -13,6 +13,8 @@ import { ensureReferences } from "./references.ts";
 import { ensurePermissions } from "./sender.ts";
 import { ensureEvents, ensureSubscriptions, openSubscription } from "./webhook.ts";
 
+export class OwnershipFailure extends Error {}
+
 export class ResidentExit extends Error {
   result: "temporary" | "idle_closed" | "stopped" | "denied";
   constructor(result: ResidentExit["result"]) {
@@ -270,13 +272,9 @@ export function residentState(db: Ledger, c: Config, control: Control, init = fa
     const row = sql
       .prepare("SELECT * FROM resident WHERE epoch=? AND owner=? AND stopped=?")
       .get(epoch, process.pid, Number(stopped));
-    check(
-      row &&
-        row.child === ownedChild &&
-        control.allowed() === !stopped &&
-        db.now() >= Number(row.last) &&
-        db.now() < until,
-    );
+    if (!row || row.child !== ownedChild || control.allowed() !== !stopped)
+      throw new OwnershipFailure("denied");
+    check(db.now() >= Number(row.last) && db.now() < until);
     return row;
   }
   const own = () => owner(false);

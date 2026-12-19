@@ -1237,7 +1237,7 @@ for (const lost of [true, false])
   });
 
 const attempt = "a".repeat(32);
-async function managed(t: TestContext, due = 3300000) {
+async function managed(t: TestContext, due = 3300000, subscribe = true) {
   const end = now + 6600000;
   const env = setup(t, "daily", {
     due: now + due,
@@ -1286,7 +1286,8 @@ async function managed(t: TestContext, due = 3300000) {
   }
   const app = await open();
   await app.admin("arm");
-  await env.dot("events/subscribe", { ...sub(), arguments: { context_ref: sample.context } });
+  if (subscribe)
+    await env.dot("events/subscribe", { ...sub(), arguments: { context_ref: sample.context } });
   const status = async (id = attempt, instance = app) =>
     (await instance.admin("status", { attempt: id })) as {
       attaching: boolean;
@@ -2677,12 +2678,21 @@ test("FQG new nonce reaches daily business after renewal", async (t) => {
 
 import { readFileSync } from "node:fs";
 
-for (const outcome of ["timeout", "stop", "signal", "cleanup", "storage"]) {
+for (const outcome of ["timeout", "idle_closed", "stop", "signal", "cleanup", "storage"]) {
   test("FQG resident launch schedule through serve " + outcome, async (t) => {
     const { serveResident } = await import("../src/main.ts");
-    const { app, child, b, counts, ports } = await managed(t);
+    const { app, child, b, counts, ports, attach, boundary } = await managed(t);
     const plist = readFileSync("../src/resident.example.plist", "utf8");
-    child.ready = async () => "timeout";
+    if (outcome === "idle_closed") {
+      const execute = boundary.execute;
+      boundary.execute = async (args) => {
+        if (args[1] === "show") {
+          child.ready = async () => "timeout";
+          await app.tick();
+        }
+        return execute(args);
+      };
+    } else child.ready = async () => "timeout";
     using sql = new DatabaseSync(b.file);
     if (outcome === "storage")
       sql.exec(
@@ -2698,6 +2708,7 @@ for (const outcome of ["timeout", "stop", "signal", "cleanup", "storage"]) {
         },
         (tick, signal) => {
           queueMicrotask(async () => {
+            if (outcome === "idle_closed") await attach();
             if (outcome === "signal") return signal();
             if (outcome === "stop") await app.admin("stop");
             tick();
@@ -2716,14 +2727,16 @@ for (const outcome of ["timeout", "stop", "signal", "cleanup", "storage"]) {
         (result.code !== 0 && plist.includes("<key>SuccessfulExit</key><false/>"))
       )
         starts++;
-    assert.equal(starts, outcome === "timeout" ? 5 : 1);
+    assert.equal(starts, outcome === "timeout" || outcome === "idle_closed" ? 5 : 1);
     assert.equal(
       result.result,
-      outcome === "timeout"
-        ? "temporary"
-        : outcome === "cleanup" || outcome === "storage"
-          ? "unknown"
-          : "stopped",
+      outcome === "idle_closed"
+        ? "idle_closed"
+        : outcome === "timeout"
+          ? "temporary"
+          : outcome === "cleanup" || outcome === "storage"
+            ? "unknown"
+            : "stopped",
     );
   });
 }
@@ -2766,3 +2779,88 @@ test("FQG reply recheck preserves operation on lost row", async (t) => {
     entry.operation,
   );
 });
+
+test("FQG initial challenge rejects only the concurrent subscribe", async (t) => {
+  const { b, dot, counts, status } = await managed(t, undefined, false);
+  const args = { ...sub(), arguments: { context_ref: sample.context } };
+  const send = b.network.send;
+  let duplicate = false;
+  b.network.send = async (...a) => {
+    duplicate = true;
+    assert.equal(await dot("events/subscribe", args), undefined);
+    return send(...a);
+  };
+  assert.ok(await dot("events/subscribe", args));
+  assert.ok(duplicate);
+  assert.equal(counts().permit, true);
+  assert.equal((await status()).subscription, "active");
+});
+
+test("FQG orphan checking at the confirmed revision stops on tick", async (t) => {
+  const { dot, app, b, counts } = await managed(t);
+  assert.ok(
+    await dot("events/subscribe", { ...sub(), arguments: { context_ref: sample.context } }),
+  );
+  using sql = new DatabaseSync(b.file);
+  sql.exec("UPDATE subscriptions SET state='checking',box=''");
+  await app.tick();
+  assert.equal(counts().permit, false);
+});
+
+test("FQG short renewal expires during show at the new deadline", async (t) => {
+  const { attach, b, boundary, dot, advance } = await managed(t);
+  await attach();
+  boundary.execute = async (args) => {
+    if (args[1] === "show") advance(100);
+    return residentCli(args);
+  };
+  await assert.rejects(
+    dot("events/subscribe", { ...sub(), ttlMs: 100, arguments: { context_ref: sample.context } }),
+  );
+  using sql = new DatabaseSync(b.file);
+  assert.equal(
+    sql.prepare("SELECT reason FROM transitions WHERE kind='renewal' AND stage='show'").get()
+      ?.reason,
+    "deadline",
+  );
+});
+
+test("FQG ownership lost at renewal entry records owner", async (t) => {
+  const { b, dot } = await managed(t);
+  using sql = new DatabaseSync(b.file);
+  sql.exec("UPDATE resident SET owner=owner+1");
+  await assert.rejects(
+    dot("events/subscribe", { ...sub(), arguments: { context_ref: sample.context } }),
+  );
+  assert.equal(
+    sql.prepare("SELECT reason FROM transitions WHERE kind='renewal' AND stage='identity'").get()
+      ?.reason,
+    "owner",
+  );
+});
+
+for (const failed of ["busy", "start"])
+  test(`FQG failed ${failed} journal stops on the competing operation`, async (t) => {
+    const { b, dot, counts } = await managed(t);
+    using sql = new DatabaseSync(b.file);
+    sql.exec(
+      `CREATE TRIGGER broken_busy BEFORE INSERT ON transitions WHEN NEW.reason='${failed}' AND EXISTS (SELECT 1 FROM transitions WHERE reason='accepted') BEGIN SELECT RAISE(ABORT,'synthetic'); END`,
+    );
+    const args = { ...sub(25), arguments: { context_ref: sample.context } };
+    const send = b.network.send;
+    b.network.send = async (...a) => {
+      await dot("events/subscribe", args).catch(() => {});
+      return send(...a);
+    };
+    await assert.rejects(dot("events/subscribe", args));
+    assert.equal(counts().permit, false);
+    const rows = sql
+      .prepare("SELECT operation,reason FROM transitions WHERE kind='renewal' ORDER BY seq")
+      .all();
+    assert.equal(rows.at(-1)?.reason, "storage");
+    assert.equal(
+      rows.at(-1)?.operation,
+      sql.prepare("SELECT max(operation) AS id FROM transitions WHERE kind='http'").get()?.id,
+    );
+    assert.notEqual(rows.at(-1)?.operation, rows[0].operation);
+  });

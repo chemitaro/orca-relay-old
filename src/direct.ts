@@ -16,7 +16,7 @@ import { guardReply, registration } from "./p0.ts";
 import { readReceipt, receiptJournal, receiptResult, unavailable } from "./receipt.ts";
 import { receiverPort } from "./receiver.ts";
 import { dailyTools } from "./references.ts";
-import { openResident, ResidentExit, supervise } from "./resident.ts";
+import { OwnershipFailure, openResident, ResidentExit, supervise } from "./resident.ts";
 import { sender } from "./sender.ts";
 import { invokeTool } from "./service.ts";
 import { directTarget, uniqueJson } from "./target.ts";
@@ -138,6 +138,9 @@ export async function startDirect(mode: string, b: Boundary) {
     try {
       ok = !!state?.monitorOwner();
       return ok;
+    } catch (error) {
+      if (error instanceof OwnershipFailure) return false;
+      throw error;
     } finally {
       record("owner", ok, b.mono() - start);
     }
@@ -247,6 +250,7 @@ export async function startDirect(mode: string, b: Boundary) {
     };
     for (const name of databaseFiles) ids.set(name, identity(name));
     const restored = h.active();
+    let first: ReturnType<typeof h.row>;
     let confirmed: ReturnType<typeof h.row> = restored;
     if (h.row()) {
       check(restored && resume);
@@ -525,6 +529,18 @@ export async function startDirect(mode: string, b: Boundary) {
         transition("drain");
       }
     }
+    function checking(row: NonNullable<ReturnType<typeof h.row>>) {
+      const current = h.row();
+      return (
+        current?.state === "checking" &&
+        current.revision === row.revision &&
+        current.id === row.id &&
+        current.life === row.life &&
+        current.until === row.until &&
+        current.binding === row.binding &&
+        current.box === ""
+      );
+    }
     function sync() {
       if (closing || life.state() === "stop" || supervisor?.closed()) return;
       now();
@@ -546,6 +562,13 @@ export async function startDirect(mode: string, b: Boundary) {
       let row: ReturnType<typeof h.row>;
       try {
         const current = h.row();
+        if (
+          daily &&
+          current?.state === "checking" &&
+          !renewal?.valid &&
+          (!first || !checking(first) || now() >= first.until)
+        )
+          return stop("subscription_or_deadline");
         if (
           confirmed &&
           !renewal &&
@@ -802,6 +825,25 @@ export async function startDirect(mode: string, b: Boundary) {
         subscription = false,
         replyRevision: number | undefined,
         busyReply = false;
+      function rejectBusy(start = false) {
+        busyReply = true;
+        let stage = "entry";
+        try {
+          if (start) record.renewal("entry", "start");
+          stage = "checking";
+          record.renewal("checking", "busy");
+        } catch {
+          unavailable();
+          const previous = renewal;
+          renewal = { trace: record, stage, reason: "storage" };
+          try {
+            stop("renewal_failed");
+          } finally {
+            renewal = previous;
+          }
+        }
+        return false;
+      }
       function permitted() {
         if (startup) {
           sync();
@@ -904,16 +946,28 @@ export async function startDirect(mode: string, b: Boundary) {
               }
               if (!prior) {
                 check(!confirmed);
-                const response = await h.subscribe(args);
-                confirmed = h.inspectRenewal();
-                replyRevision = h.row()?.revision;
-                return response;
+                try {
+                  const response = await h.subscribe(args, {
+                    accepted(row) {
+                      first = row;
+                    },
+                    async verify(guard) {
+                      guard();
+                    },
+                    failure() {},
+                    commit() {},
+                    committed() {},
+                  });
+                  confirmed = h.inspectRenewal();
+                  replyRevision = h.row()?.revision;
+                  return response;
+                } finally {
+                  first = undefined;
+                }
               }
-              if (renewal) {
+              if (renewal || first) {
                 check(prior.state === "checking" && prior.revision === h.row()?.revision);
-                record.renewal("entry", "start");
-                record.renewal("checking", "busy");
-                busyReply = true;
+                rejectBusy(true);
                 throw Error("denied");
               }
               const audit: {
@@ -936,12 +990,13 @@ export async function startDirect(mode: string, b: Boundary) {
                 }
               }, 30000);
               let rejected = false;
+              let until = prior.until;
               const validate = () => {
                 if (
                   !active() ||
                   backward ||
                   b.mono() >= deadline ||
-                  now() >= prior.until ||
+                  now() >= until ||
                   renewal !== audit ||
                   closeBot !== listener
                 ) {
@@ -953,7 +1008,7 @@ export async function startDirect(mode: string, b: Boundary) {
                         ? "listener"
                         : b.mono() >= deadline
                           ? "timeout"
-                          : now() >= prior.until
+                          : now() >= until
                             ? "deadline"
                             : "limit");
                   throw Error("denied");
@@ -974,19 +1029,8 @@ export async function startDirect(mode: string, b: Boundary) {
                     audit.reason = reason;
                   },
                   accepted(row) {
-                    audit.valid = () => {
-                      const current = h.row();
-                      return (
-                        !!current &&
-                        current.state === "checking" &&
-                        current.revision === row.revision &&
-                        current.id === row.id &&
-                        current.life === row.life &&
-                        current.until === row.until &&
-                        current.binding === row.binding &&
-                        current.box === ""
-                      );
-                    };
+                    until = Math.min(until, row.until);
+                    audit.valid = () => checking(row);
                     check(
                       row.revision === prior.revision + 1 &&
                         row.life === prior.life &&
@@ -1045,7 +1089,7 @@ export async function startDirect(mode: string, b: Boundary) {
                 return response;
               } catch (error) {
                 if (!rejected) {
-                  audit.reason = safetyFailure() ?? audit.reason;
+                  audit.reason = safetyFailure() ?? (now() >= until ? "deadline" : audit.reason);
                   stop("renewal_failed");
                 }
                 throw error;
@@ -1071,6 +1115,7 @@ export async function startDirect(mode: string, b: Boundary) {
             method === "events/subscribe" &&
             daily &&
             (prior || confirmed) &&
+            !first &&
             !renewal &&
             !startup &&
             !draining &&
@@ -1098,8 +1143,7 @@ export async function startDirect(mode: string, b: Boundary) {
                 (prior.state === "checking" && current.state === "active") ||
                 prior.revision !== current.revision
               ) {
-                record.renewal("checking", "busy");
-                return false;
+                return rejectBusy();
               }
               if (prior.revision === current.revision) {
                 now();
