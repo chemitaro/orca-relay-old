@@ -118,3 +118,13 @@ P2 は情報として残し、合格した3文書は変更していない。
 - 受信中の表示時間切れを display_timeout として扱い、取得・表示の記録時刻で期限を再検査する。during-receive の誤分類と fetch-cross-5 の期限以後の取得記録を再現し、修正後は対象70件成功。照合不一致は引き続き mismatch で停止する。
 - 回復1回で Opus 5.5 / high と GPT-6.3 Astra / high はともに全範囲を審査し pass、指摘0件。追加の Gemini 審査は各回とも preview で unsafe_input、未送信。原因分析の回答は審査には数えない。
 - Node 26.15.0 で計画の6検査は全成功。抑制コメント増減なし。実機の Dot の読み方と Orca の描画は別途承認後に確認する。
+
+### 2026-12-19 表示差の保留と控えの照会案内（Phase A 補足）
+
+- 基点 c23c5728b5c4e6966c4a86155944b8a971497ac9。standard。統括が GPT-6.3 Astra / medium で仕様担当を起動。今回の一担当は S-06〜08、Phase C は新規。iss-00017 は参照のみ。実装・実機確認は未実施。
+- R-06、D-09、T-11〜13。外装だけを許し表示差は一通 held。ready と控え・更新を維持し、表示に依存する投稿は保留のまま。簡易の使用済み request_ref を維持し拒否の形だけを記録する。
+- spec-review 第1回は追加担当の P1 を受けて既存試験の更新範囲を修正。第2回は合否 Opus 5.5 / high と追加 GPT-6.3 Astra / high がともに pass。結果は .workbench/spec-review/display-hold/round-2.json と同 secondary/round-2.json。両回とも予算指定で Gemini は未取得。scope check は誤り・警告ゼロ。
+- 第2回の合否担当 P2 1件（AC10 と試験用の案内変更）、P3 2件（tick の適用範囲、既存手順の todo 表記）、追加担当は指摘なし。実装では D-09 の照会案内は経路 b の両方式、表示変更は daily のみ、今回の手順は S-06〜08。
+- SHA-256 requirement.cue 697e0338cc92ee6a0da95138d50b6a2f001b09ae3f344601eb3e5c8ff4a3db27
+- SHA-256 design.cue b5b620c2081169ba50d0e6789085892fc13a0cf10f92bae128188d1db5dc5062
+- SHA-256 plan.cue 3dc20068cf357dbf7f5e179ebe6efe0fd4d8076a28d68c90ba731b85e9c2547f
