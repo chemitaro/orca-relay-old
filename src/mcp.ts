@@ -32,6 +32,7 @@ export async function handle(
   invoke: (method: string, args: unknown) => unknown,
   admit: (method: string, params: unknown) => boolean = () => true,
   receiptOnly = () => false,
+  journalShape?: (stage: "invalid" | "denied", reason: string) => void,
 ) {
   const fail = (status: number) => new Response(null, { status });
   const dedicated = "trial" in a;
@@ -129,8 +130,8 @@ export async function handle(
   }
   if (!admit(method, params)) return fail(403);
   const ok = (result: unknown) => Response.json({ jsonrpc: "2.0", id, result });
-  const error = (code = -32602) =>
-    Response.json({ jsonrpc: "2.0", id, error: { code, message: "invalid" } });
+  const error = (code = -32602, message = "invalid") =>
+    Response.json({ jsonrpc: "2.0", id, error: { code, message } });
   if (method !== "initialize" && !dedicated && r.headers.get("mcp-protocol-version") !== version)
     return fail(400);
   if (method === "notifications/initialized" && id === undefined && empty.safeParse(params).success)
@@ -181,9 +182,31 @@ export async function handle(
   }
   if (method !== "tools/call") return error(-32601);
   const input = call.safeParse(params).data;
-  if (!input || !Object.hasOwn(tools, input.name)) return error();
+  const request = params as { name?: unknown; arguments?: unknown };
+  const receipt = profile && request?.name === "get_receipt";
+  function rejection(stage: "invalid" | "denied") {
+    const arg = request.arguments;
+    const object = arg !== null && typeof arg === "object" && !Array.isArray(arg);
+    const keys = ["message_id", "client_msg_id", "request_ref"];
+    const present = keys.filter((key) => object && Object.hasOwn(arg, key));
+    const names = present.join(",") || "none";
+    function category() {
+      if (!Object.keys(request).every((k) => k === "name" || k === "arguments")) return "outer";
+      if (!object) return "arguments";
+      if (Object.keys(arg).some((key) => !keys.includes(key))) return "unknown";
+      if (!present.length) return "empty";
+      if (present.length > 1) return "multiple";
+      if (!daily && names === "request_ref") return "profile";
+      return stage === "invalid" ? "format" : "unconfirmed";
+    }
+    const reason = category();
+    journalShape?.(stage, names + ":" + reason);
+    return receiptGuide(daily) + "受信キー=" + names + "、分類=" + reason + "。";
+  }
+  const invalid = () => (receipt ? error(-32602, rejection("invalid")) : error());
+  if (!input || !Object.hasOwn(tools, input.name)) return invalid();
   const args = schemas[input.name as keyof typeof tools].safeParse(input.arguments);
-  if (!args.success) return error();
+  if (!args.success) return invalid();
   const result = (value: unknown, isError = false) =>
     ok({ isError, content: [{ type: "text", text: JSON.stringify(value) }] });
   try {
@@ -207,7 +230,7 @@ export async function handle(
       return result(
         {
           code: "denied",
-          hint: "get_receipt は自分の投稿の控えにだけ使えます。受け取った依頼は get_message で確かめてください。",
+          hint: rejection("denied"),
         },
         true,
       );
@@ -216,7 +239,7 @@ export async function handle(
 }
 
 import { z } from "zod";
-import { dailySchemas, definitions, dotTools, tools } from "./schema.ts";
+import { dailySchemas, definitions, dotTools, receiptGuide, tools } from "./schema.ts";
 import { ref } from "./start.ts";
 
 const version = "2025-11-25";

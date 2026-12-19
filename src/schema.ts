@@ -62,6 +62,14 @@ export const dailyDefinitions = definitions.map((item) => ({
   }),
 }));
 
+export function receiptGuide(daily: boolean) {
+  return (
+    "get_receipt は自分の投稿後だけです。" +
+    (daily ? "簡易は投稿に使った request_ref 単独（着手用・次回用は不可）、明示は" : "") +
+    "投稿に使った client_msg_id 単独、または自分の投稿の message_id 単独。併記不可。受信は get_message で確認してください。"
+  );
+}
+
 export function dotTools(daily: boolean, only: boolean) {
   const key = daily
     ? "投稿に使った request_ref（着手用・次回用は不可）"
@@ -89,14 +97,10 @@ export function dotTools(daily: boolean, only: boolean) {
         ? "元依頼への kind と text を指定し、progress だけ最終予定 estimate_at（YYYY-MM-DDTHH:mm:ss+09:00）を省略可能です。明示入力は元依頼の参照・処理世代・claim_ref と新しい client_msg_id を使います。"
         : ""),
     get_receipt:
-      "自分の投稿の控えだけを" +
-      key +
-      "または自分の投稿の message_id" +
-      (daily ? "、client_msg_id" : "") +
-      "のいずれか一つで照会します。" +
+      receiptGuide(daily) +
       (only
         ? "照会専用。受信の取得・業務再開は不可。"
-        : "受信確認は get_message へ。一時障害・表示待ちは期限内に同じキーで照会だけを続けます。"),
+        : "一時障害・表示待ちは期限内に同じキーで照会だけを続けます。"),
   };
   return (daily ? dailyDefinitions : definitions).map((item) => ({
     ...item,

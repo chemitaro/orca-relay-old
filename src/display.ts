@@ -8,6 +8,25 @@ import { quote } from "./receiver.ts";
 import { type Attachment, directPrompt, type directTarget, resultOf } from "./target.ts";
 
 const digest = (s: string) => createHash("sha256").update(s).digest("hex");
+function matchesDisplay(raw: string, expected: string) {
+  let left = 0,
+    right = raw.length;
+  while (right > expected.length) {
+    const last = raw[right - 1];
+    if (last !== " " && last !== "\t" && last !== "\n") break;
+    right -= last === "\n" && raw[right - 2] === "\r" ? 2 : 1;
+  }
+  while (right - left > expected.length) {
+    const start = left;
+    while (raw[left] === "`" && raw[right - 1] === "`" && left < right) {
+      left++;
+      right--;
+    }
+    if (left === start || raw[left++] !== "\n" || raw[--right] !== "\n") return false;
+  }
+  return raw.slice(left, right) === expected;
+}
+
 type Reason = "effect_unknown" | "display_timeout" | "mismatch";
 export function directDelivery(
   db: Ledger,
@@ -26,7 +45,10 @@ export function directDelivery(
     failed = false;
   let next = 0,
     attempts = 0;
-  const pending = () => sql.prepare("SELECT * FROM displays WHERE shown IS NULL").get();
+  const pending = () =>
+    sql
+      .prepare("SELECT * FROM displays WHERE shown IS NULL AND reason IS NOT 'display_mismatch'")
+      .get();
   function fail(reason: Reason, id: string) {
     if (failed) return;
     failed = true;
@@ -248,7 +270,7 @@ export function directDelivery(
             typeof row.fetched === "number" &&
             snap.capturedAt >= row.fetched &&
             snap.capturedAt <= db.now() &&
-            digest(snap.content) === row.expected,
+            (db.profile === "daily" || digest(snap.content) === row.expected),
         );
         const page = await readChat(m, execute);
         valid();
@@ -264,19 +286,74 @@ export function directDelivery(
             call.name === tool &&
             call.state === "completed" &&
             end?.kind === "message" &&
-            end.role === "assistant" &&
-            end.text === snap.content,
+            end.role === "assistant",
         );
         db.tx(() => {
           valid();
           const { row: proof, x } = current(id, run);
           check(
-            proof.fetched === row.fetched &&
+            proof.admitted === row.admitted &&
+              sql
+                .prepare("SELECT 1 FROM effects WHERE id=? AND key=? AND admission=?")
+                .get(id, id, run) &&
+              sql
+                .prepare("SELECT count(*) n FROM evidence WHERE id=? AND kind='target_admitted'")
+                .get(id)?.n === 1 &&
+              sql
+                .prepare(
+                  "SELECT 1 FROM evidence WHERE id=? AND kind='target_admitted' AND actor=? AND at=? AND generation=?",
+                )
+                .get(id, run, proof.admitted, m.generation) &&
+              proof.fetched === row.fetched &&
               proof.expected === row.expected &&
               proof.number === row.number &&
               typeof proof.number === "string" &&
-              render(x, proof.number) === snap.content,
+              sql
+                .prepare(
+                  "SELECT 1 FROM evidence WHERE id=? AND kind='fetch' AND actor=? AND at=? AND generation=?",
+                )
+                .get(id, m.bot, proof.fetched, m.generation),
           );
+          const expected = render(x, proof.number);
+          check(digest(expected) === proof.expected);
+          const exact = end.text === snap.content && snap.content === expected;
+          if (!exact) {
+            check(db.profile === "daily");
+            if (end.text !== snap.content || !matchesDisplay(snap.content, expected)) {
+              for (const past of sql
+                .prepare(
+                  "SELECT id,number,expected FROM displays WHERE registration=? AND shown IS NOT NULL",
+                )
+                .iterate(m.trial)) {
+                const old = db.find("id=?", past.id);
+                check(old && typeof past.number === "string");
+                const prior = render(old, past.number);
+                check(
+                  digest(prior) === past.expected &&
+                    !matchesDisplay(snap.content, prior) &&
+                    !matchesDisplay(end.text, prior),
+                );
+              }
+              checkEvidenceTime(x, proof.admitted, db.now());
+              check(
+                sql
+                  .prepare(
+                    "UPDATE displays SET reason='display_mismatch' WHERE id=? AND shown IS NULL AND reason IS NULL",
+                  )
+                  .run(id).changes === 1,
+              );
+              check(
+                sql
+                  .prepare(
+                    "UPDATE jobs SET state='held',reason='display_mismatch' WHERE id=? AND state='accepted'",
+                  )
+                  .run(id).changes === 1,
+              );
+              valid();
+              checkEvidenceTime(x, proof.admitted, db.now());
+              return;
+            }
+          }
           const at = db.now();
           checkEvidenceTime(x, proof.admitted, at);
           check(
@@ -294,6 +371,7 @@ export function directDelivery(
             display: proof.number,
           });
           valid();
+          checkEvidenceTime(x, proof.admitted, db.now());
         });
       });
     } catch (error) {
@@ -309,5 +387,5 @@ export function ensureDisplays(db: Ledger) {
   const { sql } = db;
   sql.exec(`CREATE TABLE IF NOT EXISTS effects(key TEXT PRIMARY KEY,id TEXT UNIQUE,at INTEGER,admission TEXT UNIQUE);
  CREATE TABLE IF NOT EXISTS displays(id TEXT PRIMARY KEY,run TEXT UNIQUE,registration TEXT,generation INTEGER,task TEXT,chat TEXT,actor TEXT,admitted INTEGER,number TEXT UNIQUE,fetched INTEGER,expected TEXT,shown INTEGER,reason TEXT);
- CREATE UNIQUE INDEX IF NOT EXISTS one_display ON displays((1)) WHERE shown IS NULL;`);
+ CREATE UNIQUE INDEX IF NOT EXISTS one_display ON displays((1)) WHERE shown IS NULL AND reason IS NOT 'display_mismatch';`);
 }

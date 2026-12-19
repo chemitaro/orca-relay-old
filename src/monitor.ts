@@ -8,7 +8,7 @@ export function monitor(db: Ledger) {
       db.sql
         .prepare(`INSERT OR IGNORE INTO notices
         SELECT id,'display',admitted+120000,?,reason FROM displays
-        WHERE shown IS NULL AND reason IN ('display_timeout','mismatch')`)
+        WHERE shown IS NULL AND reason IN ('display_timeout','mismatch','display_mismatch')`)
         .run(now);
     const messages: Message[] = db.sql
       .prepare("SELECT data FROM messages ORDER BY seq")
