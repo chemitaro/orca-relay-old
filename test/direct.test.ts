@@ -68,6 +68,7 @@ function setup(t: TestContext, profile = "trial", patch = {}) {
     delay?: number | "forbidden",
     protocol?: string,
     id = 1,
+    readError = false,
   ) {
     const host = localHost(sample.dotPort),
       handle = ports.get(sample.dotPort);
@@ -104,7 +105,8 @@ function setup(t: TestContext, profile = "trial", patch = {}) {
     assert.ok(mayReply(response));
     written(response);
     assert.equal(response.status, 200);
-    return (await response.json()).result;
+    const payload = await response.json();
+    return readError ? payload.error : payload.result;
   }
   return {
     profile,
@@ -467,7 +469,9 @@ async function rejectedReceipts(
             'SELECT * FROM "' +
               name +
               '"' +
-              (name === "transitions" ? " WHERE kind NOT IN ('http','get_receipt')" : ""),
+              (name === "transitions"
+                ? " WHERE kind NOT IN ('http','get_receipt','receipt_shape')"
+                : ""),
           )
           .all(),
       ),
@@ -483,10 +487,31 @@ async function rejectedReceipts(
           type: "text",
           text: JSON.stringify({
             code: "denied",
-            hint: "get_receipt は自分の投稿の控えにだけ使えます。受け取った依頼は get_message で確かめてください。",
+            hint:
+              "get_receipt は自分の投稿後だけです。" +
+              (env.profile === "daily"
+                ? "簡易は投稿に使った request_ref 単独（着手用・次回用は不可）、明示は"
+                : "") +
+              "投稿に使った client_msg_id 単独、または自分の投稿の message_id 単独。併記不可。受信は get_message で確認してください。受信キー=" +
+              Object.keys(args)[0] +
+              "、分類=unconfirmed。",
           }),
         },
       ]);
+      const shape = sql
+        .prepare("SELECT * FROM transitions WHERE kind='receipt_shape' ORDER BY seq DESC")
+        .get();
+      assert.equal(shape?.stage, "denied");
+      assert.equal(shape.reason, Object.keys(args)[0] + ":unconfirmed");
+      assert.deepEqual(
+        sql
+          .prepare(
+            "SELECT stage FROM transitions WHERE operation=? AND stage IN ('checked','denied','written') ORDER BY seq",
+          )
+          .all(shape.operation)
+          .map((r) => r.stage),
+        ["checked", "denied", "written"],
+      );
       assert.deepEqual(await snapshot(), before);
     }
   } finally {
@@ -3190,4 +3215,119 @@ for (const fault of ["hold", "replay"] as const)
       assert.equal(status.display_pending, false);
       assert.equal(chat.runs(), 2);
     }),
+  );
+
+test("T-13 concurrent invalid receipts record only known names and categories", async (t) => {
+  const env = await attached(t);
+  const cases = [
+    [{ extra: true, arguments: { message_id: "secret-value" } }, "message_id", "outer"],
+    [{}, "none", "arguments"],
+    [{ arguments: [] }, "none", "arguments"],
+    [{ arguments: { "private-name": "secret-value", message_id: 0 } }, "message_id", "unknown"],
+    [{ arguments: {} }, "none", "empty"],
+    [{ arguments: { message_id: 0, client_msg_id: 0 } }, "message_id,client_msg_id", "multiple"],
+    [{ arguments: { request_ref: "secret-value" } }, "request_ref", "profile"],
+    [{ arguments: { message_id: 0 } }, "message_id", "format"],
+  ] as const;
+  const sql = new DatabaseSync(env.b.file, { readOnly: true });
+  try {
+    await Promise.all(
+      cases.map(async ([params, names, category], i) => {
+        const error = await env.dot(
+          "tools/call",
+          { name: "get_receipt", ...params },
+          undefined,
+          undefined,
+          i + 10,
+          true,
+        );
+        assert.equal(error.code, -32602);
+        assert.ok(error.message.includes("受信キー=" + names + "、分類=" + category + "。"));
+        assert.match(error.message, /client_msg_id.*message_id.*併記不可.*get_message/);
+        assert.doesNotMatch(JSON.stringify(error), /private-name|secret-value/);
+      }),
+    );
+    const rows = sql.prepare("SELECT * FROM transitions WHERE kind='receipt_shape'").all();
+    assert.deepEqual(
+      rows.map((row) => row.reason).sort(),
+      cases.map(([, names, category]) => names + ":" + category).sort(),
+    );
+    assert.equal(new Set(rows.map((r) => r.operation)).size, cases.length);
+    for (const row of rows) {
+      assert.equal(row.stage, "invalid");
+      assert.equal(
+        sql
+          .prepare("SELECT count(*) n FROM transitions WHERE operation=? AND stage='written'")
+          .get(row.operation)?.n,
+        1,
+      );
+    }
+  } finally {
+    sql.close();
+  }
+});
+
+for (const simple of [true, false])
+  test(
+    "T-13 daily receipt-only preserves own lookup without next reference simple=" + simple,
+    (t) =>
+      dailyRoundTrip(t, false, false, "", undefined, false, async (env, app, chat) => {
+        const request = await chat.send(app, "Dot 依頼", "確認", "ask", true);
+        const { message_id, task_ref, processing_generation, context_ref, scope_ref, reply_via } =
+          request;
+        const claim = await chat.tool(
+          "claim_task",
+          simple
+            ? { request_ref: reply_via.request_ref }
+            : { message_id, task_ref, processing_generation },
+        );
+        const key = simple ? { request_ref: claim.request_ref } : { client_msg_id: "start" };
+        const saved = await chat.tool("post_message", {
+          ...key,
+          ...(simple
+            ? {}
+            : {
+                task_ref,
+                processing_generation,
+                context_ref,
+                scope_ref,
+                claim_ref: claim.claim_ref,
+                reply_ref: reply_via.reply_ref,
+              }),
+          kind: "progress",
+          text: "受領",
+        });
+        assert.ok(saved.message_id);
+        const initial = await chat.tool("get_receipt", key);
+        assert.equal(initial.message_id, saved.message_id);
+        if (simple) assert.ok(initial.request_ref && initial.request_ref === saved.request_ref);
+        await app.tick();
+        env.advance(120000);
+        await app.tick();
+        const tools = (await env.dot("tools/list")).tools;
+        assert.equal(tools.length, 1);
+        assert.match(
+          tools[0].description,
+          /request_ref.*着手用.*次回用.*client_msg_id.*message_id.*併記不可.*get_message.*照会専用/,
+        );
+        for (const args of [key, { message_id: saved.message_id }]) {
+          const receipt = await chat.tool("get_receipt", args);
+          assert.equal(receipt.message_id, saved.message_id);
+          assert.equal(receipt.phase, "receipt_only");
+          assert.equal(receipt.request_ref, undefined);
+        }
+        const error = await env.dot(
+          "tools/call",
+          { name: "get_receipt", arguments: {} },
+          undefined,
+          undefined,
+          3,
+          true,
+        );
+        assert.equal(error.code, -32602);
+        assert.match(error.message, /request_ref.*client_msg_id.*分類=empty/);
+        const denied = await chat.tool("get_receipt", { message_id });
+        assert.equal(denied.code, "denied");
+        assert.match(denied.hint, /受信キー=message_id、分類=unconfirmed/);
+      }),
   );

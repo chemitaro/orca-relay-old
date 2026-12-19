@@ -1246,6 +1246,7 @@ export async function startDirect(mode: string, b: Boundary) {
           return !initial && active() && prior?.revision === h.row()?.revision;
         },
         only,
+        record.shape,
       );
       // Version rejection and GET precede MCP admission. Keep other early failures closed.
       if (startup && (response.status === 400 || response.status === 405)) startupReply = true;

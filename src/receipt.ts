@@ -86,6 +86,15 @@ export function receiptJournal(db: Ledger, failed?: () => void) {
         renewal = true;
         note(stage, reason);
       },
+      shape(stage: "invalid" | "denied", reason: string) {
+        if (done) return;
+        try {
+          insert.run(operation, "receipt_shape", stage, reason);
+        } catch (error) {
+          failed?.();
+          throw error;
+        }
+      },
       checked(method: string, reason: Reason) {
         kind = method === "get_receipt" || method === "post_message" ? method : "other";
         if (!done) record("checked", reason);
