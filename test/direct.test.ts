@@ -35,24 +35,25 @@ function setup(t: TestContext, profile = "trial", patch = {}) {
     file,
     now: () => ms,
     mono: () => ms - now,
-    execute: async (args: string[]) => compatible(args),
+    execute: async (args: string[]) => residentCli(args),
     network: net,
     listen: async (port: number, handler: (r: Request) => Promise<Response>) => {
       assert.ok(!ports.has(port));
       handlers.set(port, handler);
       ports.set(port, async (request) => {
         const url = new URL(request.url);
-        return handler(
-          asRequest(
-            {
-              method: request.method,
-              url: url.pathname + url.search,
-              headersDistinct: Object.fromEntries([...request.headers].map(([k, v]) => [k, [v]])),
-            },
-            Buffer.from(await request.arrayBuffer()),
-            port,
-          ),
+        const incoming = asRequest(
+          {
+            method: request.method,
+            url: url.pathname + url.search,
+            headersDistinct: Object.fromEntries([...request.headers].map(([k, v]) => [k, [v]])),
+          },
+          Buffer.from(await request.arrayBuffer()),
+          port,
         );
+        const response = await handler(incoming);
+        if (drop) disconnected(incoming);
+        return response;
       });
       return () => {
         handlers.delete(port);
@@ -66,6 +67,7 @@ function setup(t: TestContext, profile = "trial", patch = {}) {
     params: unknown = {},
     delay?: number | "forbidden",
     protocol?: string,
+    id = 1,
   ) {
     const host = localHost(sample.dotPort),
       handle = ports.get(sample.dotPort);
@@ -78,7 +80,7 @@ function setup(t: TestContext, profile = "trial", patch = {}) {
         "x-relay-forwarder": f.read("forwarder"),
         ...(protocol ? { "mcp-protocol-version": protocol } : {}),
       },
-      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+      body: JSON.stringify({ jsonrpc: "2.0", id, method, params }),
     });
     const response = await handle(req);
     if (delay === "forbidden") {
@@ -97,7 +99,6 @@ function setup(t: TestContext, profile = "trial", patch = {}) {
     }
     if (drop) {
       drop = false;
-      disconnected(req);
       throw Error("lost response");
     }
     assert.ok(mayReply(response));
@@ -182,7 +183,7 @@ function conversation(env: ReturnType<typeof setup>) {
     at = now;
   const mapping = JSON.parse(b.files.read("attach.json"));
   b.execute = async (args) => {
-    const raw = compatible(args);
+    const raw = residentCli(args);
     if (args.at(-1) === "--help") return raw;
     const out = JSON.parse(raw);
     const op = args[1];
@@ -430,7 +431,11 @@ function conversation(env: ReturnType<typeof setup>) {
     assert.equal(runs, count + 1);
     return saved;
   }
-  return { tool, send, display, runs: () => runs, receiver };
+  function queueSupplement(text: string, key: string) {
+    instruction = "Dot 補足\n" + text;
+    return receiver("send", key);
+  }
+  return { tool, send, display, runs: () => runs, receiver, queueSupplement };
 }
 // T-16: only anonymous transport records may change on a rejected lookup.
 async function rejectedReceipts(
@@ -758,6 +763,7 @@ async function dailyRoundTrip(
     env: ReturnType<typeof setup>,
     app: App,
     chat: ReturnType<typeof conversation>,
+    allowed: () => boolean,
   ) => Promise<void>,
 ) {
   const deadline = now + 6600000;
@@ -895,7 +901,7 @@ async function dailyRoundTrip(
   assert.equal(((await app.admin("status")) as { launches: number }).launches, 1);
   await assert.rejects(app.admin("authorize", {}));
   const chat = conversation({ ...env, b: daily });
-  if (exercise) return exercise(env, app, chat);
+  if (exercise) return exercise(env, app, chat, daily.control.allowed);
   const request = await chat.send(app, "Dot 依頼", "計算", "daily", true);
   const claim = await chat.tool("claim_task", { request_ref: request.reply_via.request_ref });
   const expires = b.now() + 1800000;
@@ -1236,10 +1242,10 @@ for (const lost of [true, false])
   });
 
 const attempt = "a".repeat(32);
-async function managed(t: TestContext) {
+async function managed(t: TestContext, due = 3300000, subscribe = true) {
   const end = now + 6600000;
   const env = setup(t, "daily", {
-    due: now + 3300000,
+    due: now + due,
     keyUntil: end,
     approvalUntil: end,
     end,
@@ -1285,7 +1291,8 @@ async function managed(t: TestContext) {
   }
   const app = await open();
   await app.admin("arm");
-  await env.dot("events/subscribe", { ...sub(), arguments: { context_ref: sample.context } });
+  if (subscribe)
+    await env.dot("events/subscribe", { ...sub(), arguments: { context_ref: sample.context } });
   const status = async (id = attempt, instance = app) =>
     (await instance.admin("status", { attempt: id })) as {
       attaching: boolean;
@@ -1556,7 +1563,7 @@ for (const fault of ["show", "chats", "read", "timeout"])
       checks.push(args[1]);
       if (fault === "read") throw Error("unavailable");
       if (fault === "timeout") throw Object.assign(Error("unknown"), { name: "TimeoutError" });
-      const raw = compatible(args);
+      const raw = residentCli(args);
       if (args[1] !== fault) return raw;
       const value = JSON.parse(raw);
       if (fault === "show") value.result.automation.name = "changed";
@@ -1789,7 +1796,7 @@ test("T-21 idle recovery waits 60000 ms and preserves the manual result through 
     return execute(args);
   };
   assert.deepEqual(await attach(), { result: "idle_closed" });
-  await app.close();
+  assert.equal(await app.close(), "idle_closed");
   advance(59999);
   await assert.rejects(open());
   assert.equal(counts().launches, 1);
@@ -2187,3 +2194,946 @@ for (const late of [false, true]) {
       assert.equal(chat.runs(), 3);
     }));
 }
+
+test("T-22 renewal verification failure preserves its first cause after shutdown", async (t) => {
+  const { attach, dot, b, counts, app } = await managed(t);
+  await attach();
+  b.network.send = async () => {
+    throw Error("synthetic-private-data");
+  };
+  await assert.rejects(
+    dot("events/subscribe", { ...sub(25), arguments: { context_ref: sample.context } }),
+  );
+  await app.close();
+  assert.equal(counts().permit, false);
+  using sql = new DatabaseSync(b.file, { readOnly: true });
+  const rows = sql.prepare("SELECT * FROM transitions WHERE kind='renewal' ORDER BY seq").all();
+  assert.deepEqual(
+    rows.map((r) => [r.stage, r.reason]),
+    [
+      ["entry", "start"],
+      ["checking", "accepted"],
+      ["verify", "challenge"],
+    ],
+  );
+  assert.ok(rows.every((r) => r.operation === rows[0].operation && r.utc === now));
+  assert.equal(
+    sql.prepare("SELECT operation FROM transitions WHERE kind='phase' AND stage='stop'").get()
+      ?.operation,
+    rows[0].operation,
+  );
+});
+
+for (const missing of [false, true])
+  test(`T-22 supervisor stops during verification (missing evidence=${missing})`, async (t) => {
+    const { attach, dot, b, counts, app, child, ports } = await managed(t);
+    await attach();
+    using sql = new DatabaseSync(b.file);
+    if (missing)
+      sql.exec(
+        "CREATE TRIGGER missing BEFORE INSERT ON transitions WHEN NEW.kind='renewal' AND NEW.stage='verify' BEGIN SELECT RAISE(ABORT,'synthetic'); END",
+      );
+    b.network.send = async () => {
+      child.ready = async () => "child_exit";
+      await app.tick();
+      throw Error("synthetic-private-data");
+    };
+    await assert.rejects(
+      dot("events/subscribe", { ...sub(25), arguments: { context_ref: sample.context } }),
+    );
+    assert.equal(counts().permit, false);
+    assert.equal(ports.size, 0);
+    assert.equal(sql.prepare("SELECT stopped FROM resident").get()?.stopped, 1);
+    assert.equal(sql.prepare("SELECT state FROM subscriptions").get()?.state, "off");
+    assert.deepEqual(
+      sql
+        .prepare("SELECT reason FROM transitions WHERE stage='verify'")
+        .all()
+        .map((r) => r.reason),
+      missing ? [] : ["child"],
+    );
+  });
+
+test("T-23 reject invalid renewals without changing healthy subscriptions", async (t) => {
+  const { attach, dot, b, counts, status, ports, calls } = await managed(t);
+  await attach();
+  using sql = new DatabaseSync(b.file);
+  const snapshot = () => sql.prepare("SELECT * FROM subscriptions").all();
+  const before = snapshot(),
+    n = calls.length;
+  const input = { ...sub(), arguments: { context_ref: sample.context } };
+  for (const patch of [
+    { cursor: "" },
+    { cursor: "next" },
+    { ttlMs: 0 },
+    { name: "other" },
+    { arguments: { context_ref: "other" } },
+    { arguments: { ...input.arguments, extra: 1 } },
+    { delivery: { ...input.delivery, url: "https://other.invalid/" } },
+    { delivery: { ...input.delivery, secret: "synthetic" } },
+    { delivery: { ...input.delivery, mode: "other" } },
+  ]) {
+    assert.equal(await dot("events/subscribe", { ...input, ...patch }), undefined);
+    assert.deepEqual(snapshot(), before);
+    assert.equal(counts().permit, true);
+    assert.equal(ports.size, 2);
+    assert.equal((await status()).business, true);
+    assert.equal(calls.length, n);
+  }
+  assert.ok(await dot("events/list"));
+});
+test("T-23 corrupted subscription takes precedence over bad cursor", async (t) => {
+  const { attach, dot, b, counts, ports } = await managed(t);
+  await attach();
+  using sql = new DatabaseSync(b.file);
+  sql.exec("UPDATE subscriptions SET box='invalid'");
+  await assert.rejects(
+    dot("events/subscribe", { ...sub(), arguments: { context_ref: sample.context }, cursor: "" }),
+  );
+  assert.equal(counts().permit, false);
+  assert.equal(ports.size, 0);
+  assert.equal(
+    sql.prepare("SELECT reason FROM transitions WHERE kind='renewal' AND stage='identity'").get()
+      ?.reason,
+    "storage",
+  );
+});
+
+test("T-24 connected renewals keep the listener and advance one life", async (t) => {
+  const { attach, dot, b, counts, status, ports, advance, app } = await managed(t);
+  await attach();
+  const listener = ports.get(sample.botPort);
+  using sql = new DatabaseSync(b.file);
+  const read = () => sql.prepare("SELECT * FROM subscriptions").all();
+  const [first] = read();
+  let revision = 1;
+  advance(2535000);
+  await app.tick();
+  for (const size of [24, 24, 25, 25]) {
+    const reply = await dot("events/subscribe", {
+      ...sub(size),
+      arguments: { context_ref: sample.context },
+      ttlMs: 3500000,
+    });
+    assert.equal(reply.id, first.id);
+    assert.equal(read().length, 1);
+    assert.equal(read()[0].life, first.life);
+    assert.equal(read()[0].revision, ++revision);
+    assert.equal(reply.refreshBefore, new Date(b.now() + 3500000).toISOString());
+    assert.equal(ports.get(sample.botPort), listener);
+    assert.equal(counts().permit, true);
+    const current = await status();
+    assert.equal(current.business, true);
+    assert.equal(current.ready, true);
+    assert.equal(current.attach_result, "succeeded");
+    if (revision === 4) {
+      advance(282000);
+      await app.tick();
+    }
+  }
+});
+
+for (const fault of ["busy", "tamper", "timeout", "destination", "show"])
+  test(`T-24 checking isolates ${fault}`, async (t) => {
+    const { attach, dot, b, status, counts, boundary, advance } = await managed(t);
+    await attach();
+    using sql = new DatabaseSync(b.file);
+    const args = { ...sub(25), arguments: { context_ref: sample.context } };
+    const send = b.network.send;
+    if (fault === "destination") b.network.resolve = async () => [];
+    if (fault === "show")
+      boundary.execute = async () => {
+        throw Error("synthetic");
+      };
+    b.network.send = async (...a) => {
+      assert.equal((await status()).business, false);
+      if (fault === "timeout") advance(10000);
+      if (fault === "tamper") sql.exec("UPDATE subscriptions SET life='changed'");
+      if (fault === "busy" || fault === "tamper") {
+        await dot("events/subscribe", args).catch(() => {});
+        assert.equal(counts().permit, fault === "busy");
+      }
+      return send(...a);
+    };
+    if (fault === "busy") {
+      assert.ok(await dot("events/subscribe", args));
+      assert.equal((await status()).business, true);
+    } else {
+      await assert.rejects(dot("events/subscribe", args));
+      assert.equal(counts().permit, false);
+      assert.equal(
+        sql.prepare("SELECT reason FROM transitions WHERE kind='renewal' ORDER BY seq DESC").get()
+          ?.reason,
+        (
+          {
+            tamper: "conflict",
+            timeout: "timeout",
+            destination: "unsafe_destination",
+            show: "target",
+          } as Record<string, string>
+        )[fault],
+      );
+    }
+  });
+
+const absentStatus = {
+  id: "local-status",
+  ok: true,
+  result: {
+    target: { kind: "local" },
+    app: { running: false, pid: null },
+    runtime: { state: "not_running", reachable: false, runtimeId: null },
+    graph: { state: "not_running" },
+  },
+  _meta: { runtimeId: "none" },
+};
+function residentCli(args: string[]) {
+  if (args[0] !== "status") return compatible(args);
+  if (args[1] === "--help") return "Usage: orca status [--json]";
+  return JSON.stringify({
+    ...absentStatus,
+    result: {
+      ...absentStatus.result,
+      app: { running: true, pid: 12 },
+      runtime: { state: "ready", reachable: true, runtimeId: directMapping.runtimeId },
+      graph: { state: "ready" },
+    },
+    _meta: { runtimeId: directMapping.runtimeId },
+  });
+}
+test("T-25 resident checks local status before opening, stops on third unavailable start", async (t) => {
+  const { app, boundary, advance, ports, counts } = await managed(t);
+  await app.close();
+  let reads = 0;
+  boundary.execute = async (args) => {
+    reads++;
+    assert.equal(args[0], "status");
+    return args[1] === "--help" ? residentCli(args) : JSON.stringify(absentStatus);
+  };
+  advance(60000);
+  for (let i = 0; i < 2; i++) {
+    await assert.rejects(startDirect("--serve-b", boundary));
+    assert.equal(ports.size, 0);
+    assert.equal(counts().permit, i === 0);
+    assert.equal(reads, 2 * (i + 1));
+    advance(60000);
+  }
+  assert.equal(counts().launches, 1);
+});
+
+test("T-25 temporary closure requests restart only after both listeners and child end", async (t) => {
+  const { app, child, counts, ports } = await managed(t);
+  child.ready = async () => "timeout";
+  await app.tick();
+  assert.equal(await app.close(), "temporary");
+  assert.equal(ports.size, 0);
+  assert.equal(counts().stops, 1);
+});
+
+import { residentRun } from "../src/main.ts";
+
+test("T-25 early launch waits without an external read and checks again before recovery", async (t) => {
+  const { app, boundary, advance, counts, ports } = await managed(t);
+  assert.equal(await app.close(), "stopped");
+  advance(59999);
+  let reads = 0,
+    waits = 0;
+  boundary.execute = async (args) => {
+    reads++;
+    return args[1] === "--json" && args[0] === "status"
+      ? JSON.stringify(absentStatus)
+      : residentCli(args);
+  };
+  const run = () => startDirect("--serve-b", boundary);
+  assert.deepEqual(
+    await residentRun(run, async (ms) => {
+      assert.equal(ms, 1);
+      assert.equal(reads, 0);
+      assert.equal(ports.size, 0);
+      advance(ms);
+      waits++;
+    }),
+    { result: "temporary", code: 1 },
+  );
+  assert.equal(waits, 1);
+  assert.equal(reads, 2);
+  advance(60000);
+  boundary.execute = async (args) => residentCli(args);
+  const resumed = await run();
+  assert.ok(resumed);
+  t.after(() => resumed.close());
+  await resumed.tick();
+  assert.equal(counts().launches, 2);
+  await resumed.admin("stop");
+  await resumed.close();
+  assert.equal((await residentRun(run)).code, 0);
+  assert.equal(counts().launches, 2);
+});
+for (const fault of [
+  "extra",
+  "missing",
+  "runtime",
+  "stale_bootstrap",
+  "denied",
+  "invalid",
+  "help",
+  "later",
+])
+  test(`T-25 no retry for ${fault}`, async (t) => {
+    const { app, boundary, advance, counts, ports } = await managed(t);
+    await app.close();
+    advance(60000);
+    boundary.execute = async (args) => {
+      if (args[0] !== "status" || fault === "denied") throw Error("unknown");
+      if (args[1] === "--help") return fault === "help" ? "Usage: orca other" : residentCli(args);
+      if (fault === "invalid") return "{";
+      if (fault === "extra") return JSON.stringify({ ...absentStatus, extra: true });
+      if (fault === "missing") return JSON.stringify({ ...absentStatus, _meta: undefined });
+      if (fault === "runtime")
+        return residentCli(args).replace('"runtimeId":"runtime"', '"runtimeId":"other"');
+      if (fault === "later") return residentCli(args);
+      return JSON.stringify(absentStatus).replace("not_running", fault);
+    };
+    assert.equal((await residentRun(() => startDirect("--serve-b", boundary))).code, 0);
+    assert.equal(counts().permit, false);
+    assert.equal(counts().launches, 1);
+    assert.equal(ports.size, 0);
+  });
+
+test("trial reopens after renewal and stops on rejected renewal", async (t) => {
+  const { ports, dot } = await attached(t);
+  const first = ports.get(sample.botPort);
+  const args = { ...sub(), arguments: { context_ref: sample.context } };
+  assert.ok(await dot("events/subscribe", args));
+  assert.notEqual(ports.get(sample.botPort), first);
+  await assert.rejects(dot("events/subscribe", { ...args, cursor: "" }));
+  assert.equal(ports.size, 0);
+});
+
+test("FQG lost active row cannot rearm", async (t) => {
+  const { attach, dot, b, counts, ports } = await managed(t);
+  await attach();
+  using sql = new DatabaseSync(b.file);
+  sql.exec("DELETE FROM subscriptions");
+  await assert.rejects(
+    dot("events/subscribe", { ...sub(), arguments: { context_ref: sample.context } }),
+  );
+  assert.equal(counts().permit, false);
+  assert.equal(ports.size, 0);
+});
+
+test("FQG renewal cannot recover a 5000ms gap", async (t) => {
+  const { attach, child, app, dot, advance, counts } = await managed(t);
+  await attach();
+  const probe = Promise.withResolvers<boolean>();
+  child.ready = () => probe.promise;
+  advance(4000);
+  const tick = app.tick();
+  const update = dot("events/subscribe", { ...sub(), arguments: { context_ref: sample.context } });
+  await new Promise((resolve) => setImmediate(resolve));
+  advance(1000);
+  probe.resolve(true);
+  await Promise.allSettled([tick, update]);
+  assert.equal(counts().permit, false);
+});
+
+async function delayedBusiness(
+  env: Awaited<ReturnType<typeof managed>>,
+  during: () => Promise<unknown>,
+) {
+  const port = sample.dotPort;
+  const handler = env.handlers.get(port);
+  assert.ok(handler);
+  const response = await receive(
+    {
+      method: "POST",
+      url: "/mcp",
+      headersDistinct: {
+        host: [localHost(port)],
+        "content-type": ["application/json"],
+        "x-relay-forwarder": [env.b.files.read("forwarder")],
+      },
+      async *[Symbol.asyncIterator]() {
+        await during();
+        yield Buffer.from(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 42,
+            method: "tools/call",
+            params: { name: "list_messages", arguments: { context_ref: sample.context } },
+          }),
+        );
+      },
+    },
+    port,
+    handler,
+    () => {},
+  );
+  let status = 0;
+  await sendResponse(response, (code) => {
+    status = code;
+  });
+  return status;
+}
+test("FQG Dot body cannot inherit later attach", async (t) => {
+  const env = await managed(t);
+  assert.equal(await delayedBusiness(env, env.attach), 403);
+  assert.equal(await delayedBusiness(env, async () => {}), 200);
+});
+
+test("FQG receiver replacement during show records credential", async (t) => {
+  const { attach, b, boundary, dot } = await managed(t);
+  await attach();
+  boundary.execute = async (args) => {
+    if (args[1] === "show") b.files.values.set("receiver", "changed");
+    return residentCli(args);
+  };
+  await assert.rejects(
+    dot("events/subscribe", { ...sub(), arguments: { context_ref: sample.context } }),
+  );
+  using sql = new DatabaseSync(b.file);
+  assert.equal(
+    sql.prepare("SELECT reason FROM transitions WHERE kind='renewal' AND stage='show'").get()
+      ?.reason,
+    "credential",
+  );
+});
+
+test("FQG failed received journal revokes permission", async (t) => {
+  const { attach, dot, b, ports, counts } = await managed(t);
+  await attach();
+  using sql = new DatabaseSync(b.file);
+  sql.exec(
+    "CREATE TRIGGER missing BEFORE INSERT ON transitions WHEN NEW.stage='received' BEGIN SELECT RAISE(ABORT,'synthetic'); END",
+  );
+  await assert.rejects(
+    dot("events/subscribe", { ...sub(), arguments: { context_ref: sample.context } }),
+  );
+  assert.equal(counts().permit, false);
+  assert.equal(ports.size, 0);
+});
+
+test("FQG expired subscription during status prevents temporary restart", async (t) => {
+  const { app, boundary, counts, advance } = await managed(t, 4800000);
+  await app.close();
+  advance(3599999);
+  boundary.execute = async (args) => {
+    if (args[1] === "--help") return residentCli(args);
+    advance(1);
+    return JSON.stringify(absentStatus);
+  };
+  const exit = await residentRun(() => startDirect("--serve-b", boundary));
+  assert.equal(exit.code, 0);
+  assert.equal(counts().permit, false);
+});
+
+test("FQG extended daily business spans old deadline, shortened expires at equality", async (t) => {
+  const env = await managed(t, 4800000);
+  const { attach, dot, advance, app, ports, status, counts, b } = env;
+  await attach();
+  const listener = ports.get(sample.botPort);
+  advance(2535000);
+  await app.tick();
+  const args = { ...sub(), arguments: { context_ref: sample.context } };
+  const renew = () => dot("events/subscribe", args, undefined, undefined, 27);
+  assert.equal(await delayedBusiness(env, renew), 503);
+  assert.equal(
+    (await dot("events/subscribe", args, undefined, undefined, 28)).refreshBefore,
+    new Date(now + 6135000).toISOString(),
+  );
+  for (const delta of [1064999, 1, 1]) {
+    advance(delta);
+    await app.tick();
+    assert.partialDeepStrictEqual(await status(), {
+      subscription: "active",
+      ready: true,
+      attached: true,
+      business: true,
+    });
+    assert.equal(ports.get(sample.botPort), listener);
+  }
+  const short = await dot("events/subscribe", { ...args, ttlMs: 2000 });
+  assert.equal(short.refreshBefore, new Date(b.now() + 2000).toISOString());
+  advance(1999);
+  await app.tick();
+  assert.equal((await status()).business, true);
+  advance(1);
+  await app.tick();
+  assert.equal(counts().permit, false);
+  assert.equal(ports.size, 0);
+});
+
+test("FQG new nonce reaches daily business after renewal", async (t) => {
+  const env = await managed(t);
+  await env.attach();
+  const port = env.ports.get(sample.botPort);
+  assert.ok(port);
+  const host = localHost(sample.botPort);
+  const old = await port(
+    new Request("http://" + host + "/nonce", {
+      method: "POST",
+      headers: { host, authorization: "Bearer " + env.b.files.read("bot") },
+    }),
+  );
+  assert.ok(mayReply(old));
+  await env.dot("events/subscribe", { ...sub(25), arguments: { context_ref: sample.context } });
+  assert.equal(mayReply(old), false);
+  await conversation({ ...env, b: env.boundary }).send(env.app, "Dot 依頼", "計算", "daily", true);
+});
+
+import { readFileSync } from "node:fs";
+
+for (const outcome of ["timeout", "idle_closed", "stop", "signal", "cleanup", "storage"]) {
+  test("FQG resident launch schedule through serve " + outcome, async (t) => {
+    const { serveResident } = await import("../src/main.ts");
+    const { app, child, b, counts, ports, attach, boundary } = await managed(t);
+    const plist = readFileSync("../src/resident.example.plist", "utf8");
+    if (outcome === "idle_closed") {
+      const execute = boundary.execute;
+      boundary.execute = async (args) => {
+        if (args[1] === "show") {
+          child.ready = async () => "timeout";
+          await app.tick();
+        }
+        return execute(args);
+      };
+    } else child.ready = async () => "timeout";
+    using sql = new DatabaseSync(b.file);
+    if (outcome === "storage")
+      sql.exec(
+        "CREATE TRIGGER fail_stop BEFORE UPDATE ON resident BEGIN SELECT RAISE(ABORT,'synthetic'); END",
+      );
+    let ended = false;
+    const result = await residentRun(() =>
+      serveResident(
+        app,
+        async () => () => {
+          ended = true;
+          if (outcome === "cleanup") throw Error("cleanup");
+        },
+        (tick, signal) => {
+          queueMicrotask(async () => {
+            if (outcome === "idle_closed") await attach();
+            if (outcome === "signal") return signal();
+            if (outcome === "stop") await app.admin("stop");
+            tick();
+          });
+          return () => {};
+        },
+      ),
+    );
+    assert.equal(ended, true);
+    assert.equal(ports.size, 0);
+    assert.equal(counts().stops, 1);
+    let starts = 1;
+    for (let time = 60; time <= 240; time += 60)
+      if (
+        plist.includes("<key>StartInterval</key>") ||
+        (result.code !== 0 && plist.includes("<key>SuccessfulExit</key><false/>"))
+      )
+        starts++;
+    assert.equal(starts, outcome === "timeout" || outcome === "idle_closed" ? 5 : 1);
+    assert.equal(
+      result.result,
+      outcome === "idle_closed"
+        ? "idle_closed"
+        : outcome === "timeout"
+          ? "temporary"
+          : outcome === "cleanup" || outcome === "storage"
+            ? "unknown"
+            : "stopped",
+    );
+  });
+}
+
+test("FQG reply recheck preserves operation on lost row", async (t) => {
+  const { attach, b, ports } = await managed(t);
+  await attach();
+  const handle = ports.get(sample.dotPort);
+  assert.ok(handle);
+  const host = localHost(sample.dotPort);
+  const response = await handle(
+    new Request("http://" + host + "/mcp", {
+      method: "POST",
+      headers: {
+        host,
+        "content-type": "application/json",
+        "x-relay-forwarder": b.files.read("forwarder"),
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 3,
+        method: "events/subscribe",
+        params: { ...sub(), arguments: { context_ref: sample.context } },
+      }),
+    }),
+  );
+  using sql = new DatabaseSync(b.file);
+  sql.exec("DELETE FROM subscriptions");
+  assert.equal(mayReply(response), false);
+  const entry = sql
+    .prepare("SELECT operation FROM transitions WHERE kind='renewal' AND stage='entry'")
+    .get();
+  assert.ok(entry);
+  assert.equal(
+    sql
+      .prepare(
+        "SELECT operation FROM transitions WHERE kind='renewal' AND stage='reply' AND reason='inactive'",
+      )
+      .get()?.operation,
+    entry.operation,
+  );
+});
+
+test("FQG initial challenge rejects only the concurrent subscribe", async (t) => {
+  const { b, dot, counts, status } = await managed(t, undefined, false);
+  const args = { ...sub(), arguments: { context_ref: sample.context } };
+  const send = b.network.send;
+  let duplicate = false;
+  b.network.send = async (...a) => {
+    duplicate = true;
+    assert.equal(await dot("events/subscribe", args), undefined);
+    return send(...a);
+  };
+  assert.ok(await dot("events/subscribe", args));
+  assert.ok(duplicate);
+  assert.equal(counts().permit, true);
+  assert.equal((await status()).subscription, "active");
+});
+
+test("FQG orphan checking at the confirmed revision stops on tick", async (t) => {
+  const { dot, app, b, counts } = await managed(t);
+  assert.ok(
+    await dot("events/subscribe", { ...sub(), arguments: { context_ref: sample.context } }),
+  );
+  using sql = new DatabaseSync(b.file);
+  sql.exec("UPDATE subscriptions SET state='checking',box=''");
+  await app.tick();
+  assert.equal(counts().permit, false);
+});
+
+test("FQG short renewal expires during show at the new deadline", async (t) => {
+  const { attach, b, boundary, dot, advance } = await managed(t);
+  await attach();
+  boundary.execute = async (args) => {
+    if (args[1] === "show") advance(100);
+    return residentCli(args);
+  };
+  await assert.rejects(
+    dot("events/subscribe", { ...sub(), ttlMs: 100, arguments: { context_ref: sample.context } }),
+  );
+  using sql = new DatabaseSync(b.file);
+  assert.equal(
+    sql.prepare("SELECT reason FROM transitions WHERE kind='renewal' AND stage='show'").get()
+      ?.reason,
+    "deadline",
+  );
+});
+
+test("FQG ownership lost at renewal entry records owner", async (t) => {
+  const { b, dot } = await managed(t);
+  using sql = new DatabaseSync(b.file);
+  sql.exec("UPDATE resident SET owner=owner+1");
+  await assert.rejects(
+    dot("events/subscribe", { ...sub(), arguments: { context_ref: sample.context } }),
+  );
+  assert.equal(
+    sql.prepare("SELECT reason FROM transitions WHERE kind='renewal' AND stage='identity'").get()
+      ?.reason,
+    "owner",
+  );
+});
+
+for (const failed of ["busy", "start"])
+  test(`FQG failed ${failed} journal stops on the competing operation`, async (t) => {
+    const { b, dot, counts } = await managed(t);
+    using sql = new DatabaseSync(b.file);
+    sql.exec(
+      `CREATE TRIGGER broken_busy BEFORE INSERT ON transitions WHEN NEW.reason='${failed}' AND EXISTS (SELECT 1 FROM transitions WHERE reason='accepted') BEGIN SELECT RAISE(ABORT,'synthetic'); END`,
+    );
+    const args = { ...sub(25), arguments: { context_ref: sample.context } };
+    const send = b.network.send;
+    b.network.send = async (...a) => {
+      await dot("events/subscribe", args).catch(() => {});
+      return send(...a);
+    };
+    await assert.rejects(dot("events/subscribe", args));
+    assert.equal(counts().permit, false);
+    const rows = sql
+      .prepare("SELECT operation,reason FROM transitions WHERE kind='renewal' ORDER BY seq")
+      .all();
+    assert.equal(rows.at(-1)?.reason, "storage");
+    assert.equal(
+      rows.at(-1)?.operation,
+      sql.prepare("SELECT max(operation) AS id FROM transitions WHERE kind='http'").get()?.id,
+    );
+    assert.notEqual(rows.at(-1)?.operation, rows[0].operation);
+  });
+
+test("FQG supervisor detects owner loss during renewal", async (t) => {
+  const { attach, child, app, dot, b, counts } = await managed(t);
+  await attach();
+  using sql = new DatabaseSync(b.file);
+  const probe = Promise.withResolvers<boolean>();
+  child.ready = () => probe.promise;
+  const tick = app.tick();
+  const update = dot("events/subscribe", { ...sub(), arguments: { context_ref: sample.context } });
+  await new Promise((resolve) => setImmediate(resolve));
+  sql.exec("UPDATE resident SET owner=owner+1");
+  probe.resolve(true);
+  await Promise.allSettled([tick, update]);
+  assert.equal(counts().permit, false);
+  assert.deepEqual(
+    sql
+      .prepare("SELECT reason FROM transitions WHERE kind='renewal' AND reason='owner'")
+      .all()
+      .map((row) => row.reason),
+    ["owner"],
+  );
+});
+
+test("FQG extra initial row loss cannot reuse arm", async (t) => {
+  const { b, dot, counts } = await managed(t, undefined, false);
+  using sql = new DatabaseSync(b.file);
+  const args = { ...sub(), arguments: { context_ref: sample.context } };
+  const send = b.network.send;
+  let challenges = 0;
+  b.network.send = async (...a) => {
+    if (++challenges === 1) {
+      sql.exec("DELETE FROM subscriptions");
+      await dot("events/subscribe", args).catch(() => {});
+    }
+    return send(...a);
+  };
+  await dot("events/subscribe", args).catch(() => {});
+  assert.equal(challenges, 1);
+  assert.equal(counts().permit, false);
+});
+
+test("FQG extra tick stops extension at old deadline during show", async (t) => {
+  const { b, attach, boundary, app, dot, advance, counts } = await managed(t);
+  await attach();
+  const args = { ...sub(), arguments: { context_ref: sample.context } };
+  assert.ok(await dot("events/subscribe", { ...args, ttlMs: 100 }));
+  let permittedAtDeadline: boolean | undefined;
+  boundary.execute = async (args) => {
+    if (args[1] === "show") {
+      advance(100);
+      await app.tick();
+      permittedAtDeadline = counts().permit;
+    }
+    return residentCli(args);
+  };
+  await assert.rejects(dot("events/subscribe", args));
+  assert.equal(permittedAtDeadline, false);
+  using sql = new DatabaseSync(b.file);
+  assert.equal(
+    sql.prepare("SELECT reason FROM transitions WHERE kind='renewal' AND stage='show'").get()
+      ?.reason,
+    "deadline",
+  );
+});
+
+test("FQG extra concurrent received failure does not blame pending challenge", async (t) => {
+  const { b, dot, counts, ports } = await managed(t);
+  using sql = new DatabaseSync(b.file);
+  const args = { ...sub(25), arguments: { context_ref: sample.context } };
+  const send = b.network.send;
+  b.network.send = async (...a) => {
+    sql.exec(
+      "CREATE TRIGGER missing BEFORE INSERT ON transitions WHEN NEW.stage='received' BEGIN SELECT RAISE(ABORT,'synthetic'); END",
+    );
+    await dot("events/subscribe", args).catch(() => {});
+    return send(...a);
+  };
+  await assert.rejects(dot("events/subscribe", args));
+  assert.equal(counts().permit, false);
+  assert.equal(ports.size, 0);
+  assert.equal(
+    sql.prepare("SELECT reason FROM transitions WHERE kind='renewal' AND stage='verify'").get(),
+    undefined,
+  );
+  assert.equal(
+    sql.prepare("SELECT operation FROM transitions WHERE kind='phase' AND stage='stop'").get()
+      ?.operation,
+    null,
+  );
+});
+
+test("FQG lost renewal reply evidence revokes attached operation", async (t) => {
+  const { b, dot, lose, attach, counts, ports } = await managed(t);
+  await attach();
+  using sql = new DatabaseSync(b.file);
+  sql.exec(
+    "CREATE TRIGGER missing BEFORE INSERT ON transitions WHEN NEW.kind='renewal' AND NEW.reason='disconnected' BEGIN SELECT RAISE(ABORT,'synthetic'); END",
+  );
+  lose();
+  await assert.rejects(
+    dot("events/subscribe", { ...sub(), arguments: { context_ref: sample.context } }),
+    /lost response/,
+  );
+  assert.equal(counts().permit, false);
+  assert.equal(ports.size, 0);
+});
+
+test("FQG missing initial checking row revokes arm before retry", async (t) => {
+  const { b, dot, counts, ports } = await managed(t, undefined, false);
+  using sql = new DatabaseSync(b.file);
+  const args = { ...sub(), arguments: { context_ref: sample.context } };
+  const send = b.network.send;
+  let challenges = 0;
+  b.network.send = async (...a) => {
+    if (++challenges === 1) sql.exec("DELETE FROM subscriptions");
+    return send(...a);
+  };
+  await dot("events/subscribe", args).catch(() => {});
+  assert.equal(counts().permit, false);
+  assert.equal(ports.size, 0);
+  await dot("events/subscribe", {
+    ...args,
+    delivery: { ...args.delivery, url: "https://other.example/" },
+  }).catch(() => {});
+  assert.equal(challenges, 1);
+});
+
+for (const stage of ["written", "disconnected", "checked"])
+  test(`FQG failed daily HTTP journal at ${stage} revokes permission`, async (t) => {
+    const { b, dot, lose, attach, counts, ports } = await managed(t);
+    await attach();
+    using sql = new DatabaseSync(b.file);
+    sql.exec(
+      `CREATE TRIGGER missing BEFORE INSERT ON transitions WHEN NEW.stage='${stage}' BEGIN SELECT RAISE(ABORT,'synthetic'); END`,
+    );
+    if (stage === "disconnected") lose();
+    await dot("tools/call", { name: "get_receipt", arguments: { request_ref: "invalid" } }).catch(
+      () => {},
+    );
+    assert.equal(counts().permit, false);
+    assert.equal(ports.size, 0);
+  });
+
+test("FQG failed daily fetch evidence stops business", (t) =>
+  dailyRoundTrip(t, false, false, "", undefined, false, async ({ b, ports }, app, chat) => {
+    const id = await chat.send(app, "Dot 依頼", "合成の確認", "sample", true, true);
+    using sql = new DatabaseSync(b.file);
+    sql.exec(
+      "CREATE TRIGGER missing BEFORE INSERT ON evidence WHEN NEW.kind='fetch' BEGIN SELECT RAISE(ABORT,'synthetic'); END",
+    );
+    await chat.tool("get_message", id).catch(() => {});
+    assert.equal(ports.size, 0);
+    assert.equal(sql.prepare("SELECT stopped FROM resident").get()?.stopped, 1);
+  }));
+
+for (const initial of [true, false])
+  test(`FQG failed daily subscription write revokes permission initial=${initial}`, async (t) => {
+    const { b, dot, counts, ports } = await managed(t, undefined, !initial);
+    using sql = new DatabaseSync(b.file);
+    sql.exec(
+      `CREATE TRIGGER missing BEFORE ${initial ? "INSERT" : "UPDATE"} ON subscriptions BEGIN SELECT RAISE(ABORT,'synthetic'); END`,
+    );
+    await dot(initial ? "events/subscribe" : "events/unsubscribe", {
+      ...(initial ? sub() : unsub),
+      arguments: { context_ref: sample.context },
+    }).catch(() => {});
+    assert.equal(counts().permit, false);
+    assert.equal(ports.size, 0);
+  });
+
+for (const table of ["reservations", "warnings"])
+  test(`FQG failed daily ${table} write stops management operation`, async (t) => {
+    const { b, app, counts, ports } = await managed(t);
+    using sql = new DatabaseSync(b.file);
+    sql.exec(
+      `CREATE TRIGGER missing BEFORE INSERT ON ${table} BEGIN SELECT RAISE(ABORT,'synthetic'); END`,
+    );
+    await assert.rejects(app.admin("reserve", { kind: "manual", id: "synthetic" }));
+    assert.equal(counts().permit, false);
+    assert.equal(ports.size, 0);
+  });
+
+test("FQG failed daily display failure record stops receiver", (t) =>
+  dailyRoundTrip(t, false, false, "", undefined, false, async ({ b, ports }, app, chat) => {
+    const request = await chat.send(app, "Dot 依頼", "合成の確認", "sample", true);
+    const claim = await chat.tool("claim_task", { request_ref: request.reply_via.request_ref });
+    await chat.tool("post_message", {
+      request_ref: claim.request_ref,
+      kind: "progress",
+      text: "開始",
+    });
+    await app.tick();
+    using sql = new DatabaseSync(b.file);
+    sql.exec(
+      "CREATE TRIGGER missing BEFORE UPDATE ON displays BEGIN SELECT RAISE(ABORT,'synthetic'); END",
+    );
+    await assert.rejects(chat.receiver("receive"));
+    assert.equal(ports.size, 0);
+    assert.equal(sql.prepare("SELECT stopped FROM resident").get()?.stopped, 1);
+  }));
+
+test("FQG duplicate supplement is rejected without stopping daily business", (t) =>
+  dailyRoundTrip(t, false, false, "", undefined, false, async ({ calls }, app, chat, allowed) => {
+    const request = await chat.send(app, "Dot 依頼", "確認", "ask", true);
+    const claim = await chat.tool("claim_task", { request_ref: request.reply_via.request_ref });
+    const start = await chat.display(app, {
+      request_ref: claim.request_ref,
+      kind: "progress",
+      text: "受領",
+    });
+    const question = await chat.display(app, {
+      request_ref: start.request_ref,
+      kind: "question",
+      text: "質問",
+    });
+    await chat.send(app, "Dot 補足", "補足", "note", true);
+    const before = calls.length;
+    await assert.rejects(chat.queueSupplement("補足", "duplicate"));
+    assert.equal(allowed(), true);
+    await app.tick();
+    assert.equal(calls.length, before);
+    assert.partialDeepStrictEqual(await app.admin("status"), { ready: true });
+    const answer = await chat.send(app, "Dot 回答", "回答", "answer", true);
+    assert.equal(answer.in_reply_to, question.message_id);
+  }));
+
+test("FQG missing claim stops daily delivery on reference reissue", (t) =>
+  dailyRoundTrip(
+    t,
+    false,
+    false,
+    "",
+    undefined,
+    false,
+    async ({ b, calls, dot }, app, chat, allowed) => {
+      const request = await chat.send(app, "Dot 依頼", "確認", "ask", true);
+      const claim = await chat.tool("claim_task", { request_ref: request.reply_via.request_ref });
+      const start = await chat.display(app, {
+        request_ref: claim.request_ref,
+        kind: "progress",
+        text: "受領",
+      });
+      await chat.display(app, {
+        request_ref: start.request_ref,
+        kind: "question",
+        text: "質問",
+      });
+      const note = await chat.queueSupplement("補足", "note");
+      using sql = new DatabaseSync(b.file);
+      const job = sql.prepare("SELECT state FROM jobs WHERE id=?");
+      assert.equal(job.get(note.message_id)?.state, "queued");
+      const before = calls.length;
+      assert.equal(
+        sql.prepare("UPDATE tasks SET claim=NULL WHERE claim IS NOT NULL").run().changes,
+        1,
+      );
+      const output = await dot(
+        "tools/call",
+        { name: "get_message", arguments: { message_id: request.message_id } },
+        0,
+      );
+      assert.equal(allowed(), false);
+      assert.equal(job.get(note.message_id)?.state, "held");
+      assert.deepEqual(output, [503, 0]);
+      await app.tick();
+      assert.equal(calls.length, before);
+    },
+  ));

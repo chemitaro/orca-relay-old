@@ -13,16 +13,60 @@ import { handle } from "./mcp.ts";
 import { monitor } from "./monitor.ts";
 import { observations, type RecordEvent } from "./observe.ts";
 import { guardReply, registration } from "./p0.ts";
-import { readReceipt, receiptJournal, receiptResult } from "./receipt.ts";
+import { readReceipt, receiptJournal, receiptResult, unavailable } from "./receipt.ts";
 import { receiverPort } from "./receiver.ts";
 import { dailyTools } from "./references.ts";
-import { openResident, supervise } from "./resident.ts";
+import { OwnershipFailure, openResident, ResidentExit, supervise } from "./resident.ts";
 import { sender } from "./sender.ts";
 import { invokeTool } from "./service.ts";
 import { directTarget, uniqueJson } from "./target.ts";
 import { databaseFiles, type Files, prepareDirect } from "./trial.ts";
 import { type Network, TrialSubscriptions } from "./webhook.ts";
 
+async function runtimeReady(execute: Raw, runtimeId: string, valid: () => boolean) {
+  check(valid());
+  const help = await execute(["status", "--help"]);
+  check(valid() && help.isWellFormed() && Buffer.byteLength(help) <= 65536);
+  const usage = help.split(/\r?\n/).filter((line) => line.startsWith("Usage:"));
+  check(usage.length === 1 && usage[0] === "Usage: orca status [--json]");
+  const response = uniqueJson(await execute(["status", "--json"]));
+  check(valid());
+  const target = z.strictObject({ kind: z.literal("local") });
+  const base = { id: z.literal("local-status"), ok: z.literal(true) };
+  const down = z.literal("not_running");
+  if (
+    z
+      .strictObject({
+        ...base,
+        result: z.strictObject({
+          target,
+          app: z.strictObject({ running: z.literal(false), pid: z.null() }),
+          runtime: z.strictObject({
+            state: down,
+            reachable: z.literal(false),
+            runtimeId: z.null(),
+          }),
+          graph: z.strictObject({ state: down }),
+        }),
+        _meta: z.strictObject({ runtimeId: z.literal("none") }),
+      })
+      .safeParse(response).success
+  )
+    return false;
+  const ready = z.literal("ready"),
+    id = z.literal(runtimeId);
+  z.object({
+    ...base,
+    result: z.object({
+      target,
+      app: z.object({ running: z.literal(true), pid: z.int().positive() }),
+      runtime: z.object({ state: ready, reachable: z.literal(true), runtimeId: id }),
+      graph: z.object({ state: ready }),
+    }),
+    _meta: z.object({ runtimeId: id }),
+  }).parse(response);
+  return true;
+}
 type Close = () => void | Promise<void>;
 type Boundary = {
   control?: Parameters<typeof openResident>[4];
@@ -76,7 +120,7 @@ export async function startDirect(mode: string, b: Boundary) {
   let resident: ReturnType<typeof openResident>;
   if (c.profile === "daily") {
     check(b.control && b.alive && b.launch);
-    resident = openResident(b.file, trial, files, r, b.control, b.alive, now, !resume);
+    resident = openResident(b.file, trial, files, r, b.control, b.alive, now, !resume, resume);
     if (!resume) return;
     check(resident);
   } else await checkCapabilities(m, execute, () => unchanged() && files.fresh() && now() < c.due);
@@ -94,6 +138,9 @@ export async function startDirect(mode: string, b: Boundary) {
     try {
       ok = !!state?.monitorOwner();
       return ok;
+    } catch (error) {
+      if (error instanceof OwnershipFailure) return false;
+      throw error;
     } finally {
       record("owner", ok, b.mono() - start);
     }
@@ -131,6 +178,7 @@ export async function startDirect(mode: string, b: Boundary) {
     closeDot = undefined;
     closePort(close);
   }
+  let interrupt: (cause: string) => boolean = () => false;
   const supervisor =
     state && b.launch
       ? supervise(
@@ -143,16 +191,31 @@ export async function startDirect(mode: string, b: Boundary) {
           b.launch,
           record,
           b.mono,
+          (cause) => interrupt(cause),
         )
       : undefined;
   try {
     const life = lifecycle(db, trial.raw, detach, disconnect, identity, resume);
     if (!resume) life.claimAttachment(identity("attach.json"));
-    const trace = receiptJournal(db);
+    const trace = receiptJournal(db, resume ? () => stop("renewal_failed") : undefined);
+    let renewal:
+      | {
+          trace: ReturnType<typeof trace>;
+          stage: string;
+          reason: string;
+          failure?: () => "deadline" | "conflict" | undefined;
+        }
+      | undefined;
+    interrupt = (cause) => {
+      if (!renewal) return false;
+      renewal.reason = cause;
+      stop("supervisor");
+      return true;
+    };
     function transition(reason: string) {
       db.sql
-        .prepare("INSERT INTO transitions(kind,stage,reason) VALUES('phase',?,?)")
-        .run(life.state(), reason);
+        .prepare("INSERT INTO transitions(kind,stage,reason,operation) VALUES('phase',?,?,?)")
+        .run(life.state(), reason, renewal?.trace.operation ?? null);
     }
     const quota = directBudget(db, c, b.mono, () => unchanged() && (!state || owner()), resume);
     const daily = resume ? dailyTools(db, Buffer.from(trial.seal, "base64")) : undefined;
@@ -192,6 +255,8 @@ export async function startDirect(mode: string, b: Boundary) {
     };
     for (const name of databaseFiles) ids.set(name, identity(name));
     const restored = h.active();
+    let first: ReturnType<typeof h.row>;
+    let confirmed: ReturnType<typeof h.row> = restored;
     if (h.row()) {
       check(restored && resume);
       h.destination = restored.url;
@@ -206,9 +271,23 @@ export async function startDirect(mode: string, b: Boundary) {
     if (state) {
       state.attempt();
       try {
-        await checkCapabilities(m, execute, () => !!state.own() && unchanged());
+        const valid = () => {
+          if (!state.own() || !unchanged() || quota.state() !== "active") return false;
+          if (!restored) return !h.row();
+          const current = h.inspectRenewal();
+          return (
+            current.life === restored.life &&
+            current.revision === restored.revision &&
+            current.until === restored.until
+          );
+        };
+        if (!(await runtimeReady(execute, m.runtimeId, valid))) {
+          check(valid());
+          throw new ResidentExit(state.retryable() ? "temporary" : "stopped");
+        }
+        await checkCapabilities(m, execute, valid);
       } catch (e) {
-        if (!(e instanceof Error && e.message === "unknown")) state.stop();
+        if (!(e instanceof ResidentExit)) state.stop();
         throw e;
       }
     }
@@ -229,6 +308,11 @@ export async function startDirect(mode: string, b: Boundary) {
       execute,
       () => active() && h.row()?.life,
     );
+    function ledgerFailure(error: unknown) {
+      return (
+        daily && error instanceof Error && "code" in error && error.code === "ERR_SQLITE_ERROR"
+      );
+    }
     async function business<T>(action: (valid: () => void) => T) {
       // Invalid inputs are ordinary tool errors. A failed target check closes the route.
       let rejected = false;
@@ -240,7 +324,7 @@ export async function startDirect(mode: string, b: Boundary) {
             return await action(valid);
           } catch (e) {
             valid();
-            rejected = true;
+            rejected = !ledgerFailure(e);
             throw e;
           }
         });
@@ -280,6 +364,7 @@ export async function startDirect(mode: string, b: Boundary) {
       life.receiptOnly();
       transition(reason);
     }
+    let currentReceiver: ReturnType<typeof receiver> | undefined;
     function receiver() {
       const revision = h.row()?.revision;
       const valid = () => enabled() && revision === h.row()?.revision;
@@ -308,7 +393,14 @@ export async function startDirect(mode: string, b: Boundary) {
             );
             return readReceipt(db, "orca", { message_id: messageId });
           }
-          if (op === "receive") return delivery.receive(bind);
+          if (op === "receive") {
+            try {
+              return await delivery.receive(bind);
+            } catch (error) {
+              if (ledgerFailure(error)) stop();
+              throw error;
+            }
+          }
           check(key);
           if (op === "receipt") return readReceipt(db, "orca", { client_msg_id: key });
           check(!delivery.busy());
@@ -373,12 +465,46 @@ export async function startDirect(mode: string, b: Boundary) {
       shutdown: Promise<void> | undefined;
     function disable(draining = false) {
       if (!disabled && state) {
-        state.stop(draining);
+        const current = renewal;
+        try {
+          state.stop(
+            draining,
+            current ? () => current.trace.renewal(current.stage, current.reason) : undefined,
+          );
+        } catch (e) {
+          if (current) unavailable();
+          throw e;
+        }
         disabled = true;
+      }
+    }
+    function safetyFailure() {
+      try {
+        if (backward) return "clock";
+        if (names.some((name) => identity(name) !== ids.get(name))) return "credential";
+        if (!unchanged()) return "config";
+        if (state && !owner()) return "owner";
+        if (now() >= Math.min(c.due, c.cutoff, c.end - 600000)) return "deadline";
+      } catch {
+        return "unknown";
       }
     }
     function stop(reason = "stop") {
       const changed = life.state() !== "stop";
+      if (changed && renewal && reason !== "renewal_failed") {
+        renewal.reason =
+          reason === "supervisor"
+            ? renewal.reason
+            : reason === "manual"
+              ? "revoked"
+              : reason === "subscription_or_deadline"
+                ? "deadline"
+                : reason === "limit_or_invalid"
+                  ? (safetyFailure() ?? "limit")
+                  : reason === "attach"
+                    ? "target"
+                    : "unknown";
+      }
       if (changed)
         record(
           "stop",
@@ -411,6 +537,7 @@ export async function startDirect(mode: string, b: Boundary) {
       }
     }
     function drain() {
+      if (renewal) renewal.reason = safetyFailure() ?? "revoked";
       try {
         disable(true);
       } finally {
@@ -419,9 +546,26 @@ export async function startDirect(mode: string, b: Boundary) {
         transition("drain");
       }
     }
+    function checking(row: NonNullable<ReturnType<typeof h.row>>) {
+      const current = h.row();
+      return (
+        current?.state === "checking" &&
+        current.revision === row.revision &&
+        current.id === row.id &&
+        current.life === row.life &&
+        current.until === row.until &&
+        current.binding === row.binding &&
+        current.box === ""
+      );
+    }
     function sync() {
       if (closing || life.state() === "stop" || supervisor?.closed()) return;
       now();
+      const failure = renewal?.failure?.();
+      if (renewal && failure) {
+        renewal.reason = failure;
+        return stop("renewal_failed");
+      }
       const phase = quota.state();
       if (phase === "drain") {
         if (only()) return stop("limit_or_invalid");
@@ -429,8 +573,34 @@ export async function startDirect(mode: string, b: Boundary) {
         return;
       }
       if (phase !== "active") return stop("limit_or_invalid");
-      const row = h.active();
-      quota.warn(row?.until);
+      let row: ReturnType<typeof h.row>;
+      try {
+        const current = h.row();
+        if (
+          daily &&
+          (first || current?.state === "checking") &&
+          !renewal?.failure &&
+          (!first || !checking(first) || now() >= first.until)
+        )
+          return stop("subscription_or_deadline");
+        if (
+          confirmed &&
+          !renewal &&
+          (!current || current.life !== confirmed.life || current.revision !== confirmed.revision)
+        )
+          return stop("subscription_or_deadline");
+        if (current?.state === "active" && current.until <= now())
+          return stop("subscription_or_deadline");
+        row = current?.state === "active" ? h.inspectRenewal() : undefined;
+      } catch {
+        return stop("subscription_or_deadline");
+      }
+      try {
+        quota.warn(row?.until);
+      } catch (error) {
+        if (ledgerFailure(error)) stop();
+        throw error;
+      }
       if (only()) {
         const msg = isolation && db.find("id=?", isolation.id);
         if (
@@ -447,12 +617,15 @@ export async function startDirect(mode: string, b: Boundary) {
       if (h.expired() || h.row()?.state === "off" || (row && !window(row.until, !!closeBot)))
         stop("subscription_or_deadline");
     }
-    async function track<T>(fn: () => Promise<T>) {
+    async function track<T>(fn: () => Promise<T>, syncAtAdmission = false) {
       check(!closing);
       pending++;
       try {
-        sync();
+        if (!syncAtAdmission) sync();
         return await fn();
+      } catch (error) {
+        if (ledgerFailure(error) && life.state() !== "stop") stop();
+        throw error;
       } finally {
         pending--;
         if (closing) {
@@ -460,6 +633,7 @@ export async function startDirect(mode: string, b: Boundary) {
         } else sync();
       }
     }
+    let idleClosed = false;
     let completion: Promise<void> | undefined;
     async function attach(attempt?: string, deadline = b.mono() + 30000) {
       check(!attaching && !closeBot && tools && events);
@@ -468,7 +642,13 @@ export async function startDirect(mode: string, b: Boundary) {
         attaching = true;
         try {
           await target.perform(async (valid) => {
-            const close = await b.listen(c.botPort, receiver());
+            currentReceiver = receiver();
+            const accept = () =>
+              currentReceiver ?? (async () => new Response(null, { status: 503 }));
+            const close = await b.listen(
+              c.botPort,
+              Object.assign((req: Request) => accept()(req), { accept }),
+            );
             try {
               valid();
               closeBot = close;
@@ -559,10 +739,10 @@ export async function startDirect(mode: string, b: Boundary) {
         if (supervisor.checking()) await join();
         valid();
         if (!operation.lost) {
-          const handle = receiver();
+          currentReceiver = receiver();
           const accept = () =>
-            published && closeBot === published
-              ? handle
+            published && closeBot === published && currentReceiver
+              ? currentReceiver
               : async () => new Response(null, { status: 503 });
           let published: Close | undefined;
           const start = b.mono();
@@ -613,6 +793,7 @@ export async function startDirect(mode: string, b: Boundary) {
           valid();
         });
         finish = undefined;
+        idleClosed = true;
         return { result: "idle_closed" };
       } catch (e) {
         if (!entryDenied) {
@@ -635,10 +816,26 @@ export async function startDirect(mode: string, b: Boundary) {
         completion = undefined;
       }
     }
-    async function http(req: Request, startup: boolean) {
-      const record = trace(req);
+    const observeRenewal = record;
+    async function http(
+      req: Request,
+      startup: boolean,
+      prior: ReturnType<typeof h.row>,
+      businessAtEntry: boolean,
+    ) {
+      let record: ReturnType<typeof trace>;
+      try {
+        record = trace(req);
+      } catch (error) {
+        if (daily) {
+          unavailable();
+          // No operation was allocated. Do not attribute this stop to another request.
+          renewal = undefined;
+          stop("renewal_failed");
+        }
+        throw error;
+      }
       const initial = only(),
-        prior = h.row(),
         draining = life.state() === "drain";
       const startupAllowed = () => {
         if (!supervisor || !authorized() || prior?.revision !== h.row()?.revision) return false;
@@ -649,16 +846,73 @@ export async function startDirect(mode: string, b: Boundary) {
       let startupReply = false;
       let receiptId: string | undefined,
         fetchedId: string | undefined,
-        subscription = false;
+        subscription = false,
+        replyRevision: number | undefined,
+        busyReply = false;
+      function rejectBusy(start = false) {
+        busyReply = true;
+        let stage = "entry";
+        try {
+          if (start) record.renewal("entry", "start");
+          stage = "checking";
+          record.renewal("checking", "busy");
+        } catch {
+          unavailable();
+          const previous = renewal;
+          renewal = { trace: record, stage, reason: "storage" };
+          try {
+            stop("renewal_failed");
+          } finally {
+            renewal = previous;
+          }
+        }
+        return false;
+      }
       function permitted() {
         if (startup) {
           sync();
           return startupReply && startupAllowed();
         }
         if (closing || !ready()) return false;
-        sync();
+        if (daily && subscription && prior && !busyReply && !renewal && life.state() === "active") {
+          const reply = { trace: record, stage: "reply", reason: "storage" };
+          renewal = reply;
+          try {
+            const current = h.row();
+            if (
+              !confirmed ||
+              !current ||
+              current.life !== confirmed.life ||
+              current.revision !== confirmed.revision
+            ) {
+              reply.reason = "inactive";
+              stop("renewal_failed");
+              return false;
+            }
+            if (current.revision !== (replyRevision ?? prior.revision)) return false;
+            if (now() >= current.until) reply.reason = "deadline";
+            h.inspectRenewal();
+            sync();
+          } catch {
+            stop("renewal_failed");
+            return false;
+          } finally {
+            renewal = undefined;
+          }
+        } else sync();
         if (draining) return life.state() === "drain";
         if (initial !== only() || (!initial && !active())) return false;
+        if (busyReply) return true;
+        if (subscription && replyRevision !== undefined)
+          return h.row()?.revision === replyRevision && !!h.active();
+        if (subscription && prior && prior.revision === h.row()?.revision) {
+          try {
+            return h.inspectRenewal().revision === prior.revision;
+          } catch {
+            stop("renewal_failed");
+            return false;
+          }
+        }
         if (subscription) return !!h.active();
         if (h.row()?.revision !== prior?.revision) return false;
         if (fetchedId) {
@@ -677,9 +931,14 @@ export async function startDirect(mode: string, b: Boundary) {
         async (method, args) => {
           if (method === "events/unsubscribe") {
             check(h.row());
-            const out = h.unsubscribe(args);
-            if (!draining) stop();
-            return out;
+            try {
+              const out = h.unsubscribe(args);
+              if (!draining) stop();
+              return out;
+            } catch (error) {
+              if (ledgerFailure(error)) stop();
+              throw error;
+            }
           }
           if (only()) check(method === "get_receipt");
           else check(method.startsWith("events/") ? active() : enabled());
@@ -698,18 +957,185 @@ export async function startDirect(mode: string, b: Boundary) {
             }
             if (method === "events/subscribe") {
               subscription = true;
-              const renew = !!closeBot;
-              if (renew) {
-                detach();
-                db.sql.exec("DELETE FROM permissions WHERE used=0");
+              if (!daily) {
+                const renew = !!closeBot;
+                if (renew) {
+                  detach();
+                  db.sql.exec("DELETE FROM permissions WHERE used=0");
+                }
+                try {
+                  const response = await h.subscribe(args);
+                  if (renew) await attach();
+                  replyRevision = h.row()?.revision;
+                  return response;
+                } catch (error) {
+                  if (renew) stop("renewal_failed");
+                  throw error;
+                }
               }
+              if (!prior) {
+                check(!confirmed);
+                try {
+                  const response = await h.subscribe(args, {
+                    accepted(row) {
+                      first = row;
+                    },
+                    async verify(guard) {
+                      guard();
+                    },
+                    failure() {},
+                    commit() {},
+                    committed() {
+                      first = undefined;
+                    },
+                  });
+                  confirmed = h.inspectRenewal();
+                  replyRevision = h.row()?.revision;
+                  return response;
+                } catch (error) {
+                  if (
+                    first ||
+                    ledgerFailure(error) ||
+                    (error instanceof Error && ledgerFailure(error.cause))
+                  )
+                    stop("subscription_or_deadline");
+                  throw error;
+                } finally {
+                  first = undefined;
+                }
+              }
+              if (renewal || first) {
+                check(prior.state === "checking" && prior.revision === h.row()?.revision);
+                rejectBusy(true);
+                throw Error("denied");
+              }
+              const audit: {
+                trace: typeof record;
+                stage: string;
+                reason: string;
+                failure?: () => "deadline" | "conflict" | undefined;
+              } = { trace: record, stage: "entry", reason: "storage" };
+              renewal = audit;
+              const listener = closeBot;
+              const deadline = b.mono() + 30000;
+              const timer = setTimeout(() => {
+                if (renewal === audit && life.state() !== "stop") {
+                  audit.reason = "timeout";
+                  try {
+                    stop("renewal_failed");
+                  } catch {
+                    unavailable();
+                  }
+                }
+              }, 30000);
+              let rejected = false;
+              let until = prior.until;
+              const validate = () => {
+                if (
+                  !active() ||
+                  backward ||
+                  b.mono() >= deadline ||
+                  now() >= until ||
+                  renewal !== audit ||
+                  closeBot !== listener
+                ) {
+                  audit.reason =
+                    safetyFailure() ??
+                    (!ready()
+                      ? "stale"
+                      : closeBot !== listener
+                        ? "listener"
+                        : b.mono() >= deadline
+                          ? "timeout"
+                          : now() >= until
+                            ? "deadline"
+                            : "limit");
+                  throw Error("denied");
+                }
+              };
               try {
-                const response = await h.subscribe(args);
-                if (renew) await attach();
+                audit.stage = "identity";
+                check(h.inspectRenewal().revision === prior.revision);
+                const rejection = h.rejection(args);
+                if (rejection) {
+                  record.renewal("identity", rejection);
+                  rejected = true;
+                  throw Error("denied");
+                }
+                audit.stage = "checking";
+                const response = await h.subscribe(args, {
+                  failure(reason) {
+                    audit.reason = reason;
+                  },
+                  accepted(row) {
+                    until = Math.min(until, row.until);
+                    audit.failure = () =>
+                      now() >= until ? "deadline" : checking(row) ? undefined : "conflict";
+                    check(
+                      row.revision === prior.revision + 1 &&
+                        row.life === prior.life &&
+                        row.id === prior.id,
+                    );
+                    db.sql.exec("DELETE FROM permissions WHERE used=0");
+                    record.renewal("checking", "accepted");
+                    audit.stage = "verify";
+                    audit.reason = "challenge";
+                    replyRevision = row.revision;
+                  },
+                  async verify(guard) {
+                    const inspect = () => {
+                      validate();
+                      guard();
+                      return replyRevision;
+                    };
+                    inspect();
+                    if (!listener) return;
+                    const join = async () => {
+                      audit.stage = "join";
+                      audit.reason = "stale";
+                      while (supervisor?.checking()) await supervisor.checking();
+                      inspect();
+                    };
+                    await join();
+                    const fixed = directTarget(
+                      () => uniqueJson(files.read("attach.json")),
+                      async (args) => {
+                        audit.stage = args[1] === "show" ? "show" : "chats";
+                        audit.reason = "target";
+                        return execute(args);
+                      },
+                      inspect,
+                      observeRenewal,
+                      b.mono,
+                    );
+                    await fixed.verify(fixed.guard(), join);
+                    await join();
+                    audit.stage = "listener";
+                    audit.reason = "listener";
+                    check(listener === closeBot);
+                  },
+                  commit() {
+                    validate();
+                    audit.stage = "commit";
+                    audit.reason = "storage";
+                  },
+                  committed() {
+                    audit.failure = undefined;
+                    record.renewal("commit", "committed");
+                  },
+                });
+                confirmed = h.inspectRenewal();
+                if (listener) currentReceiver = receiver();
                 return response;
               } catch (error) {
-                if (renew) stop("renewal_failed");
+                if (!rejected) {
+                  audit.reason = safetyFailure() ?? (now() >= until ? "deadline" : audit.reason);
+                  stop("renewal_failed");
+                }
                 throw error;
+              } finally {
+                clearTimeout(timer);
+                renewal = undefined;
               }
             }
             const invoke = () => invokeTool(h, "dot", method, args, daily);
@@ -724,6 +1150,68 @@ export async function startDirect(mode: string, b: Boundary) {
           }
         },
         (method, params) => {
+          // Only an authenticated renewal may claim the first failure of the admission checks.
+          if (
+            method === "events/subscribe" &&
+            daily &&
+            (prior || confirmed) &&
+            !first &&
+            !renewal &&
+            !startup &&
+            !draining &&
+            !initial &&
+            life.state() === "active"
+          ) {
+            const entry = { trace: record, stage: "entry", reason: "storage" };
+            renewal = entry;
+            try {
+              record.renewal("entry", "start");
+              entry.stage = "identity";
+              const current = h.row();
+              if (
+                !confirmed ||
+                !current ||
+                current.life !== confirmed.life ||
+                current.revision !== confirmed.revision
+              ) {
+                entry.reason = "inactive";
+                stop("renewal_failed");
+                return false;
+              }
+              if (
+                !prior ||
+                (prior.state === "checking" && current.state === "active") ||
+                prior.revision !== current.revision
+              ) {
+                return rejectBusy();
+              }
+              if (prior.revision === current.revision) {
+                now();
+                if (backward) entry.reason = "clock";
+                else if (prior.until <= now()) entry.reason = "deadline";
+                else if (prior.binding !== JSON.stringify(r)) entry.reason = "principal";
+                else if (!ready()) entry.reason = "stale";
+                else if (names.some((name) => identity(name) !== ids.get(name)))
+                  entry.reason = "credential";
+                else if (!unchanged()) entry.reason = "config";
+                else if (state && !owner()) entry.reason = "owner";
+                else if (prior.state !== "active") entry.reason = "inactive";
+                else {
+                  h.inspectRenewal();
+                  entry.reason = "limit";
+                  sync();
+                  return active() && prior.revision === h.row()?.revision;
+                }
+                stop("renewal_failed");
+                return false;
+              }
+            } catch {
+              stop("renewal_failed");
+              return false;
+            } finally {
+              renewal = undefined;
+            }
+          }
           sync();
           if (startup) {
             startupReply = ["initialize", "notifications/initialized", "ping"].includes(method);
@@ -749,6 +1237,12 @@ export async function startDirect(mode: string, b: Boundary) {
               ].includes(method) ||
                 (method === "tools/call" && (params as { name?: string })?.name === "get_receipt"))
             );
+          if (
+            prior?.state === "checking" &&
+            !["events/subscribe", "events/unsubscribe", "ping"].includes(method)
+          )
+            return false;
+          if (daily && method === "tools/call" && !businessAtEntry) return false;
           return !initial && active() && prior?.revision === h.row()?.revision;
         },
         only,
@@ -886,10 +1380,18 @@ export async function startDirect(mode: string, b: Boundary) {
     check(unchanged() && quota.state() === "active");
     function accept() {
       const startup = !!supervisor?.starting();
+      const prior = h.row();
       const admitted = startup ? authorized() : ready();
+      const businessAtEntry =
+        !!daily &&
+        !!closeBot &&
+        prior?.state === "active" &&
+        admitted &&
+        authorized() &&
+        now() < prior.until;
       return (req: Request) =>
         admitted
-          ? track(() => http(req, startup))
+          ? track(() => http(req, startup, prior, businessAtEntry), true)
           : Promise.resolve(new Response(null, { status: 503 }));
     }
     closeDot = await b.listen(
@@ -920,10 +1422,24 @@ export async function startDirect(mode: string, b: Boundary) {
         closing = true;
         try {
           if (supervisor) {
-            if (attaching || !state?.idle()) stop("shutdown");
+            if (life.state() !== "stop" && (attaching || !state?.idle())) stop("shutdown");
             await completion;
             await (shutdown ?? supervisor.close());
             await portsClosed();
+            if (life.state() === "active" && (idleClosed || supervisor.temporary())) {
+              if (
+                pending ||
+                !state ||
+                !unchanged() ||
+                backward ||
+                quota.state() !== "active" ||
+                (h.row() && !h.active())
+              )
+                return "unknown" as const;
+              if (state.retryable())
+                return idleClosed ? ("idle_closed" as const) : ("temporary" as const);
+            }
+            return "stopped" as const;
           } else stop();
         } finally {
           released = true;

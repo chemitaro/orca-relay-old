@@ -8,11 +8,27 @@ import type { Config } from "./limits.ts";
 import { ensureNotices } from "./monitor.ts";
 import type { Probe, RecordEvent } from "./observe.ts";
 import { registration } from "./p0.ts";
-import { ensureTransitions } from "./receipt.ts";
+import { ensureTransitions, unavailable } from "./receipt.ts";
 import { ensureReferences } from "./references.ts";
 import { ensurePermissions } from "./sender.ts";
 import { ensureEvents, ensureSubscriptions, openSubscription } from "./webhook.ts";
 
+export class OwnershipFailure extends Error {}
+
+export class ResidentExit extends Error {
+  result: "temporary" | "idle_closed" | "stopped" | "denied";
+  constructor(result: ResidentExit["result"]) {
+    super(result);
+    this.result = result;
+  }
+}
+export class RetryAfter extends Error {
+  delay: number;
+  constructor(delay: number) {
+    super("early");
+    this.delay = delay;
+  }
+}
 type Control = {
   approval?: ReturnType<typeof approvalLock>;
   resources?: (name: string) => string | undefined;
@@ -21,7 +37,7 @@ type Control = {
 };
 type Alive = (pid: number) => boolean;
 const fingerprint = (c: Config) => createHash("sha256").update(JSON.stringify(c)).digest("hex");
-const format = "attach-v1";
+const format = "renewal-v1";
 function management(sql: DatabaseSync, legacy = false) {
   const marker =
     sql.prepare("SELECT 1 FROM sqlite_schema WHERE name='originals'").get() &&
@@ -36,9 +52,21 @@ function management(sql: DatabaseSync, legacy = false) {
     !sql.prepare("SELECT 1 FROM sqlite_schema WHERE name='management'").get()
   )
     return;
-  check(current && sql.prepare("SELECT 1 FROM resident WHERE format=?").get(format));
+  const expected =
+    legacy && current && sql.prepare("SELECT 1 FROM resident WHERE format='attach-v1'").get()
+      ? "attach-v1"
+      : format;
+  check(current && sql.prepare("SELECT 1 FROM resident WHERE format=?").get(expected));
+  if (expected === format)
+    check(
+      sql
+        .prepare(
+          "SELECT 1 FROM pragma_table_info('transitions') WHERE name='utc' AND type='INTEGER'",
+        )
+        .get(),
+    );
   if (sql.prepare("SELECT 1 FROM sqlite_schema WHERE name='originals'").get())
-    check(marker?.fingerprint === hash(format));
+    check(marker?.fingerprint === hash(expected));
   const row = sql.prepare("SELECT * FROM management WHERE singleton=1").get();
   check(
     row &&
@@ -244,13 +272,9 @@ export function residentState(db: Ledger, c: Config, control: Control, init = fa
     const row = sql
       .prepare("SELECT * FROM resident WHERE epoch=? AND owner=? AND stopped=?")
       .get(epoch, process.pid, Number(stopped));
-    check(
-      row &&
-        row.child === ownedChild &&
-        control.allowed() === !stopped &&
-        db.now() >= Number(row.last) &&
-        db.now() < until,
-    );
+    if (!row || row.child !== ownedChild || control.allowed() !== !stopped)
+      throw new OwnershipFailure("denied");
+    check(db.now() >= Number(row.last) && db.now() < until);
     return row;
   }
   const own = () => owner(false);
@@ -258,7 +282,7 @@ export function residentState(db: Ledger, c: Config, control: Control, init = fa
     if (draining && control.resources) verifyOriginal(sql, control.resources, "operation.json");
     return owner(draining, c.end);
   }
-  function stop(drain = false) {
+  function stop(drain = false, evidence?: () => void) {
     try {
       if (control.resources) verifyOriginal(sql, control.resources, "operation.json");
       control.disable();
@@ -274,6 +298,16 @@ export function residentState(db: Ledger, c: Config, control: Control, init = fa
         }
         check(sql.prepare("UPDATE resident SET stopped=1 WHERE epoch=?").run(epoch).changes === 1);
         isolateStopped(sql);
+        if (evidence) {
+          sql.exec("SAVEPOINT evidence");
+          try {
+            evidence();
+          } catch {
+            sql.exec("ROLLBACK TO evidence");
+            unavailable();
+          }
+          sql.exec("RELEASE evidence");
+        }
       });
     } catch (error) {
       // Even when revocation fails, never permit a clean idle restart.
@@ -293,6 +327,15 @@ export function residentState(db: Ledger, c: Config, control: Control, init = fa
     sql
       .prepare("UPDATE resident SET attempts=attempts+1,attempted=?,last=? WHERE epoch=?")
       .run(now, now, epoch);
+  }
+  function retryable() {
+    const row = own();
+    check(row.child === null && safeIdle());
+    if (Number(row.attempts) >= 3) {
+      stop();
+      return false;
+    }
+    return true;
   }
   function child(pid: number | null) {
     const changed = sql
@@ -358,7 +401,18 @@ export function residentState(db: Ledger, c: Config, control: Control, init = fa
         .get()
     );
   }
-  return { acquire, own, monitorOwner, stop, attempt, child, begin, lookup, idle: safeIdle };
+  return {
+    acquire,
+    own,
+    monitorOwner,
+    stop,
+    attempt,
+    retryable,
+    child,
+    begin,
+    lookup,
+    idle: safeIdle,
+  };
 }
 type Child = {
   pid: number;
@@ -373,6 +427,7 @@ export function supervise(
   launch: (record: RecordEvent) => Promise<Child>,
   record: RecordEvent = () => {},
   mono = now,
+  interrupt?: (cause: "child" | "stale" | "unknown" | "owner") => boolean,
 ) {
   let child: Child | undefined,
     ready = false,
@@ -426,6 +481,7 @@ export function supervise(
       now() < Math.min(startTime + 60000, until)
     );
   }
+  let temporary = false;
   let due: number | undefined;
   function tick() {
     const at = mono();
@@ -469,6 +525,7 @@ export function supervise(
       if (stopped) return;
       state.monitorOwner();
       if (status === "200" && current.alive() && (ready || starting())) {
+        if (ready && !fresh() && interrupt?.("stale")) return await closeAll();
         if (attaching?.started && !fresh()) invalidate();
         if (!attaching?.lost) {
           ready = true;
@@ -480,6 +537,7 @@ export function supervise(
       const idle = state.idle();
       record("closure", status === "child_exit" ? "exit" : "probe");
       record("idle", idle);
+      if (interrupt?.(status === "child_exit" ? "child" : "stale")) return await closeAll();
       if (attaching) {
         if (idle && (status === "timeout" || status === "connect_error") && current.alive()) {
           attaching.lost = true;
@@ -487,14 +545,18 @@ export function supervise(
           return;
         }
         attaching.fail();
+      } else if (idle && current.alive() && (status === "timeout" || status === "connect_error")) {
+        temporary = true;
       } else if (!idle) {
         record("stop", "supervisor");
         state.stop();
       }
       await closeAll();
-    } catch {
+    } catch (error) {
       if (!stopped) {
         record("closure", "unknown");
+        if (interrupt?.(error instanceof OwnershipFailure ? "owner" : "unknown"))
+          return await closeAll();
         if (attaching) attaching.fail();
         else state.stop();
       }
@@ -517,6 +579,7 @@ export function supervise(
     starting,
     ready: (until = Infinity) => !!child && child.alive() && fresh() && now() < until,
     closed: () => stopped,
+    temporary: () => temporary,
   };
 }
 
@@ -543,6 +606,7 @@ export function openResident(
   alive: Alive,
   now: () => number,
   init: boolean,
+  serving = false,
 ) {
   const { config: c, raw } = trial;
   check(c.profile === "daily" && files.identity);
@@ -601,7 +665,18 @@ export function openResident(
     (sql) => {
       const owner = verifyOwner(sql, raw, alive, (name) => initial.get(name));
       control.approval?.current(dirname(resolve(path)), sql);
-      verifyResident(sql, c, control, now(), alive, trial.seal);
+      const row = verifyResident(sql, c, control, now(), alive, trial.seal);
+      check(
+        Number.isSafeInteger(row.attempts) &&
+          Number(row.attempts) >= 0 &&
+          Number(row.attempts) <= 3 &&
+          (row.attempts === 0
+            ? row.attempted === null
+            : Number.isSafeInteger(row.attempted) && Number(row.attempted) <= now()),
+      );
+      const delay = Number(row.attempted) + 60000 - now();
+      if (serving && row.attempted !== null && Number(row.attempts) < 3 && delay > 0)
+        throw new RetryAfter(delay);
       for (const name of ["receiver", "forwarder", "bot", "seal", "attach.json"])
         verifyOriginal(sql, identity, name);
       if (control.resources)

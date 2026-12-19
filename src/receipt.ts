@@ -32,7 +32,7 @@ export function disconnected(request: Request) {
 }
 
 type Reason = "denied" | "unavailable" | "ok";
-export function receiptJournal(db: Ledger) {
+export function receiptJournal(db: Ledger, failed?: () => void) {
   ensureTransitions(db);
   const insert = db.sql.prepare(
     "INSERT INTO transitions(operation,kind,stage,reason) VALUES(?,?,?,?)",
@@ -43,21 +43,52 @@ export function receiptJournal(db: Ledger) {
       db.sql.prepare("UPDATE transitions SET operation=seq WHERE seq=?").run(lastInsertRowid);
       return lastInsertRowid;
     });
+    let renewal = false;
+    function note(stage: string, reason: string) {
+      db.sql
+        .prepare(
+          "INSERT INTO transitions(operation,kind,stage,reason,utc) VALUES(?,'renewal',?,?,?)",
+        )
+        .run(operation, stage, reason, db.now());
+    }
     let done = false;
     let kind = "http";
+    function record(stage: string, reason: Reason | null) {
+      try {
+        insert.run(operation, kind, stage, reason);
+      } catch (error) {
+        if (!failed) throw error;
+        failed();
+        if (stage === "checked") throw error;
+      }
+    }
     function finish(stage: "written" | "disconnected") {
       if (done) return;
       done = true;
       pending.delete(request);
-      if (db.sql.isOpen) insert.run(operation, kind, stage, null);
+      if (db.sql.isOpen) {
+        if (renewal && stage === "disconnected")
+          try {
+            note("reply", "disconnected");
+          } catch {
+            unavailable();
+            failed?.();
+          }
+        record(stage, null);
+      }
     }
     const disconnect = () => finish("disconnected");
     pending.set(request, disconnect);
     return {
       disconnect,
+      operation,
+      renewal(stage: string, reason: string) {
+        renewal = true;
+        note(stage, reason);
+      },
       checked(method: string, reason: Reason) {
         kind = method === "get_receipt" || method === "post_message" ? method : "other";
-        if (!done) insert.run(operation, kind, "checked", reason);
+        if (!done) record("checked", reason);
       },
       reply(response: Response) {
         replies.set(response, () => finish("written"));
@@ -69,6 +100,10 @@ export function receiptJournal(db: Ledger) {
 
 export function ensureTransitions(db: Ledger) {
   db.sql.exec(
-    "CREATE TABLE IF NOT EXISTS transitions(seq INTEGER PRIMARY KEY,operation INTEGER,kind TEXT,stage TEXT,reason TEXT)",
+    "CREATE TABLE IF NOT EXISTS transitions(seq INTEGER PRIMARY KEY,operation INTEGER,kind TEXT,stage TEXT,reason TEXT,utc INTEGER)",
   );
+}
+
+export function unavailable() {
+  process.stderr.write("renewal_record_unavailable\n");
 }
