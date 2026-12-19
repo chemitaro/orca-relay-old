@@ -23,6 +23,7 @@ sources: [
 	"2026-12-18、tunnel-client v0.0.23 の [ログ形式](https://github.com/openai/tunnel-client/blob/v0.0.23/docs/configuration.md)、[JSON 出力](https://github.com/openai/tunnel-client/blob/v0.0.23/pkg/log/logger.go) と [poll の分類](https://github.com/openai/tunnel-client/blob/v0.0.23/pkg/controlplane/internal/poller.go#L181-L201) を照合。制御面の再試行と親の ready 判定は独立に扱う。"
 	"2026-12-19、OpenAI [作成・同一性](https://developers.openai.com/plugins/build/mcp-events#create-a-subscription)、[検証](https://developers.openai.com/plugins/build/mcp-events#verify-the-callback)、[更新](https://developers.openai.com/plugins/build/mcp-events#refresh-a-subscription) を照合。同一性が一致すれば既存購読を更新する。権限喪失時は配送を止める。専用 Tunnel への限定、一購読、全停止の一覧と検査期限は本中継の制約。"
 	"2026-12-19、Apple [launchd.plist(5)](https://github.com/apple-oss-distributions/launchd/blob/main/man/launchd.plist.5) の RunAtLoad、KeepAlive、SuccessfulExit、ThrottleInterval、StartInterval を照合。複数条件は OR、定期起動は独立。頻度の抑制だけでは試行回数も正確な時刻も保証されない。"
+	"2026-12-19、上記と同じ [Orca v1.4.313](https://codeload.github.com/stablyai/orca/tar.gz/refs/tags/v1.4.313) の src/cli/specs/core.ts、runtime/commands/cli-lifecycle-handlers.ts:211–224、runtime/status/status.ts:23–69,118–163、runtime/profile/metadata.ts:38–55、output/command-result-output.ts を再照合。ローカルの status --json は到達不能でも正常応答を返せる。"
 ]
 design: {
 	"D-01": {
@@ -31,7 +32,7 @@ design: {
 		text: """
 			新版 b の trial.json は profile=trial または daily、contract=1 を必須にし version の一致を廃止。src/trial.example.json は無効の例。6ffcf56 の版は診断用の履歴だけ。--preflight は現在どおりローカルの設定・時刻・資格・台帳の検査だけ。新設 --check-b はその検査と次の読取だけを行う。--enable-b（試験）と --serve-b（普段）は保存済み結果を信用せず、業務台帳作成・業務 listen・client 起動前に同じ検査を行う。復帰時は新規性を D-06 の既存検証に替える。旧 b は --inspect で旧形式の所有と原文ハッシュを維持し、旧 --enable と混ぜない。
 			承認済みローカル実行ファイルの絶対パス・実体とハッシュを固定。shell 無効、外部環境継承なし、標準入力閉、呼出ごと10秒・出力各64KiB以内。ローカル選択だけ。終了非0、欠落、壊れた文字列、重複 JSON キー、複数応答、不明な形、別の runtime は拒否。生の出力は捨て、検査名と理由分類だけ返す。
-			automations show / run / runs、agent read、bot chats の各 --help で正確な command path、位置引数と使用する --id、--limit、--bot、--json の組合せをコマンド別に Usage で確認。run は --help のみで対象を渡さない。実際に読むのは全て --json の次の四つ。共通に id が文字列、ok=true、_meta.runtimeId が登録値、result が object。
+			automations show / run / runs、agent read、bot chats の各 --help で正確な command path、位置引数と使用する --id、--limit、--bot、--json の組合せをコマンド別に Usage で確認。run は --help のみで対象を渡さない。共通の機能検査で読むのは全て --json の次の四つ。--serve-b の起動時だけはこの前に D-06 のローカル状態検査を加える。共通に id が文字列、ok=true、_meta.runtimeId が登録値、result が object。
 			1. automations show <完全UUID> は D-02。2. automations runs --id <完全UUID> --limit 1 は runs が配列、nextCursor は null か文字列。あれば登録先の run の id、automationId、trigger、status、sessionKind、chatSessionId、error、outputSnapshot の型を検査し、稼働中の他 run を許さない。3. bot chats --bot <固定 Bot ID> は bot が登録名、chats の当該 id が一意、home=false、closed=false。選択時の内部一覧取得と各会話の抜粋を含め、読取対象全体の許可と専有を要する。4. agent read orca_session_id:<固定先> --limit 3 は orcaSessionId（裸の値）、kind と source が chat、agent が登録した提供者、entries 配列、limited 真偽。空履歴は許し、存在する行の種別と必要な欄を検査。許可された会話履歴だけを扱える専有構成でのみ実施する。CLI の診断に一覧の本文を出さない。
 			run を試し打ちして将来の応答を保証することはできない。公開コードの result.run とその id の別名 runId を合成契約にし、空履歴は行未観測と表示。書込専用応答と未観測の行は実際の初回から毎回 D-04 で検査する。非互換を見つけた後に次の作用を起こさない。CLI のコマンドが欠ける場合や読取形式が変わった場合に版番号だけで通す例外なし。
 			"""
@@ -122,7 +123,11 @@ design: {
 			外部作用の前に予約と処理中を永続化。明示操作による停止印・drain・receipt_only、鍵切れ、時計逆行、壊れた台帳、未完了案件、表示待ち、未送信・送信中・held、途中の購読検証を見つけたら自動再送・再開なし。結果不明を隔離し、最後の証拠を照合して統括へ返す。整合する待機中だけ起動し、保存した同一登録の active 行を復号・認証し、宛先を再設定、期限・版・life を再確認。専用 client 復帰と再発見を確認し、同じ購読が有効なら新しい attach 検査後に自動復帰。発見が来なければ担当がツールを更新。失効時は業務を閉じたまま旧監視解除と残件なしを確認し、担当が承認範囲で新しい context・世代で購読し直す。未購読なら発見から進める。未消費の arm、nonce、authorize は引き継がない。
 			時計は実行中は壁時計と単調時計による経過の大きい方。再起動時は保存済み最大値未満を拒否。Orca 未起動・client 一時不通だけは待機中に60秒以上離して連続3回まで自動復帰を試す。回数は試行前に永続化し、業務可に戻るまで消さない。上限後は停止印。stop・drain・撤回は先に永続的に再開禁止とし、保存不能でも口を閉じ、担当が登録を解除。運転許可と停止印は DB とは別の所有者限定の制御記録に原子的に同期し、不明・不一致は停止。手動停止処理はまず起動許可を撤去し、書込不能なら監督を停止待ちに保ち、登録解除を最優先する。通常のログアウトやプロセス消失は手動 stop と区別し、前記の安全な待機以外は隔離する。明示停止の解除は担当が再承認・照合後に新しい世代を準備したときだけ。
 			【常駐の終了】src/main.ts の --serve-b 専用に起動前の拒否から serve・tick・終了処理までの結果を一つにまとめる。終了0は再試行不要を表す。停止済み、停止確定、drain、明示終了、恒久拒否、競合・所有不明、分類不能、後始末・保存の失敗は0。成功と混同しないよう固定分類 stopped / denied / unknown を外側に示す。他モード（--stop-b・--check-b・--init-b・--admin-b・試験を含む）の終了値と出力は維持する。
-			非0は idle_closed または temporary のみ。前者は下記の待機閉鎖、後者は起動時に確認できた Orca 未起動、または待機中の同じ生存子の一時不通（下記の鮮度切れ・timeout・connect_error）だけ。起動前は起動済みの子を要求しない。いずれも停止なし、許可・所有・期限・台帳・残枠の整合、残件なし、起動した口・子の終了と後始末を確認し、他の異常がないこと。Orca 未起動は読取検査の専用の判定で裏付けられる場合だけ。src/automation.ts の localCli が現在まとめて返す unknown、単なる CLI 非0・時間切れ・壊れた出力、例外文からは推定せず、判別不能なら0。停止・不明が常に優先。
+			非0は idle_closed または temporary のみ。前者は下記の待機閉鎖、後者は起動時に確認できた Orca 未起動、または待機中の同じ生存子の一時不通（下記の鮮度切れ・timeout・connect_error）だけ。起動前は起動済みの子を要求しない。いずれも停止なし、許可・所有・期限・台帳・残枠の整合、残件なし、起動した口・子の終了と後始末を確認し、他の異常がないこと。停止・不明が常に優先。
+			【起動時の Orca 判定】試行予約後、口・子の起動前に、D-01 の実体・環境・時間・出力量・構文の制約で status --help の Usage と status --json を検査する。起動時の Orca 未起動とは、後者が終了0で次の一応答と完全一致する状態をいう（JSON の順序・空白を除く）。
+			{"id":"local-status","ok":true,"result":{"target":{"kind":"local"},"app":{"running":false,"pid":null},"runtime":{"state":"not_running","reachable":false,"runtimeId":null},"graph":{"state":"not_running"}},"_meta":{"runtimeId":"none"}}
+			メタデータを解釈できない場合も同じ形になり得る。OS 上の不在の証明や権限確認には使わず、上記 temporary の条件下で次の起動時の再検査だけを許す。今回の先の読取・開口・子の起動・業務はゼロ。Orca 自体を起動しない。
+			先へ進むのは終了0、同じ id・ok・target、app.running=true と正の整数 pid、runtime.reachable=true、runtime と graph の state が共に ready、runtime.runtimeId と _meta.runtimeId が共に登録値のときだけ。通常の付加情報は捨て、D-01 の全検査を必ず行う。別 runtime、stale_bootstrap、再起動中、権限拒否、CLI 非0、時間切れ、不正形式、src/automation.ts の localCli の unknown 等は再試行せず0。後続検査の失敗を未起動に読み替えず、例外文で判定しない。
 			再ログインの一度の起動や異常終了後の起動でも毎回、上記の復帰条件を検査。停止印なら子・業務ゼロで0。台帳に前回の試行時刻と連続回数を試行前に記録する。許された再試行が早着した場合は子も外部検査も始めず、残り時間を待って全条件を再検査する。待機中も停止・期限を優先し、停止操作を妨げない。3回目も復帰できなければ次の試行前に停止印を確定し0。中断で既に3回なら同じく拒否・停止。業務可の確定時だけ回数を戻す。launchd 自体の呼出回数と台帳の試行回数を区別する。
 			【attach と監督の競合】tick は毎秒、同じ子の probe は同時に一件。ローカル /readyz の上限1500ms、同じ子が生存し全条件が有効な200の成功時刻だけを更新する。鮮度は上記の実効時計で経過が非負かつ5000ms未満。監督の閉鎖、所有・子の交代、期限切れの後の応答を捨てる。初回 ready 前の60秒の扱いは AC21 のまま。
 			D-05②で有効な ready を確認した後は成功の空白が5000ms以上になった場合（次の成功で時刻を更新する直前も検査）、または probe が失敗した時点で業務を閉じ、その処理の失効を保持する。②の合流中の probe 失敗でも即時に同じ遮断と以下の判定を行う。遅い200や後続 tick で救済しない。不通の間に業務を通す猶予や連続失敗待ちは設けない。監督と attach は一つの閉鎖判定を共有し、①の確保前・④の確定後の通常の待機判定と混ぜない。
@@ -154,7 +159,7 @@ design: {
 			準備は start 前に済ませる。以前の測定外へ作業を隠さないよう、最初の実操作を P として別に記時し、費用・起動・三時間・承認期間には全て含める。事前に作れる資源とプラグイン入口（左のプラグインから右上の追加）、専用会話、ツールの切離し、check、無効 Automation を準備する。接続が必要な発見・最終確認は起動後。再利用時も接続後の App 一覧からツールを照合し、発見がなければ一度だけツールを更新して再確認。実際の表示が違えば推測で押さない。普段用は試験資源を自動昇格させず同じ検査を別の登録で行う。
 			S-18 での普段用の起動やり直しは独立の常駐承認（承認5。上記の旧⑤とは別）の範囲だけ。担当が修正版への適用、登録解除済み・親子不在、現登録の許可あり・停止印なし、残件なし、期限・累計・試行間隔と残枠を再照合。設定や台帳の作り直し、試験の枠の流用は禁止。起動中は status の ready・business は偽、reason は client。/readyz は認証要求や時間切れでも200になり得るため、担当は通常の ready 本文と polling、監督の ready を突合してから発見に進む。
 			今回の停止印のある登録には上のやり直しを適用しない。手順書の普段用には D-06 の結果不明時の照会と観測の扱いを反映する。初回 attach は一度。応答不明なら同じ照合値で status だけを照会し、pending は処理期限まで待つ。succeeded でも現在が同じ登録、active・有効購読・ready・attached・business の全てを満たす場合だけ利用可。idle_closed は既存の復帰を別に確認。過去の成功と現時点の可否を混ぜず、照会不能や確定できない場合は再送せず D-09 へ。他の管理指示も不明なら status に含む累計や既存の照合手段で確かめ、根拠不足なら操作を進めず停止・保全する。usage の更新を照会に使わない。
-			購読補足後の手順書には、承認範囲の新世代で自然な更新の到来、旧期限通過後と後続要求時の業務可否、通常停止後も登録を残した複数の旧周期での起動回数不変を照合する欄を設ける。更新が来ない場合や証拠不足は未確認。手動の再購読・再 attach・再送で補わず、D-09 の停止と撤収を分ける。
+			購読補足後は D-06 の status 読取を含めて再起動の承認範囲を確認する。手順書には、承認範囲の新世代で自然な更新の到来、旧期限通過後と後続要求時の業務可否、通常停止後も登録を残した複数の旧周期での起動回数不変を照合する欄を設ける。更新が来ない場合や証拠不足は未確認。手動の再購読・再 attach・再送で補わず、D-09 の停止と撤収を分ける。
 			"""
 	}
 	"D-08": {
