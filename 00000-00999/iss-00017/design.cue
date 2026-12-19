@@ -11,6 +11,7 @@ method: """
 	2026-12-18 仕様担当が method-selection により sdd。要件前には既存の起動・取得の実測と時刻照合の分岐、方式選択前には明示会話への起動と同じ run の出力が読めるか、計画前には会話の履歴と発言を照合できるか、停止済み台帳を再利用せず待機から戻れるかを調べた。以下の公開実装に独立の読取口があり、合成の時系列と不一致で判定できる。競合する方式の性能比較や隔離試作を要しない。実環境の許可・表示・所要は当日の検査と受入の対象。契約に必要な観測が実装時に否定されたら方式を固定し直さず、依存手順を止めて仕様担当へ返す。
 	補足も sdd。診断の合成12例で時系列を分離でき、管理ソケット・時計・子・CLI・listen を模擬して観測できる。現地の不通原因を仮定せず、復帰を許す証拠を限定する。
 	2026-12-19 の補足も sdd。41b4dc7 の src/direct.ts は受け手口があれば同一性の判定前に detach し、更新の例外で停止する。診断の合成14例では期限前の更新が成功しても後続の入力差だけで停止し得た。実際の後続要求を不正とも再送とも断定しない。原本、現行の検査と仮想時計・模擬先で受理境界、旧版の失効と再起動の有無を判定できる。
+	台帳の補足も sdd。4fc6e72 の全 INSERT と一意制約、各入口からの到達性、合成試験（test/direct.test.ts:3042–3052,3076–3140）を照合。手動予約だけは同じ入力が主キー違反まで進み、健全な登録を止める。既存の模擬境界と SQLite で区別を検証できる。
 	"""
 sources: [
 	"以下は 2026-12-18 に照合。orca --version は 1.4.313。依頼の前提 1.4.311 に代え [Orca v1.4.313](https://codeload.github.com/stablyai/orca/tar.gz/refs/tags/v1.4.313) の公開ソースを読んだ。取得物 SHA-256 c1b031e48aef1a1bf83fee02a121719bfce6e9682d4c2675f2314156e6613d6d。以下はその src/ 配下。実物の会話や実行結果の読取なし。",
@@ -230,6 +231,29 @@ design: {
 
 			src/mcp.ts では認証・受付・入力検査を通った当該 Dot の get_receipt のツール拒否に限り、isError=true と content[0].text 内の JSON の code=denied を保ち、hint に固定一行「get_receipt は自分の投稿の控えにだけ使えます。受け取った依頼は get_message で確かめてください。」を加える。未知のキーも同じ応答。入力値、本文、識別子、例外、対象の有無や権限の内訳を返さない。案内は操作許可を与えない。receipt_only は自分の控えの照会だけで業務再開・取得不可と説明する。HTTP・入力エラー、unavailable、id_conflict、他ツール、旧経路、受け手口、入力形式・件数・権限・停止判定は変えない。
 			T-16 は独立の失効や時計進行がない条件で拒否前後の状態を比較する。既存の匿名の通信記録（transitions の受領・検査・書出し等）だけは残し、業務や購読の遷移を追加しない。安全条件の変化による停止は常に優先する。
+			"""
+	}
+	"D-13": {
+		title: "普段用の入力重複と運転台帳の異常を分ける（AC4・5・9・10・17・19・24・25）"
+		satisfies: ["R-02","R-03","R-05","R-08","R-09","F-02","F-03"]
+		text: """
+			D-05・06・08 の共通判定。以下は 4fc6e72 の src/ 内の行番号。daily の運転中、Dot（direct.ts:1141–1149、service.ts:63–95）、Orca 受け手口（direct.ts:368–415）、管理（同:1346–1360,1407–1408）、購読・通知と後続配送を対象にする。試験用・旧経路の外部契約は維持する。
+
+			【予期する重複の全件】既存の権限・期限・所有・時計・枠の検査を保つ。各書込と同じ BEGIN IMMEDIATE（入れ子は保存点、ledger.ts:89–99）で対象行を読み、次の条件が成立したときだけ後発の書込を拒む。既存の再照会は許された結果だけを返す。別取引の先読みや、制約例外を捕まえてからの推定は禁止。
+			① Orca の同一意図。permissions.intent 主キー（sender.ts:89–96,139–150,159）。同じ登録・会話・起点・種別・本文、特に同じ未回答 Q への同文補足を別キーで送った場合。register で消費済み（used=1、data は NULL）の一行とその key に対応する元の Orca 投稿の登録、親、種別、本文、案件を照合する。新しい投稿・仕事・通知を含め取引全体を戻して拒否。別の Q や前件完了で変わった起点は区別する（D-03）。
+			② 管理の reserve manual。reservations.id 主キー（direct.ts:1356–1360、limits.ts:21–27,74–95）。manual- と入力 id を連結したキーを加算前に照合。同じ manual 行なら拒否し、予約・launches・retries を増減せず action を呼ばない。既存行の時刻が登録開始から現在までの整数で、当該承認の累計が初期値と challenge 以外の予約件数の和以上（resident.ts:210–214）であること。内部発番も同じ名前空間なので、後発が手動入力で、既存が正規の内部予約（32文字の base64url、既知の種別、同じ時刻・累計条件、run は対応する仕事あり）と確認できる衝突も入力を拒否。逆に内部発番側の衝突は異常。更新の checking 中も重複だけで先行更新を中止しない。上限到達や失効は独立に止める。
+			③ 既存の投稿キー。messages の UNIQUE(tenant,producer,key)（ledger.ts:74,346–383,522–526）。明示入力の同一キーは登録・送信側・キーと保存した投稿の整合を確かめ、意図違いは id_conflict、同一意図は有効な元の控えだけ。Orca の send は再投稿を拒み receipt で照合（sender.ts:150）。daily の permissions.key UNIQUE への再入力もここで判定済み。対応する投稿のない消費済み許可、未消費行の残留（部分一意 unused）、内部で新規発番したキーの衝突は異常。
+			④ 同一案件の再操作。tasks の未完了 context 一意（open_task）、answers.parent 主キー（ledger.ts:76–78,389–398,421–423,513–520、case.ts:106–135、sender.ts:42–68）。処理中の二件目と回答済みの親への別回答は書込前に拒否。先行の未完了案件、質問・回答の対応を取引内でも確認。modes.task 主キーは同じ方式だけ再利用し切替を拒否。未消費の初回参照の再取得、claim 再照会、消費済み参照の同一投稿は D-11 の範囲だけ再提示し、異なる投稿は id_conflict（references.ts:26–28,54–58,89–96,113–147,178–213,221–222）。同じ参照を新規発行・再消費しない。
+
+			【その他の書込】上記の拒否・再提示を経て実際に起きた制約違反は全て異常。次の内部重複排除・更新は入力拒否の例外を増やさない。
+			・messages.id と (room,seq)、tasks.id、answers.answer、jobs.id（ledger.ts:74–80,465–478,513–526）、positions.token（同:251–252）、refs.hash と (task,n)（references.ts:42–51,221）は内部発番・採番。消費済み n=0 に対し claim が消え、元依頼を再取得して再発行が衝突するのは不整合。fetch も戻す。
+			・subscriptions.id は同一購読を検査して取引内で入替（webhook.ts:322–341,423）。正常な更新は D-05 の成功。events.id は新規投稿、attempts(id,n) は新しい試行（同:156–175,527、event.ts:15–32）。reservations の run は仕事、post・retry・challenge は毎回の内部発番（direct.ts:235–255,344、display.ts:97–104、webhook.ts:296–299,363–371、ledger.ts:44）。いずれも衝突は異常。effects.key・id・admission と displays.id・run・number・未表示一件の部分一意 one_display（display.ts:78–130,184–193,310–312）は作用・受理・表示の証拠であり、同じ run の再割当も異常。
+			・warnings(kind,deadline,lead) と notices(id,kind,due) は同じ警告を一件に保つ（limits.ts:24,123–133、monitor.ts:2–12,86–89）。modes を含め既存キーの一致だけを取引内で確かめ、包括的な OR IGNORE や REPLACE で他の失敗を隠さない。transitions.seq は内部連番（receipt.ts:37–58,103、direct.ts:215–219）。evidence と charges は一意制約なし（ledger.ts:79,226、limits.ts:22,112）。いずれも必須記録の失敗は異常。
+			・運転開始前の usage.approval、originals.name、management・resident の singleton と owner（キーなし）は初期化・復帰用（limits.ts:19–27、drain.ts:35–44,90–94、resident.ts:238–247,648,702）。復帰時の所定の副ファイル更新を除き衝突時は開かない。observations.seq は独立診断（resident.ts:243、observe.ts:49–72）。診断だけの欠測は D-06 のまま。
+			・経路外も区別する。event.ts:112–161 の webhook 受信見本は inbox(subscription,event) と pending(subscription,id) の重複を追加せず、scans.subscription はカーソル更新（webhook.ts:527、test/event.test.ts:35,73）。本番 b は deliver のみ（direct.ts:9,444）。ledger.ts:80,101–105 の sender.key 用 save に b からの呼出しなし。trial の authorize は permissions の意図・キー・未消費一件の重複を拒否し、tasks.context は全件一意（direct.ts:1348–1350、sender.ts:97–102,159、ledger.ts:76）。旧 control、attachment、予約・使用量、formal・effects、trial・budget は別経路（case.ts:4,87、automation.ts:114–115、p0.ts:108,352–356、budget.ts:15–17,96、orca.ts:73–75,114–127、runtime.ts:173–192、main.ts:200,546–566）。
+
+			【異常時】同じ主キー・一意制約でも入力の再提示と内部状態の破綻があり、code・errcode だけではどの操作の何が既存行と一致するか分からない。列挙外・将来追加分を含む全制約違反、照合対象の矛盾、入出力・破損・必須記録・確定や巻戻しの失敗は異常。入力拒否と重なれば異常を優先。無関係な全表走査は不要。D-10 の読取だけの一時競合は維持する。
+			書込地点で異常を区別し、例外の変換や非同期処理を越えて停止へ渡す（direct.ts:311–334,437–459,620–634、event.ts:62–75）。未確定分を戻し、後続の取得・送信・run・再試行を即遮断。既に開始した作用を未送信と推定しない。D-06・09 に従い許可撤去、停止印、購読 off、queued・sending を held、両口と子の閉鎖。待機閉鎖や照会専用に落とさない（resident.ts:217–220,285–315）。transitions に kind=phase、stage=stop、reason=storage を記録し、更新自体の障害は D-06 の該当段の storage も残す。別要求へ誤帰属させず先行初因を保持。保存不能でも停止・隔離を試み、閉鎖を妨げず、親の標準エラーには固定の renewal_record_unavailable で欠測を示す。永続化できなかった停止印・隔離・記録は未確認として保全。例外文・キー・本文を出さない。
 			"""
 	}
 }
