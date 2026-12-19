@@ -89,6 +89,7 @@ export function sender(
   function register(data: ReturnType<typeof resolve>) {
     const { kind, text, client_msg_id } = data.post;
     const hash = digest([db.current(), m.chat, data.anchor, kind, text]);
+    check(!sql.prepare("SELECT 1 FROM permissions WHERE intent=?").get(hash));
     sql
       .prepare("INSERT INTO permissions VALUES(?,?,?,0)")
       .run(hash, client_msg_id, JSON.stringify(data));

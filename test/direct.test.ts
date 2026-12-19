@@ -431,7 +431,11 @@ function conversation(env: ReturnType<typeof setup>) {
     assert.equal(runs, count + 1);
     return saved;
   }
-  return { tool, send, display, runs: () => runs, receiver };
+  function queueSupplement(text: string, key: string) {
+    instruction = "Dot 補足\n" + text;
+    return receiver("send", key);
+  }
+  return { tool, send, display, runs: () => runs, receiver, queueSupplement };
 }
 // T-16: only anonymous transport records may change on a rejected lookup.
 async function rejectedReceipts(
@@ -759,6 +763,7 @@ async function dailyRoundTrip(
     env: ReturnType<typeof setup>,
     app: App,
     chat: ReturnType<typeof conversation>,
+    allowed: () => boolean,
   ) => Promise<void>,
 ) {
   const deadline = now + 6600000;
@@ -896,7 +901,7 @@ async function dailyRoundTrip(
   assert.equal(((await app.admin("status")) as { launches: number }).launches, 1);
   await assert.rejects(app.admin("authorize", {}));
   const chat = conversation({ ...env, b: daily });
-  if (exercise) return exercise(env, app, chat);
+  if (exercise) return exercise(env, app, chat, daily.control.allowed);
   const request = await chat.send(app, "Dot 依頼", "計算", "daily", true);
   const claim = await chat.tool("claim_task", { request_ref: request.reply_via.request_ref });
   const expires = b.now() + 1800000;
@@ -3066,7 +3071,7 @@ test("FQG failed daily display failure record stops receiver", (t) =>
   }));
 
 test("FQG duplicate supplement is rejected without stopping daily business", (t) =>
-  dailyRoundTrip(t, false, false, "", undefined, false, async (_env, app, chat) => {
+  dailyRoundTrip(t, false, false, "", undefined, false, async ({ calls }, app, chat, allowed) => {
     const request = await chat.send(app, "Dot 依頼", "確認", "ask", true);
     const claim = await chat.tool("claim_task", { request_ref: request.reply_via.request_ref });
     const start = await chat.display(app, {
@@ -3080,8 +3085,55 @@ test("FQG duplicate supplement is rejected without stopping daily business", (t)
       text: "質問",
     });
     await chat.send(app, "Dot 補足", "補足", "note", true);
-    await assert.rejects(chat.receiver("send", "duplicate"));
+    const before = calls.length;
+    await assert.rejects(chat.queueSupplement("補足", "duplicate"));
+    assert.equal(allowed(), true);
+    await app.tick();
+    assert.equal(calls.length, before);
     assert.partialDeepStrictEqual(await app.admin("status"), { ready: true });
     const answer = await chat.send(app, "Dot 回答", "回答", "answer", true);
     assert.equal(answer.in_reply_to, question.message_id);
   }));
+
+test("FQG missing claim stops daily delivery on reference reissue", (t) =>
+  dailyRoundTrip(
+    t,
+    false,
+    false,
+    "",
+    undefined,
+    false,
+    async ({ b, calls, dot }, app, chat, allowed) => {
+      const request = await chat.send(app, "Dot 依頼", "確認", "ask", true);
+      const claim = await chat.tool("claim_task", { request_ref: request.reply_via.request_ref });
+      const start = await chat.display(app, {
+        request_ref: claim.request_ref,
+        kind: "progress",
+        text: "受領",
+      });
+      await chat.display(app, {
+        request_ref: start.request_ref,
+        kind: "question",
+        text: "質問",
+      });
+      const note = await chat.queueSupplement("補足", "note");
+      using sql = new DatabaseSync(b.file);
+      const job = sql.prepare("SELECT state FROM jobs WHERE id=?");
+      assert.equal(job.get(note.message_id)?.state, "queued");
+      const before = calls.length;
+      assert.equal(
+        sql.prepare("UPDATE tasks SET claim=NULL WHERE claim IS NOT NULL").run().changes,
+        1,
+      );
+      const output = await dot(
+        "tools/call",
+        { name: "get_message", arguments: { message_id: request.message_id } },
+        0,
+      );
+      assert.equal(allowed(), false);
+      assert.equal(job.get(note.message_id)?.state, "held");
+      assert.deepEqual(output, [503, 0]);
+      await app.tick();
+      assert.equal(calls.length, before);
+    },
+  ));
