@@ -3064,3 +3064,24 @@ test("FQG failed daily display failure record stops receiver", (t) =>
     assert.equal(ports.size, 0);
     assert.equal(sql.prepare("SELECT stopped FROM resident").get()?.stopped, 1);
   }));
+
+test("FQG duplicate supplement is rejected without stopping daily business", (t) =>
+  dailyRoundTrip(t, false, false, "", undefined, false, async (_env, app, chat) => {
+    const request = await chat.send(app, "Dot 依頼", "確認", "ask", true);
+    const claim = await chat.tool("claim_task", { request_ref: request.reply_via.request_ref });
+    const start = await chat.display(app, {
+      request_ref: claim.request_ref,
+      kind: "progress",
+      text: "受領",
+    });
+    const question = await chat.display(app, {
+      request_ref: start.request_ref,
+      kind: "question",
+      text: "質問",
+    });
+    await chat.send(app, "Dot 補足", "補足", "note", true);
+    await assert.rejects(chat.receiver("send", "duplicate"));
+    assert.partialDeepStrictEqual(await app.admin("status"), { ready: true });
+    const answer = await chat.send(app, "Dot 回答", "回答", "answer", true);
+    assert.equal(answer.in_reply_to, question.message_id);
+  }));

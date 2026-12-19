@@ -309,8 +309,19 @@ export async function startDirect(mode: string, b: Boundary) {
       () => active() && h.row()?.life,
     );
     function ledgerFailure(error: unknown) {
+      if (
+        !daily ||
+        !(error instanceof Error) ||
+        !("code" in error) ||
+        error.code !== "ERR_SQLITE_ERROR"
+      )
+        return false;
+      if (!("errcode" in error) || typeof error.errcode !== "number") return true;
+      // A trigger abort interrupts a required write even though SQLite reports a constraint.
+      const SQLITE_CONSTRAINT = 19;
+      const SQLITE_CONSTRAINT_TRIGGER = 1811;
       return (
-        daily && error instanceof Error && "code" in error && error.code === "ERR_SQLITE_ERROR"
+        (error.errcode & 255) !== SQLITE_CONSTRAINT || error.errcode === SQLITE_CONSTRAINT_TRIGGER
       );
     }
     async function business<T>(action: (valid: () => void) => T) {
