@@ -42,17 +42,18 @@ function setup(t: TestContext, profile = "trial", patch = {}) {
       handlers.set(port, handler);
       ports.set(port, async (request) => {
         const url = new URL(request.url);
-        return handler(
-          asRequest(
-            {
-              method: request.method,
-              url: url.pathname + url.search,
-              headersDistinct: Object.fromEntries([...request.headers].map(([k, v]) => [k, [v]])),
-            },
-            Buffer.from(await request.arrayBuffer()),
-            port,
-          ),
+        const incoming = asRequest(
+          {
+            method: request.method,
+            url: url.pathname + url.search,
+            headersDistinct: Object.fromEntries([...request.headers].map(([k, v]) => [k, [v]])),
+          },
+          Buffer.from(await request.arrayBuffer()),
+          port,
         );
+        const response = await handler(incoming);
+        if (drop) disconnected(incoming);
+        return response;
       });
       return () => {
         handlers.delete(port);
@@ -98,7 +99,6 @@ function setup(t: TestContext, profile = "trial", patch = {}) {
     }
     if (drop) {
       drop = false;
-      disconnected(req);
       throw Error("lost response");
     }
     assert.ok(mayReply(response));
@@ -2954,3 +2954,113 @@ test("FQG extra concurrent received failure does not blame pending challenge", a
     null,
   );
 });
+
+test("FQG lost renewal reply evidence revokes attached operation", async (t) => {
+  const { b, dot, lose, attach, counts, ports } = await managed(t);
+  await attach();
+  using sql = new DatabaseSync(b.file);
+  sql.exec(
+    "CREATE TRIGGER missing BEFORE INSERT ON transitions WHEN NEW.kind='renewal' AND NEW.reason='disconnected' BEGIN SELECT RAISE(ABORT,'synthetic'); END",
+  );
+  lose();
+  await assert.rejects(
+    dot("events/subscribe", { ...sub(), arguments: { context_ref: sample.context } }),
+    /lost response/,
+  );
+  assert.equal(counts().permit, false);
+  assert.equal(ports.size, 0);
+});
+
+test("FQG missing initial checking row revokes arm before retry", async (t) => {
+  const { b, dot, counts, ports } = await managed(t, undefined, false);
+  using sql = new DatabaseSync(b.file);
+  const args = { ...sub(), arguments: { context_ref: sample.context } };
+  const send = b.network.send;
+  let challenges = 0;
+  b.network.send = async (...a) => {
+    if (++challenges === 1) sql.exec("DELETE FROM subscriptions");
+    return send(...a);
+  };
+  await dot("events/subscribe", args).catch(() => {});
+  assert.equal(counts().permit, false);
+  assert.equal(ports.size, 0);
+  await dot("events/subscribe", {
+    ...args,
+    delivery: { ...args.delivery, url: "https://other.example/" },
+  }).catch(() => {});
+  assert.equal(challenges, 1);
+});
+
+for (const stage of ["written", "disconnected", "checked"])
+  test(`FQG failed daily HTTP journal at ${stage} revokes permission`, async (t) => {
+    const { b, dot, lose, attach, counts, ports } = await managed(t);
+    await attach();
+    using sql = new DatabaseSync(b.file);
+    sql.exec(
+      `CREATE TRIGGER missing BEFORE INSERT ON transitions WHEN NEW.stage='${stage}' BEGIN SELECT RAISE(ABORT,'synthetic'); END`,
+    );
+    if (stage === "disconnected") lose();
+    await dot("tools/call", { name: "get_receipt", arguments: { request_ref: "invalid" } }).catch(
+      () => {},
+    );
+    assert.equal(counts().permit, false);
+    assert.equal(ports.size, 0);
+  });
+
+test("FQG failed daily fetch evidence stops business", (t) =>
+  dailyRoundTrip(t, false, false, "", undefined, false, async ({ b, ports }, app, chat) => {
+    const id = await chat.send(app, "Dot 依頼", "合成の確認", "sample", true, true);
+    using sql = new DatabaseSync(b.file);
+    sql.exec(
+      "CREATE TRIGGER missing BEFORE INSERT ON evidence WHEN NEW.kind='fetch' BEGIN SELECT RAISE(ABORT,'synthetic'); END",
+    );
+    await chat.tool("get_message", id).catch(() => {});
+    assert.equal(ports.size, 0);
+    assert.equal(sql.prepare("SELECT stopped FROM resident").get()?.stopped, 1);
+  }));
+
+for (const initial of [true, false])
+  test(`FQG failed daily subscription write revokes permission initial=${initial}`, async (t) => {
+    const { b, dot, counts, ports } = await managed(t, undefined, !initial);
+    using sql = new DatabaseSync(b.file);
+    sql.exec(
+      `CREATE TRIGGER missing BEFORE ${initial ? "INSERT" : "UPDATE"} ON subscriptions BEGIN SELECT RAISE(ABORT,'synthetic'); END`,
+    );
+    await dot(initial ? "events/subscribe" : "events/unsubscribe", {
+      ...(initial ? sub() : unsub),
+      arguments: { context_ref: sample.context },
+    }).catch(() => {});
+    assert.equal(counts().permit, false);
+    assert.equal(ports.size, 0);
+  });
+
+for (const table of ["reservations", "warnings"])
+  test(`FQG failed daily ${table} write stops management operation`, async (t) => {
+    const { b, app, counts, ports } = await managed(t);
+    using sql = new DatabaseSync(b.file);
+    sql.exec(
+      `CREATE TRIGGER missing BEFORE INSERT ON ${table} BEGIN SELECT RAISE(ABORT,'synthetic'); END`,
+    );
+    await assert.rejects(app.admin("reserve", { kind: "manual", id: "synthetic" }));
+    assert.equal(counts().permit, false);
+    assert.equal(ports.size, 0);
+  });
+
+test("FQG failed daily display failure record stops receiver", (t) =>
+  dailyRoundTrip(t, false, false, "", undefined, false, async ({ b, ports }, app, chat) => {
+    const request = await chat.send(app, "Dot 依頼", "合成の確認", "sample", true);
+    const claim = await chat.tool("claim_task", { request_ref: request.reply_via.request_ref });
+    await chat.tool("post_message", {
+      request_ref: claim.request_ref,
+      kind: "progress",
+      text: "開始",
+    });
+    await app.tick();
+    using sql = new DatabaseSync(b.file);
+    sql.exec(
+      "CREATE TRIGGER missing BEFORE UPDATE ON displays BEGIN SELECT RAISE(ABORT,'synthetic'); END",
+    );
+    await assert.rejects(chat.receiver("receive"));
+    assert.equal(ports.size, 0);
+    assert.equal(sql.prepare("SELECT stopped FROM resident").get()?.stopped, 1);
+  }));

@@ -516,6 +516,7 @@ export class TrialSubscriptions extends Subscriptions {
         e instanceof Error && ["unsafe_destination", "timeout"].includes(e.message)
           ? e.message
           : "challenge_failed",
+        { cause: e },
       );
     }
   }

@@ -32,7 +32,7 @@ export function disconnected(request: Request) {
 }
 
 type Reason = "denied" | "unavailable" | "ok";
-export function receiptJournal(db: Ledger) {
+export function receiptJournal(db: Ledger, failed?: () => void) {
   ensureTransitions(db);
   const insert = db.sql.prepare(
     "INSERT INTO transitions(operation,kind,stage,reason) VALUES(?,?,?,?)",
@@ -53,6 +53,15 @@ export function receiptJournal(db: Ledger) {
     }
     let done = false;
     let kind = "http";
+    function record(stage: string, reason: Reason | null) {
+      try {
+        insert.run(operation, kind, stage, reason);
+      } catch (error) {
+        if (!failed) throw error;
+        failed();
+        if (stage === "checked") throw error;
+      }
+    }
     function finish(stage: "written" | "disconnected") {
       if (done) return;
       done = true;
@@ -63,8 +72,9 @@ export function receiptJournal(db: Ledger) {
             note("reply", "disconnected");
           } catch {
             unavailable();
+            failed?.();
           }
-        insert.run(operation, kind, stage, null);
+        record(stage, null);
       }
     }
     const disconnect = () => finish("disconnected");
@@ -78,7 +88,7 @@ export function receiptJournal(db: Ledger) {
       },
       checked(method: string, reason: Reason) {
         kind = method === "get_receipt" || method === "post_message" ? method : "other";
-        if (!done) insert.run(operation, kind, "checked", reason);
+        if (!done) record("checked", reason);
       },
       reply(response: Response) {
         replies.set(response, () => finish("written"));

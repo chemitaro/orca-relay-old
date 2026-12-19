@@ -197,7 +197,7 @@ export async function startDirect(mode: string, b: Boundary) {
   try {
     const life = lifecycle(db, trial.raw, detach, disconnect, identity, resume);
     if (!resume) life.claimAttachment(identity("attach.json"));
-    const trace = receiptJournal(db);
+    const trace = receiptJournal(db, resume ? () => stop("renewal_failed") : undefined);
     let renewal:
       | {
           trace: ReturnType<typeof trace>;
@@ -308,6 +308,11 @@ export async function startDirect(mode: string, b: Boundary) {
       execute,
       () => active() && h.row()?.life,
     );
+    function ledgerFailure(error: unknown) {
+      return (
+        daily && error instanceof Error && "code" in error && error.code === "ERR_SQLITE_ERROR"
+      );
+    }
     async function business<T>(action: (valid: () => void) => T) {
       // Invalid inputs are ordinary tool errors. A failed target check closes the route.
       let rejected = false;
@@ -319,7 +324,7 @@ export async function startDirect(mode: string, b: Boundary) {
             return await action(valid);
           } catch (e) {
             valid();
-            rejected = true;
+            rejected = !ledgerFailure(e);
             throw e;
           }
         });
@@ -388,7 +393,14 @@ export async function startDirect(mode: string, b: Boundary) {
             );
             return readReceipt(db, "orca", { message_id: messageId });
           }
-          if (op === "receive") return delivery.receive(bind);
+          if (op === "receive") {
+            try {
+              return await delivery.receive(bind);
+            } catch (error) {
+              if (ledgerFailure(error)) stop();
+              throw error;
+            }
+          }
           check(key);
           if (op === "receipt") return readReceipt(db, "orca", { client_msg_id: key });
           check(!delivery.busy());
@@ -583,7 +595,12 @@ export async function startDirect(mode: string, b: Boundary) {
       } catch {
         return stop("subscription_or_deadline");
       }
-      quota.warn(row?.until);
+      try {
+        quota.warn(row?.until);
+      } catch (error) {
+        if (ledgerFailure(error)) stop();
+        throw error;
+      }
       if (only()) {
         const msg = isolation && db.find("id=?", isolation.id);
         if (
@@ -606,6 +623,9 @@ export async function startDirect(mode: string, b: Boundary) {
       try {
         if (!syncAtAdmission) sync();
         return await fn();
+      } catch (error) {
+        if (ledgerFailure(error) && life.state() !== "stop") stop();
+        throw error;
       } finally {
         pending--;
         if (closing) {
@@ -911,9 +931,14 @@ export async function startDirect(mode: string, b: Boundary) {
         async (method, args) => {
           if (method === "events/unsubscribe") {
             check(h.row());
-            const out = h.unsubscribe(args);
-            if (!draining) stop();
-            return out;
+            try {
+              const out = h.unsubscribe(args);
+              if (!draining) stop();
+              return out;
+            } catch (error) {
+              if (ledgerFailure(error)) stop();
+              throw error;
+            }
           }
           if (only()) check(method === "get_receipt");
           else check(method.startsWith("events/") ? active() : enabled());
@@ -967,6 +992,14 @@ export async function startDirect(mode: string, b: Boundary) {
                   confirmed = h.inspectRenewal();
                   replyRevision = h.row()?.revision;
                   return response;
+                } catch (error) {
+                  if (
+                    first ||
+                    ledgerFailure(error) ||
+                    (error instanceof Error && ledgerFailure(error.cause))
+                  )
+                    stop("subscription_or_deadline");
+                  throw error;
                 } finally {
                   first = undefined;
                 }
