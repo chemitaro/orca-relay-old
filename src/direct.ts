@@ -13,7 +13,7 @@ import { handle } from "./mcp.ts";
 import { monitor } from "./monitor.ts";
 import { observations, type RecordEvent } from "./observe.ts";
 import { guardReply, registration } from "./p0.ts";
-import { readReceipt, receiptJournal, receiptResult } from "./receipt.ts";
+import { readReceipt, receiptJournal, receiptResult, unavailable } from "./receipt.ts";
 import { receiverPort } from "./receiver.ts";
 import { dailyTools } from "./references.ts";
 import { openResident, supervise } from "./resident.ts";
@@ -131,6 +131,7 @@ export async function startDirect(mode: string, b: Boundary) {
     closeDot = undefined;
     closePort(close);
   }
+  let interrupt: (cause: string) => boolean = () => false;
   const supervisor =
     state && b.launch
       ? supervise(
@@ -143,16 +144,24 @@ export async function startDirect(mode: string, b: Boundary) {
           b.launch,
           record,
           b.mono,
+          (cause) => interrupt(cause),
         )
       : undefined;
   try {
     const life = lifecycle(db, trial.raw, detach, disconnect, identity, resume);
     if (!resume) life.claimAttachment(identity("attach.json"));
     const trace = receiptJournal(db);
+    let renewal: { trace: ReturnType<typeof trace>; stage: string; reason: string } | undefined;
+    interrupt = (cause) => {
+      if (!renewal) return false;
+      renewal.reason = cause;
+      stop("supervisor");
+      return true;
+    };
     function transition(reason: string) {
       db.sql
-        .prepare("INSERT INTO transitions(kind,stage,reason) VALUES('phase',?,?)")
-        .run(life.state(), reason);
+        .prepare("INSERT INTO transitions(kind,stage,reason,operation) VALUES('phase',?,?,?)")
+        .run(life.state(), reason, renewal?.trace.operation ?? null);
     }
     const quota = directBudget(db, c, b.mono, () => unchanged() && (!state || owner()), resume);
     const daily = resume ? dailyTools(db, Buffer.from(trial.seal, "base64")) : undefined;
@@ -373,12 +382,35 @@ export async function startDirect(mode: string, b: Boundary) {
       shutdown: Promise<void> | undefined;
     function disable(draining = false) {
       if (!disabled && state) {
-        state.stop(draining);
+        const current = renewal;
+        try {
+          state.stop(
+            draining,
+            current ? () => current.trace.renewal(current.stage, current.reason) : undefined,
+          );
+        } catch (e) {
+          if (current) unavailable();
+          throw e;
+        }
         disabled = true;
       }
     }
     function stop(reason = "stop") {
       const changed = life.state() !== "stop";
+      if (changed && renewal && reason !== "renewal_failed") {
+        renewal.reason =
+          reason === "supervisor"
+            ? renewal.reason
+            : reason === "manual"
+              ? "revoked"
+              : reason === "subscription_or_deadline"
+                ? "deadline"
+                : reason === "limit_or_invalid"
+                  ? "limit"
+                  : reason === "attach"
+                    ? "target"
+                    : "unknown";
+      }
       if (changed)
         record(
           "stop",
@@ -699,17 +731,40 @@ export async function startDirect(mode: string, b: Boundary) {
             if (method === "events/subscribe") {
               subscription = true;
               const renew = !!closeBot;
-              if (renew) {
-                detach();
-                db.sql.exec("DELETE FROM permissions WHERE used=0");
-              }
+              const audit =
+                state && prior && !renewal
+                  ? { trace: record, stage: "entry", reason: "storage" }
+                  : undefined;
+              if (audit) renewal = audit;
               try {
-                const response = await h.subscribe(args);
-                if (renew) await attach();
-                return response;
+                if (audit) record.renewal("entry", "start");
+                if (renew) {
+                  detach();
+                  db.sql.exec("DELETE FROM permissions WHERE used=0");
+                }
+                try {
+                  if (audit) {
+                    record.renewal("checking", "accepted");
+                    audit.stage = "verify";
+                    audit.reason = "challenge";
+                  }
+                  const response = await h.subscribe(args);
+                  if (audit) {
+                    audit.stage = "commit";
+                    audit.reason = "storage";
+                    record.renewal("commit", "committed");
+                  }
+                  if (renew) await attach();
+                  return response;
+                } catch (error) {
+                  if (renew && !audit) stop("renewal_failed");
+                  throw error;
+                }
               } catch (error) {
-                if (renew) stop("renewal_failed");
+                if (audit) stop("renewal_failed");
                 throw error;
+              } finally {
+                if (audit) renewal = undefined;
               }
             }
             const invoke = () => invokeTool(h, "dot", method, args, daily);

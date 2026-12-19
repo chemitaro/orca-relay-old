@@ -2187,3 +2187,62 @@ for (const late of [false, true]) {
       assert.equal(chat.runs(), 3);
     }));
 }
+
+test("T-22 renewal verification failure preserves its first cause after shutdown", async (t) => {
+  const { attach, dot, b, counts, app } = await managed(t);
+  await attach();
+  b.network.send = async () => {
+    throw Error("synthetic-private-data");
+  };
+  await assert.rejects(
+    dot("events/subscribe", { ...sub(25), arguments: { context_ref: sample.context } }),
+  );
+  await app.close();
+  assert.equal(counts().permit, false);
+  using sql = new DatabaseSync(b.file, { readOnly: true });
+  const rows = sql.prepare("SELECT * FROM transitions WHERE kind='renewal' ORDER BY seq").all();
+  assert.deepEqual(
+    rows.map((r) => [r.stage, r.reason]),
+    [
+      ["entry", "start"],
+      ["checking", "accepted"],
+      ["verify", "challenge"],
+    ],
+  );
+  assert.ok(rows.every((r) => r.operation === rows[0].operation && r.utc === now));
+  assert.equal(
+    sql.prepare("SELECT operation FROM transitions WHERE kind='phase' AND stage='stop'").get()
+      ?.operation,
+    rows[0].operation,
+  );
+});
+
+for (const missing of [false, true])
+  test(`T-22 supervisor stops during verification (missing evidence=${missing})`, async (t) => {
+    const { attach, dot, b, counts, app, child, ports } = await managed(t);
+    await attach();
+    using sql = new DatabaseSync(b.file);
+    if (missing)
+      sql.exec(
+        "CREATE TRIGGER missing BEFORE INSERT ON transitions WHEN NEW.kind='renewal' AND NEW.stage='verify' BEGIN SELECT RAISE(ABORT,'synthetic'); END",
+      );
+    b.network.send = async () => {
+      child.ready = async () => "child_exit";
+      await app.tick();
+      throw Error("synthetic-private-data");
+    };
+    await assert.rejects(
+      dot("events/subscribe", { ...sub(25), arguments: { context_ref: sample.context } }),
+    );
+    assert.equal(counts().permit, false);
+    assert.equal(ports.size, 0);
+    assert.equal(sql.prepare("SELECT stopped FROM resident").get()?.stopped, 1);
+    assert.equal(sql.prepare("SELECT state FROM subscriptions").get()?.state, "off");
+    assert.deepEqual(
+      sql
+        .prepare("SELECT reason FROM transitions WHERE stage='verify'")
+        .all()
+        .map((r) => r.reason),
+      missing ? [] : ["child"],
+    );
+  });

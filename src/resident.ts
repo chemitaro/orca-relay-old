@@ -8,7 +8,7 @@ import type { Config } from "./limits.ts";
 import { ensureNotices } from "./monitor.ts";
 import type { Probe, RecordEvent } from "./observe.ts";
 import { registration } from "./p0.ts";
-import { ensureTransitions } from "./receipt.ts";
+import { ensureTransitions, unavailable } from "./receipt.ts";
 import { ensureReferences } from "./references.ts";
 import { ensurePermissions } from "./sender.ts";
 import { ensureEvents, ensureSubscriptions, openSubscription } from "./webhook.ts";
@@ -21,7 +21,7 @@ type Control = {
 };
 type Alive = (pid: number) => boolean;
 const fingerprint = (c: Config) => createHash("sha256").update(JSON.stringify(c)).digest("hex");
-const format = "attach-v1";
+const format = "renewal-v1";
 function management(sql: DatabaseSync, legacy = false) {
   const marker =
     sql.prepare("SELECT 1 FROM sqlite_schema WHERE name='originals'").get() &&
@@ -36,9 +36,21 @@ function management(sql: DatabaseSync, legacy = false) {
     !sql.prepare("SELECT 1 FROM sqlite_schema WHERE name='management'").get()
   )
     return;
-  check(current && sql.prepare("SELECT 1 FROM resident WHERE format=?").get(format));
+  const expected =
+    legacy && current && sql.prepare("SELECT 1 FROM resident WHERE format='attach-v1'").get()
+      ? "attach-v1"
+      : format;
+  check(current && sql.prepare("SELECT 1 FROM resident WHERE format=?").get(expected));
+  if (expected === format)
+    check(
+      sql
+        .prepare(
+          "SELECT 1 FROM pragma_table_info('transitions') WHERE name='utc' AND type='INTEGER'",
+        )
+        .get(),
+    );
   if (sql.prepare("SELECT 1 FROM sqlite_schema WHERE name='originals'").get())
-    check(marker?.fingerprint === hash(format));
+    check(marker?.fingerprint === hash(expected));
   const row = sql.prepare("SELECT * FROM management WHERE singleton=1").get();
   check(
     row &&
@@ -258,7 +270,7 @@ export function residentState(db: Ledger, c: Config, control: Control, init = fa
     if (draining && control.resources) verifyOriginal(sql, control.resources, "operation.json");
     return owner(draining, c.end);
   }
-  function stop(drain = false) {
+  function stop(drain = false, evidence?: () => void) {
     try {
       if (control.resources) verifyOriginal(sql, control.resources, "operation.json");
       control.disable();
@@ -274,6 +286,16 @@ export function residentState(db: Ledger, c: Config, control: Control, init = fa
         }
         check(sql.prepare("UPDATE resident SET stopped=1 WHERE epoch=?").run(epoch).changes === 1);
         isolateStopped(sql);
+        if (evidence) {
+          sql.exec("SAVEPOINT evidence");
+          try {
+            evidence();
+          } catch {
+            sql.exec("ROLLBACK TO evidence");
+            unavailable();
+          }
+          sql.exec("RELEASE evidence");
+        }
       });
     } catch (error) {
       // Even when revocation fails, never permit a clean idle restart.
@@ -373,6 +395,7 @@ export function supervise(
   launch: (record: RecordEvent) => Promise<Child>,
   record: RecordEvent = () => {},
   mono = now,
+  interrupt?: (cause: "child" | "stale" | "unknown") => boolean,
 ) {
   let child: Child | undefined,
     ready = false,
@@ -480,6 +503,7 @@ export function supervise(
       const idle = state.idle();
       record("closure", status === "child_exit" ? "exit" : "probe");
       record("idle", idle);
+      if (interrupt?.(status === "child_exit" ? "child" : "stale")) return await closeAll();
       if (attaching) {
         if (idle && (status === "timeout" || status === "connect_error") && current.alive()) {
           attaching.lost = true;
@@ -495,6 +519,7 @@ export function supervise(
     } catch {
       if (!stopped) {
         record("closure", "unknown");
+        if (interrupt?.("unknown")) return await closeAll();
         if (attaching) attaching.fail();
         else state.stop();
       }
