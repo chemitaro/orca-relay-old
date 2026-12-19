@@ -368,7 +368,8 @@ function conversation(env: ReturnType<typeof setup>) {
     if (!daily) assert.equal(message.text, text);
     return message;
   }
-  async function display(app: App, args: unknown) {
+  let previous = "";
+  async function display(app: App, args: unknown, fault?: "hold" | "replay") {
     const saved = await tool("post_message", args);
     assert.ok(saved.message_id, JSON.stringify(saved));
     if ((args as { client_msg_id?: string }).client_msg_id === "q") {
@@ -419,10 +420,17 @@ function conversation(env: ReturnType<typeof setup>) {
         ].join("\n"),
       );
     }
-    block = received.block;
+    block =
+      fault === "hold"
+        ? received.block + "x"
+        : fault === "replay"
+          ? "`\n" + previous + "\n`"
+          : received.block;
+    previous = received.block;
     at = b.now();
     advance(8000);
     await app.tick();
+    if (fault) return saved;
     const receipt = await tool("get_receipt", { message_id: saved.message_id });
     assert.equal(receipt.display, b.now());
     const observed = await receiver("receipt", "", undefined, saved.message_id);
@@ -3137,3 +3145,49 @@ test("FQG missing claim stops daily delivery on reference reissue", (t) =>
       assert.equal(calls.length, before);
     },
   ));
+
+for (const fault of ["hold", "replay"] as const)
+  test("T-12 daily display " + fault, (t) =>
+    dailyRoundTrip(t, false, false, "", undefined, false, async (env, app, chat, allowed) => {
+      const request = await chat.send(app, "Dot 依頼", "確認", "ask", true);
+      const claim = await chat.tool("claim_task", { request_ref: request.reply_via.request_ref });
+      const first = await chat.display(app, {
+        request_ref: claim.request_ref,
+        kind: "progress",
+        text: "受領",
+      });
+      const saved = await chat.display(
+        app,
+        { request_ref: first.request_ref, kind: "question", text: "質問" },
+        fault,
+      );
+      if (fault === "replay") {
+        assert.equal(allowed(), false);
+        return;
+      }
+      env.advance(120000);
+      await app.tick();
+      await app.tick();
+      const receipt = await chat.tool("get_receipt", { message_id: saved.message_id });
+      assert.equal(receipt.delivery, "held");
+      assert.equal(receipt.held_reason, "display_mismatch");
+      assert.equal(receipt.display, null);
+      assert.ok(receipt.fetch && receipt.target_admitted);
+      assert.ok((await chat.tool("get_receipt", { message_id: first.message_id })).display);
+      assert.equal(
+        (
+          await chat.tool("post_message", {
+            request_ref: saved.request_ref,
+            kind: "result",
+            text: "終了",
+          })
+        ).code,
+        "denied",
+      );
+      await env.dot("events/subscribe", { ...sub(25), arguments: { context_ref: sample.context } });
+      const status = (await app.admin("status")) as { ready: boolean; display_pending: boolean };
+      assert.equal(status.ready, true);
+      assert.equal(status.display_pending, false);
+      assert.equal(chat.runs(), 2);
+    }),
+  );

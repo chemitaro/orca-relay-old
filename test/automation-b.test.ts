@@ -402,6 +402,10 @@ const invalidWrap: Record<string, (s: string) => string> = {
 const dailyChecks = [
   ...Object.keys(wrappers),
   ...Object.keys(invalidWrap),
+  "different-wrap",
+  "rollback",
+  "wrong-actor",
+  "wrong-run",
   ...invalidProgress,
   "wrong-tool",
   "just-before",
@@ -524,7 +528,12 @@ for (const mode of [
               {
                 kind: "message",
                 role: "assistant",
-                text: mode === "repeated" ? block + block : block,
+                text:
+                  mode === "different-wrap"
+                    ? block + " "
+                    : mode === "repeated"
+                      ? block + block
+                      : block,
               },
             ],
           },
@@ -623,6 +632,13 @@ for (const mode of [
       if (mode in wrappers) block = wrappers[mode](block);
       if (mode in invalidWrap) block = invalidWrap[mode](block);
       if (mode in changes) block = block.replace(...changes[mode]);
+      if (mode === "rollback")
+        db.sql.exec(
+          "CREATE TRIGGER reject_hold BEFORE UPDATE ON jobs BEGIN SELECT RAISE(ABORT,'hold'); END",
+        );
+      if (mode === "wrong-actor") db.sql.exec("UPDATE displays SET actor='other'");
+      if (mode === "wrong-run") run.id = "other";
+      if (["rollback", "wrong-actor", "wrong-run"].includes(mode)) block += "x";
       if (mode === "cut") block = block.slice(0, -1);
       if (mode === "both") block = block.replaceAll(message_id, "x".repeat(32));
       if (mode === "stored") corrupt("estimateAt", "1970-01-01T09:02:00+09:00");
@@ -657,7 +673,24 @@ for (const mode of [
             n.action === (mode === "expired" ? "display_timeout" : "mismatch"),
         ),
       );
-    assert.equal(!!stopped, state.display === null);
+    const held =
+      mode in changes || mode in invalidWrap || ["different-wrap", "cut", "both"].includes(mode);
+    if (held) {
+      assert.equal(state.delivery, "held");
+      assert.equal(state.held_reason, "display_mismatch");
+      assert.equal(delivery.busy(), false);
+      for (let i = 0; i < 2; i++)
+        assert.equal(
+          monitor(db).filter((n) => n.id === message_id && n.action === "display_mismatch").length,
+          1,
+        );
+      await delivery.dispatch(message_id);
+    }
+    if (mode === "rollback") {
+      assert.equal(state.delivery, "accepted");
+      assert.equal(db.sql.prepare("SELECT reason FROM displays").get()?.reason, "mismatch");
+    }
+    assert.equal(!!stopped, state.display === null && !held);
     assert.equal(runs, 1);
   });
 }

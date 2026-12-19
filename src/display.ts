@@ -45,7 +45,10 @@ export function directDelivery(
     failed = false;
   let next = 0,
     attempts = 0;
-  const pending = () => sql.prepare("SELECT * FROM displays WHERE shown IS NULL").get();
+  const pending = () =>
+    sql
+      .prepare("SELECT * FROM displays WHERE shown IS NULL AND reason IS NOT 'display_mismatch'")
+      .get();
   function fail(reason: Reason, id: string) {
     if (failed) return;
     failed = true;
@@ -300,12 +303,44 @@ export function directDelivery(
           );
           const expected = render(x, proof.number);
           check(digest(expected) === proof.expected);
-          check(
-            end.text === snap.content &&
-              (db.profile === "daily"
-                ? matchesDisplay(snap.content, expected)
-                : snap.content === expected),
-          );
+          const exact = end.text === snap.content && snap.content === expected;
+          if (!exact) {
+            check(db.profile === "daily");
+            if (end.text !== snap.content || !matchesDisplay(snap.content, expected)) {
+              for (const past of sql
+                .prepare(
+                  "SELECT id,number,expected FROM displays WHERE registration=? AND shown IS NOT NULL",
+                )
+                .iterate(m.trial)) {
+                const old = db.find("id=?", past.id);
+                check(old && typeof past.number === "string");
+                const prior = render(old, past.number);
+                check(
+                  digest(prior) === past.expected &&
+                    !matchesDisplay(snap.content, prior) &&
+                    !matchesDisplay(end.text, prior),
+                );
+              }
+              checkEvidenceTime(x, proof.admitted, db.now());
+              check(
+                sql
+                  .prepare(
+                    "UPDATE displays SET reason='display_mismatch' WHERE id=? AND shown IS NULL AND reason IS NULL",
+                  )
+                  .run(id).changes === 1,
+              );
+              check(
+                sql
+                  .prepare(
+                    "UPDATE jobs SET state='held',reason='display_mismatch' WHERE id=? AND state='accepted'",
+                  )
+                  .run(id).changes === 1,
+              );
+              valid();
+              checkEvidenceTime(x, proof.admitted, db.now());
+              return;
+            }
+          }
           const at = db.now();
           checkEvidenceTime(x, proof.admitted, at);
           check(
@@ -338,5 +373,5 @@ export function ensureDisplays(db: Ledger) {
   const { sql } = db;
   sql.exec(`CREATE TABLE IF NOT EXISTS effects(key TEXT PRIMARY KEY,id TEXT UNIQUE,at INTEGER,admission TEXT UNIQUE);
  CREATE TABLE IF NOT EXISTS displays(id TEXT PRIMARY KEY,run TEXT UNIQUE,registration TEXT,generation INTEGER,task TEXT,chat TEXT,actor TEXT,admitted INTEGER,number TEXT UNIQUE,fetched INTEGER,expected TEXT,shown INTEGER,reason TEXT);
- CREATE UNIQUE INDEX IF NOT EXISTS one_display ON displays((1)) WHERE shown IS NULL;`);
+ CREATE UNIQUE INDEX IF NOT EXISTS one_display ON displays((1)) WHERE shown IS NULL AND reason IS NOT 'display_mismatch';`);
 }
