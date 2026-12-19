@@ -269,7 +269,8 @@ export function directDelivery(
             !snap.truncated &&
             typeof row.fetched === "number" &&
             snap.capturedAt >= row.fetched &&
-            snap.capturedAt <= db.now(),
+            snap.capturedAt <= db.now() &&
+            (db.profile === "daily" || digest(snap.content) === row.expected),
         );
         const page = await readChat(m, execute);
         valid();
@@ -291,7 +292,19 @@ export function directDelivery(
           valid();
           const { row: proof, x } = current(id, run);
           check(
-            proof.fetched === row.fetched &&
+            proof.admitted === row.admitted &&
+              sql
+                .prepare("SELECT 1 FROM effects WHERE id=? AND key=? AND admission=?")
+                .get(id, id, run) &&
+              sql
+                .prepare("SELECT count(*) n FROM evidence WHERE id=? AND kind='target_admitted'")
+                .get(id)?.n === 1 &&
+              sql
+                .prepare(
+                  "SELECT 1 FROM evidence WHERE id=? AND kind='target_admitted' AND actor=? AND at=? AND generation=?",
+                )
+                .get(id, run, proof.admitted, m.generation) &&
+              proof.fetched === row.fetched &&
               proof.expected === row.expected &&
               proof.number === row.number &&
               typeof proof.number === "string" &&
@@ -358,6 +371,7 @@ export function directDelivery(
             display: proof.number,
           });
           valid();
+          checkEvidenceTime(x, proof.admitted, db.now());
         });
       });
     } catch (error) {

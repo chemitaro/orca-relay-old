@@ -410,6 +410,11 @@ const dailyChecks = [
   "wrong-tool",
   "just-before",
   "at-deadline",
+  "during-observe",
+  "missing-admission",
+  "missing-admission-diff",
+  "wrong-admission",
+  "wrong-effect",
   "during-read",
   "during-receive",
   ...boundaries,
@@ -432,6 +437,7 @@ for (const mode of [
   "old",
   "expired",
   "working",
+  "working-changed",
   "shared",
   "early",
 ]) {
@@ -520,7 +526,7 @@ for (const mode of [
             agent: m.agent,
             kind: "chat",
             source: "chat",
-            state: mode === "working" ? "working" : "done",
+            state: mode.startsWith("working") ? "working" : "done",
             limited: true,
             entries: [
               { kind: "message", role: "user", text: mode === "missing" ? "other" : directPrompt },
@@ -643,6 +649,19 @@ for (const mode of [
       if (mode === "both") block = block.replaceAll(message_id, "x".repeat(32));
       if (mode === "stored") corrupt("estimateAt", "1970-01-01T09:02:00+09:00");
     }
+    if (mode.startsWith("missing-admission"))
+      db.sql.exec("DELETE FROM evidence WHERE kind='target_admitted'");
+    if (mode === "missing-admission-diff") block += "x";
+    if (mode === "wrong-admission")
+      db.sql.exec("UPDATE evidence SET actor='other' WHERE kind='target_admitted'");
+    if (mode === "wrong-effect") db.sql.exec("UPDATE effects SET admission='other'");
+    if (mode === "during-observe") {
+      db.sql.function("expire", () => (clock.ms = 121000));
+      db.sql.exec(
+        "CREATE TRIGGER expire_display AFTER INSERT ON evidence WHEN NEW.kind='display' BEGIN SELECT expire(); END",
+      );
+    }
+    if (mode === "working-changed") block += "x";
     clock.ms +=
       mode === "expired" || mode === "at-deadline"
         ? 120000
@@ -650,6 +669,7 @@ for (const mode of [
           ? 119999
           : 5000;
     await Promise.all([delivery.tick(), delivery.tick()]);
+    if (mode === "working-changed") assert.equal(stopped, "mismatch");
     clock.ms += 120000;
     await delivery.tick();
     const state = db.receipt("dot", { message_id });
@@ -661,7 +681,8 @@ for (const mode of [
     } else {
       assert.equal(state.display, normal ? 6000 : mode === "just-before" ? 120999 : null);
     }
-    if (mode === "during-read" || mode === "at-deadline") assert.equal(stopped, "display_timeout");
+    if (["during-read", "at-deadline", "during-observe"].includes(mode))
+      assert.equal(stopped, "display_timeout");
     if (mode === "wrong-tool") assert.equal(stopped, "mismatch");
     assert.equal(state.fetch, 1000);
     if (mode === "expired" || mode === "truncated")
@@ -686,7 +707,7 @@ for (const mode of [
         );
       await delivery.dispatch(message_id);
     }
-    if (mode === "rollback") {
+    if (mode === "rollback" || mode.includes("admission") || mode === "wrong-effect") {
       assert.equal(state.delivery, "accepted");
       assert.equal(db.sql.prepare("SELECT reason FROM displays").get()?.reason, "mismatch");
     }

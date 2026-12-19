@@ -448,6 +448,50 @@ function conversation(env: ReturnType<typeof setup>) {
   return { tool, send, display, runs: () => runs, receiver, queueSupplement };
 }
 // T-16: only anonymous transport records may change on a rejected lookup.
+function transitions(sql: DatabaseSync) {
+  return sql
+    .prepare("SELECT * FROM transitions ORDER BY seq")
+    .all()
+    .map((row) => ({ ...row }));
+}
+
+function checkRejections(
+  sql: DatabaseSync,
+  before: ReturnType<typeof transitions>,
+  stage: "invalid" | "denied",
+  reasons: string[],
+) {
+  const after = transitions(sql);
+  assert.deepEqual(after.slice(0, before.length), before);
+  const rows = after.slice(before.length);
+  const first = Number(before.at(-1)?.seq ?? 0) + 1;
+  const received = rows.filter((row) => row.stage === "received");
+  assert.equal(received.length, reasons.length);
+  assert.equal(rows.length, reasons.length * (stage === "denied" ? 4 : 3));
+  for (const [i, reason] of reasons.entries()) {
+    const operation = first + rows.indexOf(received[i]);
+    const expected = [
+      ["http", "received", null],
+      ...(stage === "denied" ? [["get_receipt", "checked", "denied"]] : []),
+      ["receipt_shape", stage, reason],
+      [stage === "denied" ? "get_receipt" : "http", "written", null],
+    ];
+    const group = rows.filter((row) => row.operation === operation);
+    assert.equal(group.length, expected.length);
+    assert.deepEqual(
+      group,
+      expected.map(([kind, step, value], j) => ({
+        seq: first + rows.indexOf(group[j]),
+        operation,
+        kind,
+        stage: step,
+        reason: value,
+        utc: null,
+      })),
+    );
+  }
+}
+
 async function rejectedReceipts(
   env: ReturnType<typeof setup>,
   app: App,
@@ -480,6 +524,7 @@ async function rejectedReceipts(
   try {
     const before = await snapshot();
     for (const args of keys) {
+      const journal = transitions(sql);
       const result = await env.dot("tools/call", { name: "get_receipt", arguments: args });
       assert.equal(result.isError, true);
       assert.deepEqual(result.content, [
@@ -498,20 +543,7 @@ async function rejectedReceipts(
           }),
         },
       ]);
-      const shape = sql
-        .prepare("SELECT * FROM transitions WHERE kind='receipt_shape' ORDER BY seq DESC")
-        .get();
-      assert.equal(shape?.stage, "denied");
-      assert.equal(shape.reason, Object.keys(args)[0] + ":unconfirmed");
-      assert.deepEqual(
-        sql
-          .prepare(
-            "SELECT stage FROM transitions WHERE operation=? AND stage IN ('checked','denied','written') ORDER BY seq",
-          )
-          .all(shape.operation)
-          .map((r) => r.stage),
-        ["checked", "denied", "written"],
-      );
+      checkRejections(sql, journal, "denied", [Object.keys(args)[0] + ":unconfirmed"]);
       assert.deepEqual(await snapshot(), before);
     }
   } finally {
@@ -613,8 +645,13 @@ function startupClient(env: ReturnType<typeof setup>) {
     capabilities: {},
     clientInfo: { name: "test", version: "1" },
   };
-  function request(method: string, params: unknown = {}, headers: Record<string, string[]> = {}) {
-    const id = method === "notifications/initialized" ? undefined : 1;
+  function request(
+    method: string,
+    params: unknown = {},
+    headers: Record<string, string[]> = {},
+    requestId = 1,
+  ) {
+    const id = method === "notifications/initialized" ? undefined : requestId;
     return asRequest(
       {
         method: method === "GET" ? "GET" : "POST",
@@ -3196,6 +3233,23 @@ for (const fault of ["hold", "replay"] as const)
       const receipt = await chat.tool("get_receipt", { message_id: saved.message_id });
       assert.equal(receipt.delivery, "held");
       assert.equal(receipt.held_reason, "display_mismatch");
+      using sql = new DatabaseSync(env.b.file, { readOnly: true });
+      const savedRows = () =>
+        ["messages", "jobs", "effects", "refs"].map((table) =>
+          sql.prepare("SELECT * FROM " + table + " ORDER BY rowid").all(),
+        );
+      const before = savedRows();
+      assert.equal(
+        (
+          await chat.tool("post_message", {
+            request_ref: saved.request_ref,
+            kind: "progress",
+            text: "確認中",
+          })
+        ).code,
+        "denied",
+      );
+      assert.deepEqual(savedRows(), before);
       assert.equal(receipt.display, null);
       assert.ok(receipt.fetch && receipt.target_admitted);
       assert.ok((await chat.tool("get_receipt", { message_id: first.message_id })).display);
@@ -3209,7 +3263,21 @@ for (const fault of ["hold", "replay"] as const)
         ).code,
         "denied",
       );
-      await env.dot("events/subscribe", { ...sub(25), arguments: { context_ref: sample.context } });
+      const subscriptions = () => sql.prepare("SELECT * FROM subscriptions").all();
+      const [prior] = subscriptions();
+      const renewed = await env.dot("events/subscribe", {
+        ...sub(25),
+        arguments: { context_ref: sample.context },
+        ttlMs: 3500000,
+      });
+      assert.equal(renewed?.id, prior.id);
+      const [current] = subscriptions();
+      assert.equal(subscriptions().length, 1);
+      assert.equal(current.id, prior.id);
+      assert.equal(current.life, prior.life);
+      assert.equal(current.revision, Number(prior.revision) + 1);
+      assert.equal(renewed.refreshBefore, new Date(env.b.now() + 3500000).toISOString());
+      assert.deepEqual(savedRows(), before);
       const status = (await app.admin("status")) as { ready: boolean; display_pending: boolean };
       assert.equal(status.ready, true);
       assert.equal(status.display_pending, false);
@@ -3231,37 +3299,31 @@ test("T-13 concurrent invalid receipts record only known names and categories", 
   ] as const;
   const sql = new DatabaseSync(env.b.file, { readOnly: true });
   try {
+    const before = transitions(sql);
+    const { handle, request } = startupClient(env);
+    // Submit in a known order without waiting for any response.
     await Promise.all(
       cases.map(async ([params, names, category], i) => {
-        const error = await env.dot(
-          "tools/call",
-          { name: "get_receipt", ...params },
-          undefined,
-          undefined,
-          i + 10,
-          true,
+        const response = await handle(
+          request("tools/call", { name: "get_receipt", ...params }, {}, i + 10),
         );
+        assert.ok(mayReply(response));
+        written(response);
+        assert.equal(response.status, 200);
+        const { id, error } = await response.json();
+        assert.equal(id, i + 10);
         assert.equal(error.code, -32602);
         assert.ok(error.message.includes("受信キー=" + names + "、分類=" + category + "。"));
         assert.match(error.message, /client_msg_id.*message_id.*併記不可.*get_message/);
         assert.doesNotMatch(JSON.stringify(error), /private-name|secret-value/);
       }),
     );
-    const rows = sql.prepare("SELECT * FROM transitions WHERE kind='receipt_shape'").all();
-    assert.deepEqual(
-      rows.map((row) => row.reason).sort(),
-      cases.map(([, names, category]) => names + ":" + category).sort(),
+    checkRejections(
+      sql,
+      before,
+      "invalid",
+      cases.map(([, names, category]) => names + ":" + category),
     );
-    assert.equal(new Set(rows.map((r) => r.operation)).size, cases.length);
-    for (const row of rows) {
-      assert.equal(row.stage, "invalid");
-      assert.equal(
-        sql
-          .prepare("SELECT count(*) n FROM transitions WHERE operation=? AND stage='written'")
-          .get(row.operation)?.n,
-        1,
-      );
-    }
   } finally {
     sql.close();
   }
