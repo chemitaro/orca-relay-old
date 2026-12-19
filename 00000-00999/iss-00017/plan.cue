@@ -29,7 +29,7 @@ steps: {
 	"S-23": {title: "健全な購読を別要求の拒否で失わない", realizes: ["R-02","R-05","F-01","F-03"], status: "todo", after: ["S-22"], session: "renewal", text: "AC3・4・10・24、D-05・06。T-23 で入力差による全停止を再現。受理前に健全性と要求を分けて検査し、拒否だけなら口・購読・許可不変、安全違反なら停止する対を確かめて完了。", check: "npm run focus -- test/direct.test.ts test/subscription-b.test.ts test/mcp.test.ts"}
 	"S-24": {title: "期限前の更新と直後の再購読を同じ口で受ける", realizes: ["R-02","R-05","R-07","F-01","F-02","F-03"], status: "todo", after: ["S-23"], session: "renewal", text: "AC3・4・9・10・22〜24、D-05・06・08・09。T-24 で待受の破棄を再現し、受付時の版の固定、更新の排他・再検査と確定を実装。T-09・11・21〜23 と合わせ旧権限の作用ゼロ、同じ口での継続と異常時の停止を確認して完了。", check: "npm run focus -- test/direct.test.ts test/subscription-b.test.ts test/delivery-b.test.ts test/receiver.test.ts test/daily.test.ts"}
 	"S-25": {title: "常駐は停止後に繰り返し起動せず、安全な待機からだけ復帰する", realizes: ["R-01","R-05","R-06","F-01","F-02","F-03","F-04"], status: "todo", after: ["S-24"], session: "renewal", text: "AC1・2・9〜12・21〜24、D-01・05〜09。T-25 で毎分起動と待機閉鎖の終了値を再現し、無効の plist 見本、常駐専用の Orca 状態検査・終了判定と試行制御を一緒に直す。下記手順書を更新し、T-10〜12・17・19〜25 の結合、机上照合、全検査に成功し、停止後の起動増加・誤復帰・他モードの変更ゼロで完了。", check: "npm run focus -- test/resident.test.ts test/direct.test.ts test/drain.test.ts test/admin.test.ts test/start.test.ts test/automation-b.test.ts と gates.test_commands"}
-	"S-26": {title: "入力の重複だけを拒み、台帳の異常で停止する", realizes: ["R-02","R-03","R-05","R-08","R-09","F-02","F-03"], status: "todo", after: ["S-25"], session: "ledger", text: "AC4・5・9・10・17・19・24・25、D-03・05・06・08〜11・13。手動予約の過剰停止から T-26 の対ごとに TDD。取引内の既存行照合と異常時の停止・記録を実装し、各入口の応答、台帳、許可と作用履歴が全て一致して完了。", check: "npm run focus -- test/direct.test.ts test/resident.test.ts test/daily.test.ts test/event.test.ts"}
+	"S-26": {title: "未審査・未実装（案C の下書き。台帳の誤りの分類。起動のあとの追いかけで spec-review と実装を行う。今回の PR の実装には含まれない）入力の重複だけを拒み、台帳の異常で停止する", realizes: ["R-02","R-03","R-05","R-08","R-09","F-02","F-03"], status: "todo", after: ["S-25"], session: "ledger", text: "AC4・5・9・10・17・19・24・25、D-03・05・06・08〜11・13。手動予約の過剰停止から T-26 の対ごとに TDD。取引内の既存行照合と異常時の停止・記録を実装し、各入口の応答、台帳、許可と作用履歴が全て一致して完了。", check: "npm run focus -- test/direct.test.ts test/resident.test.ts test/daily.test.ts test/event.test.ts"}
 }
 tests: {
 	"T-01": {title: "通知 ID→一覧→依頼取得→質問。投稿応答喪失、照会だけ失敗、受付だけ、取得済み、表示済みを両キーで照合し、発言・予約・作用が各一件、異なる意図は衝突。", verifies: ["R-08","F-02"]}
@@ -57,7 +57,7 @@ tests: {
 	"T-23": {title: "同じ認証で別 URL・context・event、引数・delivery・秘密の形式差、cursor の空文字・非 null、TTL 不備を一つずつ投入。無作用拒否と次の正常業務を確認。各差を主体・所有・資格・保存の異常とも重ね、正常な拒否と安全停止を取り違えない。", verifies: ["R-02","R-05","F-01","F-03"]}
 	"T-24": {title: "下記の接続済み更新と再購読。実際の HTTP 受付・応答境界から更新、監督、台帳、更新後の新しい nonce による業務まで。固定先・期限・再生・競合・停止の反例を対にする。", verifies: ["R-02","R-05","R-07","F-01","F-02","F-03"]}
 	"T-25": {title: "無効の plist を静的に検査し、常駐入口から後始末までの終了値を仮想スケジューラにつなぐ。旧定期起動は0でも非0でも再起動。新設定は停止印・通常停止・恒久拒否・不明で複数の旧周期を通じて起動増加ゼロ。復帰可能な待機と一時障害だけ非0。", verifies: ["R-01","R-05","R-06","F-01","F-02","F-03","F-04"]}
-	"T-26": {title: "D-13 の各項目を下記の健全例と不整合例で照合。通常の拒否・再照会後の継続と、異常後の隔離・再開禁止を区別する。", verifies: ["R-02","R-03","R-05","R-08","R-09","F-02","F-03"]}
+	"T-26": {title: "未審査・未実装（案C の下書き。台帳の誤りの分類。起動のあとの追いかけで spec-review と実装を行う。今回の PR の実装には含まれない）D-13 の各項目を下記の健全例と不整合例で照合。通常の拒否・再照会後の継続と、異常後の隔離・再開禁止を区別する。", verifies: ["R-02","R-03","R-05","R-08","R-09","F-02","F-03"]}
 }
 verification: """
 	初回は S-01〜15 の番号順。after は最小の依存。S-15 は S-14 の成功・失敗・中断時、または S-13 で実施不可なら S-14 を飛ばして直ちに行う。T 番号は同じ番号の S の完了条件。未着手の実機試験を合成で合格にしない。
