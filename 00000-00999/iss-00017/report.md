@@ -413,3 +413,80 @@ npm run focus -- test/direct.test.ts で合流前拒否、仮の口の終了前�
 90cb04f から 3d16d7ea9bd13518168fb08b8ab16bee06383bb0 までの全差分を審査。管理応答の検証、停止と照合の扱いを 02442b2、3d672d6 で修正。外部分析後の回復審査で、管理表の消失を照合値なしの status が検知せず業務を継続できる P1 が残った。追加1回の承認を受け、照合値の有無にかかわらず管理表を検査するよう修正。T-20 の通常照会で修正前に business=true を再現し、修正後は結果不明を維持して業務と運転許可が停止。対象124件成功。
 
 第4回は Opus 5.5 high と GPT-6.3 Astra high が全範囲合格。P0〜P2 は0件。P3 は手動停止後の閉鎖確認失敗時の拒否表示、出力上限超過時の時間切れ分類、監督の例外時の停止元欠測。Gemini 4 Neon は送信前の入力検査で未取得。指定6検査は同一版ですべて成功、抑制コメントの増減なし。記録は .workbench/final-quality-gate/iss-00017-attach/closure.md。実機は未検証。取込後に本人の承認を得て新しい世代で確認する。
+
+## レビュー記録
+
+### 2026-12-19 普段用の購読更新と停止
+
+strict の spec-review 第2回で合格。Phase A は GPT-6.3 Astra / xhigh。既存の担当と推論は維持し、Phase B に renewal（GPT-6.3 Astra / medium）を加えて S-22〜25 を割り当てた。Phase C は既存どおり。取込済みの S-19〜21 は完了とした。
+
+- 同じ主体・接続・固定 URL・event・引数の再購読は一つの口のまま更新する。健全時の単独拒否と列挙した安全停止を分け、先行停止を含む初因を記録する。定期起動を廃止し、常駐の終了と台帳による復帰制限を定めた。停止当時の要求の内容は不明。
+- phase_a_base と両回の HEAD は 41b4dc7d5e08d8e9c28abc6b50c59ba5709bb13e。各回とも固定した追跡13件と正本3件だけを packet に指定。初回の正本は 04253a47dd03da53fff30642113b092cc5bdd272、合格正本は afa879fbaefb5f5980805911c801e6008561f9e6。第2回の spec_set_sha256 は 3716ee1f3000e0c8a8e525daf1dd53d59ae6afc8858508b5f82f2e26a31d3923。
+- spec-dock scope check iss-00017 はエラー・警告0、git diff --check 成功。コード・試験・手順書の変更、実機操作なし。実装の検証と実機の承認は別に行う。
+
+| 合格文書 | SHA-256 |
+|---|---|
+| requirement.cue | a012c43fbe542f3906e9c21f7659d9fa280c76902c7ccd22046abb7a8d64a5e8 |
+| design.cue | 3213dee1e2b16cb9ee9c907bb47378d7b7e4b1266839ac8eaa5109d6214de1c9 |
+| plan.cue | 46e20441037753f2b7e928ae413a8da6583b5b44f9e2b7eb2397d33ef2a5aa36 |
+
+| 回 | 担当 | 結果 | P0 / P1 / P2 / P3 | 結果の場所 |
+|---|---|---|---|---|
+| 1 | 合否 Opus 5.5 high | pass | 0 / 0 / 3 / 0 | .workbench/spec-review/iss-00017-renewal/round-1.json |
+| 1 | 追加 GPT-6.3 Astra high | pass | 0 / 0 / 2 / 0 | .workbench/spec-review/iss-00017-renewal/secondary/round-1.json |
+| 1 | 追加 Gemini 4 Neon | fail | 0 / 1 / 0 / 1 | .workbench/spec-review/iss-00017-renewal/gemini/spec-1.json |
+| 2 | 合否 Opus 5.5 high | pass | 0 / 0 / 2 / 0 | .workbench/spec-review/iss-00017-renewal/round-2.json |
+| 2 | 追加 GPT-6.3 Astra high | pass | 0 / 0 / 1 / 0 | .workbench/spec-review/iss-00017-renewal/secondary/round-2.json |
+| 2 | 追加 Gemini 4 Neon | pass | 0 / 0 / 0 / 1 | .workbench/spec-review/iss-00017-renewal/gemini/spec-2.json |
+
+第1回は Gemini の P1 一件を採用。Orca 未起動と他の検査失敗の区別を公開原本で照合し、D-01・06・07、S-25・T-25 に判定条件・承認対象と合成の対照試験を追加した。他の二担当も同じ点を P2 としていた。第2回は三担当とも解消を確認し、P0・P1 なし。
+
+残る P2 は更新検査中に業務拒否を受けた Dot の扱い、launchd 下の記録不能・終了分類の出力先、D-04 と普段用 v2 の表示形式の差。P3 は subscription_until の UTC 表記と既存の日時文字列の差。いずれも記録のみ。
+
+対応記録は .workbench/spec-review/iss-00017-renewal/review-response.md。Gemini の wait id は第1回 08a1a1eb-b903-463b-a5bf-962ecb104afc、第2回 bc79e874-ef2d-435c-a29a-0e298618367a。両回とも取得・検証済み。
+
+## 購読更新と常駐停止の修正（S-22〜25）
+
+09:31 の停止は、購読更新の直後に届いた別の `subscribe` を、同じ購読かどうか確かめる前に更新として扱い、要求の拒否で全体を止めたことが原因です。当時の要求内容の詳細は未確認です。
+
+CTO の指摘4点に次のように対応しました。
+
+1. 更新のどの検査で最初に止まったかを固定分類で台帳に残し、記録できない場合は業務を止めます。競合時の誤分類は下記に残ります。
+2. 接続中の期限前更新では、主体・接続・宛先・イベント・引数を照合し、同じ待受と `ready` を維持します。検査中は業務を遮断します。
+3. 停止印があるのに毎分起動する問題に対し、plist 見本から `StartInterval` を削除しました。`KeepAlive.SuccessfulExit=false` と `ThrottleInterval=60` を指定し、停止済みの正常終了と再試行できる待機を分けました。
+4. 更新直後の有効な再購読も同じ口で受けます。健全な購読に対する別要求は単独で拒否し、安全条件が崩れたときは停止します。
+
+## 判定と残る指摘
+
+対象は 4fc6e728e97ce6af6e53a12528b352c87effc029。attempt 07 は合否担当の Opus 5.5 が pass、追加の GPT-6.3 Astra が fail で、両者とも全範囲を確認しました。依存関係の導入、lint、型検査、全テスト、差分検査、仕様検査の6件が同じコミットで成功しました。Gemini は送信前に拒否され未取得です。
+
+当日の起動を最優先とする予算上の例外判断を受け、CTO は Opus の合格を根拠に PR を出すと決定しました。追加レビューの P1 は未解決で、通常の最終品質ゲートの条件は満たしていません。
+
+### Astra の P1（4件）
+
+- FQG-DUPLICATE-MANUAL-RESERVATION-STOP は fail-safe ではありません。管理者が既存の id で `reserve manual` を実行したときだけ、正常な重複拒否で全体が停止します。Dot の通信では起きません。運用ではこのコマンドを使いません。
+- FQG-RENEWAL-CHECKING-CAUSE は更新中の行不一致を固定先不一致と誤記します。業務は停止します。
+- FQG-CONCURRENT-HTTP-JOURNAL-CAUSE は後発 HTTP 要求の記録失敗を先行更新に誤って帰属させます。業務は停止します。
+- FQG-DISCONNECT-STOP-EXCEPTION は切断と停止の記録がともに失敗すると例外が漏れ、子の終了確認と正常終了を保証できません。業務許可は撤去されます。
+
+後の3件は業務の継続を防ぐ点で fail-safe と判定しました。
+
+### Opus の P2（3件）
+
+- FQG-005 は show 待ち中の行不一致が conflict ではなく target と記録されます。
+- FQG-006 は別要求の HTTP 記録失敗時に更新の仮の理由が残ります。
+- FQG-007 は切断時の phase 追記失敗で close から例外が漏れ、異常終了し得ます。
+
+## 後続作業
+
+正本の AC25、D-13、S-26・T-26 に「未審査・未実装（案C の下書き。台帳の誤りの分類。起動のあとの追いかけで spec-review と実装を行う。今回の PR の実装には含まれない）」と明記しました。S-26 は todo のままです。起動後に統括が別 Issue で追跡します。
+
+97ccfa3 のコミットメッセージは中国語です。実機確認は別途承認を得て行います。マージは CTO が担当します。
+
+### 案C の印を付けた後の正本（審査対象外）
+
+- design.cue SHA-256 1027b27cf9b34bb4974b2c608e3b5bc6967e605f93ba0c22579eec2ebe5ca268
+- plan.cue SHA-256 261c83a1a1e96fd144ec6bde6875353d6b71d6e42edc57072c4fc86e8a35c5e5
+- requirement.cue SHA-256 dd87fe315f3f5b3485835128a461a5727163d24dd7cb8ec24a9caeb403e69cdf
+
+印の追加後も scope check はエラー・警告0件。判定記録は .workbench/final-quality-gate/iss-00017-renewal/closure.md。
