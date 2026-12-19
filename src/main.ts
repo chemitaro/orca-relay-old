@@ -322,38 +322,56 @@ function processAlive(pid: number) {
   }
 }
 
-async function serve(
+function scheduleResident(tick: () => void, signal: () => void) {
+  const timer = setInterval(tick, 1000);
+  process.once("SIGINT", signal);
+  process.once("SIGTERM", signal);
+  return () => {
+    clearInterval(timer);
+    process.off("SIGINT", signal);
+    process.off("SIGTERM", signal);
+  };
+}
+
+export async function serveResident(
   app: NonNullable<Awaited<ReturnType<typeof startDirect>>>,
-  root: string,
-  admin: string,
+  bind: () => Promise<() => void>,
+  schedule = scheduleResident,
 ) {
-  const end = await adminServer(root, admin, app.admin, app.record);
+  let automatic = false;
+  let result: Awaited<ReturnType<typeof app.close>>;
   try {
-    return await new Promise<boolean>((resolve, reject) => {
-      const finish = (automatic = false) => {
-        clearInterval(timer);
-        process.off("SIGINT", signal);
-        process.off("SIGTERM", signal);
-        resolve(automatic);
-      };
-      const timer = setInterval(() => {
-        void app.tick().then(
+    const end = await bind();
+    try {
+      automatic = await new Promise<boolean>((resolve, reject) => {
+        const finish = (automatic = false) => {
+          cancel();
+          resolve(automatic);
+        };
+        const cancel = schedule(
           () => {
-            if (app.closed()) finish(true);
+            void app.tick().then(
+              () => {
+                if (app.closed()) finish(true);
+              },
+              (error) => {
+                reject(error);
+                finish();
+              },
+            );
           },
-          (e) => {
-            reject(e);
-            finish();
-          },
+          () => finish(),
         );
-      }, 1000);
-      const signal = () => finish();
-      process.once("SIGINT", signal);
-      process.once("SIGTERM", signal);
-    });
+      });
+    } finally {
+      end();
+    }
   } finally {
-    end();
+    result = await app.close();
   }
+  if (automatic && (result === "temporary" || result === "idle_closed"))
+    throw new ResidentExit(result);
+  if (result === "unknown") throw Error("unknown");
 }
 
 async function trialMain(args: string[]) {
@@ -562,18 +580,7 @@ async function trialMain(args: string[]) {
           return launchClient(root, d, record);
         },
       });
-      if (app) {
-        let automatic = false;
-        let result: Awaited<ReturnType<typeof app.close>>;
-        try {
-          automatic = await serve(app, root, d.admin);
-        } finally {
-          result = await app.close();
-        }
-        if (automatic && (result === "temporary" || result === "idle_closed"))
-          throw new ResidentExit(result);
-        if (result === "unknown") throw Error("unknown");
-      }
+      if (app) await serveResident(app, () => adminServer(root, d.admin, app.admin, app.record));
     } finally {
       release();
     }

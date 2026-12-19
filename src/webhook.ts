@@ -67,8 +67,8 @@ export const network: Network = {
             before(socket.remoteAddress ?? "", () => {
               req.end(p.body);
             });
-          } catch {
-            req.destroy(Error("denied"));
+          } catch (error) {
+            req.destroy(error instanceof VerificationFailure ? error : Error("denied"));
           }
         }),
       );

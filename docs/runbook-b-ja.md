@@ -399,6 +399,15 @@ Dot の画面で、許可済みの一操作に書込の確認が出たら、担�
 
 更新の前後で同じ親・子と待受が続き、`ready` と `attached` が真であることを確かめます。`checking` 中は業務不可で期限表示は null です。確定後は `active`、`business=true` と `subscription_until` を応答の `refreshBefore` と照らします。同一登録・同一宛先への直後の再購読も同じ手順です。期限が同じでも版は進みます。応答喪失だけでは失敗と決めず、手動の再送はしません。
 
+再起動と状態照会が承認された新世代で、担当は次の各時点の時刻と判定を記録します。自然更新が来ない、承認範囲内に旧期限を通過できない、後続要求がない、または証拠が足りない項目は **未確認** とします。手動の再購読・再 attach・再送や承認の延長で補いません。
+
+| 時点 | 照合する内容 | 時刻・判定 |
+|---|---|---|
+| 自然更新の前 | 旧 `subscription_until` を控え、同じ世代の親・子・待受を確認 | 未記入 |
+| 自然更新の確定 | 到来時刻、新期限、上記の状態と応答の一致 | 未記入 |
+| 延長した旧期限の通過後 | 新期限内に同じ待受で `active`、`ready=true`、`attached=true`、`business=true` | 未記入 |
+| 後続要求の処理後 | 同じ四条件と当該版の期限を再照合。再購読ならその応答とも照合 | 未記入 |
+
 停止・不在確認後に、承認された担当が同じ世代の台帳を読取専用で開き、`SELECT operation,utc,stage,reason FROM transitions WHERE kind='renewal' ORDER BY seq` で内部連番ごとに最初の失敗を確認します。UTC はミリ秒です。`start → accepted → committed` は確定、`input / context / destination / secret_format / busy` は要求の拒否、`disconnected` は通信の切断です。`verify` の `challenge / unsafe_destination / timeout`、`join` の `stale`、`show / chats` の `target`、`commit` の `storage` などは同じ連番の phase と監督記録に照らします。例外文や秘密を転記しません。`renewal_record_unavailable`、初因の欠落や状態の矛盾は未確認として保全します。
 
 ```sh

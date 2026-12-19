@@ -247,6 +247,7 @@ export async function startDirect(mode: string, b: Boundary) {
     };
     for (const name of databaseFiles) ids.set(name, identity(name));
     const restored = h.active();
+    let confirmed: ReturnType<typeof h.row> = restored;
     if (h.row()) {
       check(restored && resume);
       h.destination = restored.url;
@@ -261,7 +262,16 @@ export async function startDirect(mode: string, b: Boundary) {
     if (state) {
       state.attempt();
       try {
-        const valid = () => !!state.own() && unchanged() && quota.state() === "active";
+        const valid = () => {
+          if (!state.own() || !unchanged() || quota.state() !== "active") return false;
+          if (!restored) return !h.row();
+          const current = h.inspectRenewal();
+          return (
+            current.life === restored.life &&
+            current.revision === restored.revision &&
+            current.until === restored.until
+          );
+        };
         if (!(await runtimeReady(execute, m.runtimeId, valid))) {
           check(valid());
           throw new ResidentExit(state.retryable() ? "temporary" : "stopped");
@@ -447,6 +457,17 @@ export async function startDirect(mode: string, b: Boundary) {
         disabled = true;
       }
     }
+    function safetyFailure() {
+      try {
+        if (backward) return "clock";
+        if (names.some((name) => identity(name) !== ids.get(name))) return "credential";
+        if (!unchanged()) return "config";
+        if (state && !owner()) return "owner";
+        if (now() >= Math.min(c.due, c.cutoff, c.end - 600000)) return "deadline";
+      } catch {
+        return "unknown";
+      }
+    }
     function stop(reason = "stop") {
       const changed = life.state() !== "stop";
       if (changed && renewal && reason !== "renewal_failed") {
@@ -458,7 +479,7 @@ export async function startDirect(mode: string, b: Boundary) {
               : reason === "subscription_or_deadline"
                 ? "deadline"
                 : reason === "limit_or_invalid"
-                  ? "limit"
+                  ? (safetyFailure() ?? "limit")
                   : reason === "attach"
                     ? "target"
                     : "unknown";
@@ -495,6 +516,7 @@ export async function startDirect(mode: string, b: Boundary) {
       }
     }
     function drain() {
+      if (renewal) renewal.reason = safetyFailure() ?? "revoked";
       try {
         disable(true);
       } finally {
@@ -524,6 +546,12 @@ export async function startDirect(mode: string, b: Boundary) {
       let row: ReturnType<typeof h.row>;
       try {
         const current = h.row();
+        if (
+          confirmed &&
+          !renewal &&
+          (!current || current.life !== confirmed.life || current.revision !== confirmed.revision)
+        )
+          return stop("subscription_or_deadline");
         if (current?.state === "active" && current.until <= now())
           return stop("subscription_or_deadline");
         row = current?.state === "active" ? h.inspectRenewal() : undefined;
@@ -744,8 +772,22 @@ export async function startDirect(mode: string, b: Boundary) {
       }
     }
     const observeRenewal = record;
-    async function http(req: Request, startup: boolean, prior: ReturnType<typeof h.row>) {
-      const record = trace(req);
+    async function http(
+      req: Request,
+      startup: boolean,
+      prior: ReturnType<typeof h.row>,
+      businessAtEntry: boolean,
+    ) {
+      let record: ReturnType<typeof trace>;
+      try {
+        record = trace(req);
+      } catch (error) {
+        if (daily) {
+          unavailable();
+          stop("renewal_failed");
+        }
+        throw error;
+      }
       const initial = only(),
         draining = life.state() === "drain";
       const startupAllowed = () => {
@@ -766,7 +808,32 @@ export async function startDirect(mode: string, b: Boundary) {
           return startupReply && startupAllowed();
         }
         if (closing || !ready()) return false;
-        sync();
+        if (daily && subscription && prior && !busyReply && !renewal && life.state() === "active") {
+          const reply = { trace: record, stage: "reply", reason: "storage" };
+          renewal = reply;
+          try {
+            const current = h.row();
+            if (
+              !confirmed ||
+              !current ||
+              current.life !== confirmed.life ||
+              current.revision !== confirmed.revision
+            ) {
+              reply.reason = "inactive";
+              stop("renewal_failed");
+              return false;
+            }
+            if (current.revision !== (replyRevision ?? prior.revision)) return false;
+            if (now() >= current.until) reply.reason = "deadline";
+            h.inspectRenewal();
+            sync();
+          } catch {
+            stop("renewal_failed");
+            return false;
+          } finally {
+            renewal = undefined;
+          }
+        } else sync();
         if (draining) return life.state() === "drain";
         if (initial !== only() || (!initial && !active())) return false;
         if (busyReply) return true;
@@ -819,8 +886,26 @@ export async function startDirect(mode: string, b: Boundary) {
             }
             if (method === "events/subscribe") {
               subscription = true;
+              if (!daily) {
+                const renew = !!closeBot;
+                if (renew) {
+                  detach();
+                  db.sql.exec("DELETE FROM permissions WHERE used=0");
+                }
+                try {
+                  const response = await h.subscribe(args);
+                  if (renew) await attach();
+                  replyRevision = h.row()?.revision;
+                  return response;
+                } catch (error) {
+                  if (renew) stop("renewal_failed");
+                  throw error;
+                }
+              }
               if (!prior) {
+                check(!confirmed);
                 const response = await h.subscribe(args);
+                confirmed = h.inspectRenewal();
                 replyRevision = h.row()?.revision;
                 return response;
               }
@@ -860,13 +945,17 @@ export async function startDirect(mode: string, b: Boundary) {
                   renewal !== audit ||
                   closeBot !== listener
                 ) {
-                  audit.reason = backward
-                    ? "clock"
-                    : !ready()
+                  audit.reason =
+                    safetyFailure() ??
+                    (!ready()
                       ? "stale"
                       : closeBot !== listener
                         ? "listener"
-                        : "deadline";
+                        : b.mono() >= deadline
+                          ? "timeout"
+                          : now() >= prior.until
+                            ? "deadline"
+                            : "limit");
                   throw Error("denied");
                 }
               };
@@ -951,10 +1040,14 @@ export async function startDirect(mode: string, b: Boundary) {
                     record.renewal("commit", "committed");
                   },
                 });
+                confirmed = h.inspectRenewal();
                 if (listener) currentReceiver = receiver();
                 return response;
               } catch (error) {
-                if (!rejected) stop("renewal_failed");
+                if (!rejected) {
+                  audit.reason = safetyFailure() ?? audit.reason;
+                  stop("renewal_failed");
+                }
                 throw error;
               } finally {
                 clearTimeout(timer);
@@ -976,7 +1069,8 @@ export async function startDirect(mode: string, b: Boundary) {
           // Only an authenticated renewal may claim the first failure of the admission checks.
           if (
             method === "events/subscribe" &&
-            prior &&
+            daily &&
+            (prior || confirmed) &&
             !renewal &&
             !startup &&
             !draining &&
@@ -990,15 +1084,21 @@ export async function startDirect(mode: string, b: Boundary) {
               entry.stage = "identity";
               const current = h.row();
               if (
-                (prior.state === "checking" && current?.state === "active") ||
-                (current && prior.revision !== current.revision)
+                !confirmed ||
+                !current ||
+                current.life !== confirmed.life ||
+                current.revision !== confirmed.revision
               ) {
-                record.renewal("checking", "busy");
-                return false;
-              }
-              if (!current) {
                 entry.reason = "inactive";
                 stop("renewal_failed");
+                return false;
+              }
+              if (
+                !prior ||
+                (prior.state === "checking" && current.state === "active") ||
+                prior.revision !== current.revision
+              ) {
+                record.renewal("checking", "busy");
                 return false;
               }
               if (prior.revision === current.revision) {
@@ -1058,6 +1158,7 @@ export async function startDirect(mode: string, b: Boundary) {
             !["events/subscribe", "events/unsubscribe", "ping"].includes(method)
           )
             return false;
+          if (daily && method === "tools/call" && !businessAtEntry) return false;
           return !initial && active() && prior?.revision === h.row()?.revision;
         },
         only,
@@ -1197,9 +1298,16 @@ export async function startDirect(mode: string, b: Boundary) {
       const startup = !!supervisor?.starting();
       const prior = h.row();
       const admitted = startup ? authorized() : ready();
+      const businessAtEntry =
+        !!daily &&
+        !!closeBot &&
+        prior?.state === "active" &&
+        admitted &&
+        authorized() &&
+        now() < prior.until;
       return (req: Request) =>
         admitted
-          ? track(() => http(req, startup, prior), true)
+          ? track(() => http(req, startup, prior, businessAtEntry), true)
           : Promise.resolve(new Response(null, { status: 503 }));
     }
     closeDot = await b.listen(

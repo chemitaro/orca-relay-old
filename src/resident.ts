@@ -527,6 +527,7 @@ export function supervise(
       if (stopped) return;
       state.monitorOwner();
       if (status === "200" && current.alive() && (ready || starting())) {
+        if (ready && !fresh() && interrupt?.("stale")) return await closeAll();
         if (attaching?.started && !fresh()) invalidate();
         if (!attaching?.lost) {
           ready = true;

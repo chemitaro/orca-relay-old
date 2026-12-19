@@ -66,6 +66,7 @@ function setup(t: TestContext, profile = "trial", patch = {}) {
     params: unknown = {},
     delay?: number | "forbidden",
     protocol?: string,
+    id = 1,
   ) {
     const host = localHost(sample.dotPort),
       handle = ports.get(sample.dotPort);
@@ -78,7 +79,7 @@ function setup(t: TestContext, profile = "trial", patch = {}) {
         "x-relay-forwarder": f.read("forwarder"),
         ...(protocol ? { "mcp-protocol-version": protocol } : {}),
       },
-      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+      body: JSON.stringify({ jsonrpc: "2.0", id, method, params }),
     });
     const response = await handle(req);
     if (delay === "forbidden") {
@@ -1236,10 +1237,10 @@ for (const lost of [true, false])
   });
 
 const attempt = "a".repeat(32);
-async function managed(t: TestContext) {
+async function managed(t: TestContext, due = 3300000) {
   const end = now + 6600000;
   const env = setup(t, "daily", {
-    due: now + 3300000,
+    due: now + due,
     keyUntil: end,
     approvalUntil: end,
     end,
@@ -2492,3 +2493,276 @@ for (const fault of [
     assert.equal(counts().launches, 1);
     assert.equal(ports.size, 0);
   });
+
+test("trial reopens after renewal and stops on rejected renewal", async (t) => {
+  const { ports, dot } = await attached(t);
+  const first = ports.get(sample.botPort);
+  const args = { ...sub(), arguments: { context_ref: sample.context } };
+  assert.ok(await dot("events/subscribe", args));
+  assert.notEqual(ports.get(sample.botPort), first);
+  await assert.rejects(dot("events/subscribe", { ...args, cursor: "" }));
+  assert.equal(ports.size, 0);
+});
+
+test("FQG lost active row cannot rearm", async (t) => {
+  const { attach, dot, b, counts, ports } = await managed(t);
+  await attach();
+  using sql = new DatabaseSync(b.file);
+  sql.exec("DELETE FROM subscriptions");
+  await assert.rejects(
+    dot("events/subscribe", { ...sub(), arguments: { context_ref: sample.context } }),
+  );
+  assert.equal(counts().permit, false);
+  assert.equal(ports.size, 0);
+});
+
+test("FQG renewal cannot recover a 5000ms gap", async (t) => {
+  const { attach, child, app, dot, advance, counts } = await managed(t);
+  await attach();
+  const probe = Promise.withResolvers<boolean>();
+  child.ready = () => probe.promise;
+  advance(4000);
+  const tick = app.tick();
+  const update = dot("events/subscribe", { ...sub(), arguments: { context_ref: sample.context } });
+  await new Promise((resolve) => setImmediate(resolve));
+  advance(1000);
+  probe.resolve(true);
+  await Promise.allSettled([tick, update]);
+  assert.equal(counts().permit, false);
+});
+
+async function delayedBusiness(
+  env: Awaited<ReturnType<typeof managed>>,
+  during: () => Promise<unknown>,
+) {
+  const port = sample.dotPort;
+  const handler = env.handlers.get(port);
+  assert.ok(handler);
+  const response = await receive(
+    {
+      method: "POST",
+      url: "/mcp",
+      headersDistinct: {
+        host: [localHost(port)],
+        "content-type": ["application/json"],
+        "x-relay-forwarder": [env.b.files.read("forwarder")],
+      },
+      async *[Symbol.asyncIterator]() {
+        await during();
+        yield Buffer.from(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 42,
+            method: "tools/call",
+            params: { name: "list_messages", arguments: { context_ref: sample.context } },
+          }),
+        );
+      },
+    },
+    port,
+    handler,
+    () => {},
+  );
+  let status = 0;
+  await sendResponse(response, (code) => {
+    status = code;
+  });
+  return status;
+}
+test("FQG Dot body cannot inherit later attach", async (t) => {
+  const env = await managed(t);
+  assert.equal(await delayedBusiness(env, env.attach), 403);
+  assert.equal(await delayedBusiness(env, async () => {}), 200);
+});
+
+test("FQG receiver replacement during show records credential", async (t) => {
+  const { attach, b, boundary, dot } = await managed(t);
+  await attach();
+  boundary.execute = async (args) => {
+    if (args[1] === "show") b.files.values.set("receiver", "changed");
+    return residentCli(args);
+  };
+  await assert.rejects(
+    dot("events/subscribe", { ...sub(), arguments: { context_ref: sample.context } }),
+  );
+  using sql = new DatabaseSync(b.file);
+  assert.equal(
+    sql.prepare("SELECT reason FROM transitions WHERE kind='renewal' AND stage='show'").get()
+      ?.reason,
+    "credential",
+  );
+});
+
+test("FQG failed received journal revokes permission", async (t) => {
+  const { attach, dot, b, ports, counts } = await managed(t);
+  await attach();
+  using sql = new DatabaseSync(b.file);
+  sql.exec(
+    "CREATE TRIGGER missing BEFORE INSERT ON transitions WHEN NEW.stage='received' BEGIN SELECT RAISE(ABORT,'synthetic'); END",
+  );
+  await assert.rejects(
+    dot("events/subscribe", { ...sub(), arguments: { context_ref: sample.context } }),
+  );
+  assert.equal(counts().permit, false);
+  assert.equal(ports.size, 0);
+});
+
+test("FQG expired subscription during status prevents temporary restart", async (t) => {
+  const { app, boundary, counts, advance } = await managed(t, 4800000);
+  await app.close();
+  advance(3599999);
+  boundary.execute = async (args) => {
+    if (args[1] === "--help") return residentCli(args);
+    advance(1);
+    return JSON.stringify(absentStatus);
+  };
+  const exit = await residentRun(() => startDirect("--serve-b", boundary));
+  assert.equal(exit.code, 0);
+  assert.equal(counts().permit, false);
+});
+
+test("FQG extended daily business spans old deadline, shortened expires at equality", async (t) => {
+  const env = await managed(t, 4800000);
+  const { attach, dot, advance, app, ports, status, counts, b } = env;
+  await attach();
+  const listener = ports.get(sample.botPort);
+  advance(2535000);
+  await app.tick();
+  const args = { ...sub(), arguments: { context_ref: sample.context } };
+  const renew = () => dot("events/subscribe", args, undefined, undefined, 27);
+  assert.equal(await delayedBusiness(env, renew), 503);
+  assert.equal(
+    (await dot("events/subscribe", args, undefined, undefined, 28)).refreshBefore,
+    new Date(now + 6135000).toISOString(),
+  );
+  for (const delta of [1064999, 1, 1]) {
+    advance(delta);
+    await app.tick();
+    assert.partialDeepStrictEqual(await status(), {
+      subscription: "active",
+      ready: true,
+      attached: true,
+      business: true,
+    });
+    assert.equal(ports.get(sample.botPort), listener);
+  }
+  const short = await dot("events/subscribe", { ...args, ttlMs: 2000 });
+  assert.equal(short.refreshBefore, new Date(b.now() + 2000).toISOString());
+  advance(1999);
+  await app.tick();
+  assert.equal((await status()).business, true);
+  advance(1);
+  await app.tick();
+  assert.equal(counts().permit, false);
+  assert.equal(ports.size, 0);
+});
+
+test("FQG new nonce reaches daily business after renewal", async (t) => {
+  const env = await managed(t);
+  await env.attach();
+  const port = env.ports.get(sample.botPort);
+  assert.ok(port);
+  const host = localHost(sample.botPort);
+  const old = await port(
+    new Request("http://" + host + "/nonce", {
+      method: "POST",
+      headers: { host, authorization: "Bearer " + env.b.files.read("bot") },
+    }),
+  );
+  assert.ok(mayReply(old));
+  await env.dot("events/subscribe", { ...sub(25), arguments: { context_ref: sample.context } });
+  assert.equal(mayReply(old), false);
+  await conversation({ ...env, b: env.boundary }).send(env.app, "Dot 依頼", "計算", "daily", true);
+});
+
+import { readFileSync } from "node:fs";
+
+for (const outcome of ["timeout", "stop", "signal", "cleanup", "storage"]) {
+  test("FQG resident launch schedule through serve " + outcome, async (t) => {
+    const { serveResident } = await import("../src/main.ts");
+    const { app, child, b, counts, ports } = await managed(t);
+    const plist = readFileSync("../src/resident.example.plist", "utf8");
+    child.ready = async () => "timeout";
+    using sql = new DatabaseSync(b.file);
+    if (outcome === "storage")
+      sql.exec(
+        "CREATE TRIGGER fail_stop BEFORE UPDATE ON resident BEGIN SELECT RAISE(ABORT,'synthetic'); END",
+      );
+    let ended = false;
+    const result = await residentRun(() =>
+      serveResident(
+        app,
+        async () => () => {
+          ended = true;
+          if (outcome === "cleanup") throw Error("cleanup");
+        },
+        (tick, signal) => {
+          queueMicrotask(async () => {
+            if (outcome === "signal") return signal();
+            if (outcome === "stop") await app.admin("stop");
+            tick();
+          });
+          return () => {};
+        },
+      ),
+    );
+    assert.equal(ended, true);
+    assert.equal(ports.size, 0);
+    assert.equal(counts().stops, 1);
+    let starts = 1;
+    for (let time = 60; time <= 240; time += 60)
+      if (
+        plist.includes("<key>StartInterval</key>") ||
+        (result.code !== 0 && plist.includes("<key>SuccessfulExit</key><false/>"))
+      )
+        starts++;
+    assert.equal(starts, outcome === "timeout" ? 5 : 1);
+    assert.equal(
+      result.result,
+      outcome === "timeout"
+        ? "temporary"
+        : outcome === "cleanup" || outcome === "storage"
+          ? "unknown"
+          : "stopped",
+    );
+  });
+}
+
+test("FQG reply recheck preserves operation on lost row", async (t) => {
+  const { attach, b, ports } = await managed(t);
+  await attach();
+  const handle = ports.get(sample.dotPort);
+  assert.ok(handle);
+  const host = localHost(sample.dotPort);
+  const response = await handle(
+    new Request("http://" + host + "/mcp", {
+      method: "POST",
+      headers: {
+        host,
+        "content-type": "application/json",
+        "x-relay-forwarder": b.files.read("forwarder"),
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 3,
+        method: "events/subscribe",
+        params: { ...sub(), arguments: { context_ref: sample.context } },
+      }),
+    }),
+  );
+  using sql = new DatabaseSync(b.file);
+  sql.exec("DELETE FROM subscriptions");
+  assert.equal(mayReply(response), false);
+  const entry = sql
+    .prepare("SELECT operation FROM transitions WHERE kind='renewal' AND stage='entry'")
+    .get();
+  assert.ok(entry);
+  assert.equal(
+    sql
+      .prepare(
+        "SELECT operation FROM transitions WHERE kind='renewal' AND stage='reply' AND reason='inactive'",
+      )
+      .get()?.operation,
+    entry.operation,
+  );
+});
