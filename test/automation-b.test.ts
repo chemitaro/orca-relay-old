@@ -382,7 +382,26 @@ const changes: Record<string, [string, string]> = {
 const boundaries = Array.from({ length: 10 }, (_, i) => `cross-${i + 1}`);
 const fetchBoundaries = boundaries.map((mode) => `fetch-${mode}`);
 const invalidProgress = ["missing-first", "string-first"];
+const wrappers: Record<string, (s: string) => string> = {
+  single: (s) => "`\n" + s + "\n`",
+  four: (s) => "````\n" + s + "\n````",
+  nested: (s) => "`\n``\n" + s + "\n``\n` \t\r\n\n",
+  deep: (s) => "`\n".repeat(2000) + s + "\n`".repeat(2000),
+  suffix: (s) => s + " \t\n\r\n",
+};
+const invalidWrap: Record<string, (s: string) => string> = {
+  open: (s) => "`\n" + s,
+  unequal: (s) => "`\n" + s + "\n``",
+  language: (s) => "`js\n" + s + "\n`",
+  prefix: (s) => " " + s,
+  inside: (s) => "`\n" + s + " \n`",
+  fake: (s) => "BEGIN x\n" + s + "\nEND x",
+  twice: (s) => s + s,
+  cr: (s) => s + "\r",
+};
 const dailyChecks = [
+  ...Object.keys(wrappers),
+  ...Object.keys(invalidWrap),
   ...invalidProgress,
   "wrong-tool",
   "just-before",
@@ -601,6 +620,8 @@ for (const mode of [
           "```",
         ].join("\n"),
       );
+      if (mode in wrappers) block = wrappers[mode](block);
+      if (mode in invalidWrap) block = invalidWrap[mode](block);
       if (mode in changes) block = block.replace(...changes[mode]);
       if (mode === "cut") block = block.slice(0, -1);
       if (mode === "both") block = block.replaceAll(message_id, "x".repeat(32));
@@ -616,7 +637,7 @@ for (const mode of [
     clock.ms += 120000;
     await delivery.tick();
     const state = db.receipt("dot", { message_id });
-    const normal = mode === "pass" || mode === "daily";
+    const normal = mode in wrappers || mode === "pass" || mode === "daily";
     if (boundaries.includes(mode)) {
       if (state.display !== null)
         assert.ok(typeof state.display === "number" && state.display < 121000);

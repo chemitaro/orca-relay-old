@@ -8,6 +8,25 @@ import { quote } from "./receiver.ts";
 import { type Attachment, directPrompt, type directTarget, resultOf } from "./target.ts";
 
 const digest = (s: string) => createHash("sha256").update(s).digest("hex");
+function matchesDisplay(raw: string, expected: string) {
+  let left = 0,
+    right = raw.length;
+  while (right > expected.length) {
+    const last = raw[right - 1];
+    if (last !== " " && last !== "\t" && last !== "\n") break;
+    right -= last === "\n" && raw[right - 2] === "\r" ? 2 : 1;
+  }
+  while (right - left > expected.length) {
+    const start = left;
+    while (raw[left] === "`" && raw[right - 1] === "`" && left < right) {
+      left++;
+      right--;
+    }
+    if (left === start || raw[left++] !== "\n" || raw[--right] !== "\n") return false;
+  }
+  return raw.slice(left, right) === expected;
+}
+
 type Reason = "effect_unknown" | "display_timeout" | "mismatch";
 export function directDelivery(
   db: Ledger,
@@ -247,8 +266,7 @@ export function directDelivery(
             !snap.truncated &&
             typeof row.fetched === "number" &&
             snap.capturedAt >= row.fetched &&
-            snap.capturedAt <= db.now() &&
-            digest(snap.content) === row.expected,
+            snap.capturedAt <= db.now(),
         );
         const page = await readChat(m, execute);
         valid();
@@ -264,8 +282,7 @@ export function directDelivery(
             call.name === tool &&
             call.state === "completed" &&
             end?.kind === "message" &&
-            end.role === "assistant" &&
-            end.text === snap.content,
+            end.role === "assistant",
         );
         db.tx(() => {
           valid();
@@ -275,7 +292,19 @@ export function directDelivery(
               proof.expected === row.expected &&
               proof.number === row.number &&
               typeof proof.number === "string" &&
-              render(x, proof.number) === snap.content,
+              sql
+                .prepare(
+                  "SELECT 1 FROM evidence WHERE id=? AND kind='fetch' AND actor=? AND at=? AND generation=?",
+                )
+                .get(id, m.bot, proof.fetched, m.generation),
+          );
+          const expected = render(x, proof.number);
+          check(digest(expected) === proof.expected);
+          check(
+            end.text === snap.content &&
+              (db.profile === "daily"
+                ? matchesDisplay(snap.content, expected)
+                : snap.content === expected),
           );
           const at = db.now();
           checkEvidenceTime(x, proof.admitted, at);
